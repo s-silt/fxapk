@@ -29,12 +29,36 @@ function _emitConfigBody(req, resp, bytes) {
 }
 
 // ============================================================
-// 重入保护：本探针 hook 了 java.lang.String.<init>（D 段）。一旦 hook 上，本脚本内部任何
-// 经 Java 构造 String 的调用(如 String.$new(bytes,'UTF-8'))都会再次落回这个 <init> hook → 死循环/爆栈。
-// 用一个标志位：进入"我们自己"要构造/检查文本的逻辑时置 true，构造完清掉；<init> hook 里见到
-// true 就只透传原构造、绝不再做正文扫描。这样既保留库内 String.$new 解码习惯，又不自食其尾。
+// 按线程 ID 计数的防重入保护：本探针 hook 了 java.lang.String.<init>（D 段）。
+// 仅按当前线程 ID 递进/递减深度计数，阻止同线程内 String.$new 自递归，
+// 同时绝不因线程 A 处于 hook 内部而误丢线程 B 的并发观测。
 // ============================================================
-var _IN_HOOK = false;
+var _inHookDepthByTid = Object.create(null);
+function _currentTidKey() {
+    try {
+        if (typeof Process !== 'undefined' && Process && typeof Process.getCurrentThreadId === 'function') {
+            return String(Process.getCurrentThreadId());
+        }
+    } catch (_) {}
+    try {
+        var Thread = Java.use('java.lang.Thread');
+        return String(Thread.currentThread().getId());
+    } catch (_) {}
+    return '0';
+}
+function _enterHook() {
+    var k = _currentTidKey();
+    _inHookDepthByTid[k] = (_inHookDepthByTid[k] || 0) + 1;
+    return k;
+}
+function _leaveHook(k) {
+    var cur = (_inHookDepthByTid[k] || 0) - 1;
+    if (cur <= 0) delete _inHookDepthByTid[k];
+    else _inHookDepthByTid[k] = cur;
+}
+function _isInHook() {
+    return (_inHookDepthByTid[_currentTidKey()] || 0) > 0;
+}
 
 // ============================================================
 // 通用工具：bytes -> hex / base64 / 安全预览（明文给文本，二进制走 hex+b64，绝不盲 UTF-8）
@@ -87,28 +111,28 @@ function _looksText(bytes) {
     return printable / n > 0.85;
 }
 // printable>85% 给 UTF-8 文本（配置正文几乎都是 JSON 文本），否则给 hex+b64（密文/二进制资源不盲解）。
-// 注意：用 String.$new 解码 → 进来前后用 _IN_HOOK 包住，防止 D 段 <init> hook 自递归。
+// 注意：用 String.$new 解码 → 进来前后用按线程防重入计数包住，防止 D 段 <init> hook 自递归。
 function _preview(bytes, cap) {
     try {
         if (!bytes || bytes.length === 0) return '<empty>';
         if (_looksText(bytes)) {
-            _IN_HOOK = true;
+            var _tid = _enterHook();
             var s;
             try { s = '' + Java.use('java.lang.String').$new(bytes, 'UTF-8'); }
-            finally { _IN_HOOK = false; }
+            finally { _leaveHook(_tid); }
             return s.length > cap ? s.substring(0, cap) + '...<+' + (s.length - cap) + '字节略>' : s;
         }
         return 'hex:' + _hex(bytes).substring(0, cap * 2) + (bytes.length > cap ? '...' : '') + '  b64:' + _b64(bytes).substring(0, 64);
     } catch (e) { return '<preview-fail:' + e + '>'; }
 }
-// 拿到"可读文本"时才做后端正则抽取（二进制不抽，避免乱命中）。同样用 _IN_HOOK 包住 String.$new。
+// 拿到"可读文本"时才做后端正则抽取（二进制不抽，避免乱命中）。同样用按线程防重入计数包住 String.$new。
 function _asText(bytes) {
     try {
         if (!_looksText(bytes)) return null;
-        _IN_HOOK = true;
+        var _tid = _enterHook();
         var s;
         try { s = '' + Java.use('java.lang.String').$new(bytes, 'UTF-8'); }
-        finally { _IN_HOOK = false; }
+        finally { _leaveHook(_tid); }
         return s;
     } catch (e) { return null; }
 }
@@ -241,10 +265,31 @@ Java.perform(function () {
             console.log('[objstore][http] OkHttp3 RealCall 未找到(试了 ' + candidates.join(' / ') + ')，可能非 OkHttp 栈 → 看下面 URLConnection / InputStream 兜底');
             return;
         }
-        var ok = _hookMethod(RealCall, 'execute', [], function () {
-            var resp = this.execute();
+        var methodCandidates = [
+            'getResponseWithInterceptorChain$okhttp',
+            'getResponseWithInterceptorChain',
+            'execute',
+        ];
+        var targetMethod = null;
+        for (var mIdx = 0; mIdx < methodCandidates.length; mIdx++) {
+            if (RealCall[methodCandidates[mIdx]]) {
+                targetMethod = methodCandidates[mIdx];
+                break;
+            }
+        }
+        if (!targetMethod) {
+            console.log('[objstore][http] OkHttp3 ' + usedClass + ' 未找到响应拦截点，跳过');
+            return;
+        }
+        var ok = _hookMethod(RealCall, targetMethod, [], function () {
+            var resp = this[targetMethod].apply(this, arguments);
+            if (!resp || _isInHook()) return resp;
+            var _tid = _enterHook();
             try {
-                var req = this.request();
+                var req = (typeof resp.request === 'function')
+                    ? resp.request()
+                    : (typeof this.request === 'function' ? this.request() : null);
+                if (!req) return resp;
                 var url = '' + req.url();
                 if (!_isObjStore(url)) return resp;   // 只关心对象存储域，其它出站交给 coldstart-config-hook.js
                 _noteObjStore(url, 'okhttp');
@@ -257,9 +302,10 @@ Java.perform(function () {
                     _scanBackend(_asText(rbytes), url);
                 } catch (e2) { _emitConfigBody(req, resp, null); console.log('[objstore][http]   resp-body skip(可能流式/二进制): ' + e2); }
             } catch (e) { console.log('[objstore][http] inspect skip: ' + e); }
+            finally { _leaveHook(_tid); }
             return resp;
         }, 'http');
-        if (ok) console.log('[objstore][http] OkHttp3 ' + usedClass + '.execute hooked');
+        if (ok) console.log('[objstore][http] OkHttp3 ' + usedClass + '.' + targetMethod + ' hooked');
     })();
 
     // ============ B. java.net.URL.openConnection 兜底（HttpURLConnection 拉配置） ============
@@ -306,8 +352,9 @@ Java.perform(function () {
         var JStr = Java.use('java.lang.String');
         // 旁路扫描：只读 bytes，纯 JS 解码，绝不构造 Java String。返回值无人用，纯副作用打印。
         function _sideScan(bytes) {
+            if (_isInHook()) return;                                  // 本线程处于 hook 内部 → 不扫，直接放行
+            var _tid = _enterHook();
             try {
-                if (_IN_HOOK) return;                                  // 是本脚本自己在构造 String → 不扫，直接放行
                 if (!bytes || bytes.length <= 8 || bytes.length >= 1024 * 512) return;
                 if (!_looksText(bytes)) return;                        // 二进制不盲解
                 var txt = _bytesToJsTextRaw(bytes);                    // 纯 JS UTF-8 解码，不落回 <init>
@@ -319,6 +366,7 @@ Java.perform(function () {
                 if (um && um[1]) _noteObjStore(um[1], 'new String(byte[])');
                 _scanBackend(txt, 'new String(byte[]) 配置正文');
             } catch (e) { /* 旁路失败绝不影响原构造 */ }
+            finally { _leaveHook(_tid); }
         }
         // String(byte[], String charsetName)：先旁路扫，再调原构造(this.$init)。绝不调 $new。
         try {

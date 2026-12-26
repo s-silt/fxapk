@@ -3739,9 +3739,15 @@ def _packer_so_names() -> Mapping[str, str]:
                 continue
             product = _s(entry.get("name")).strip()
             so_names = entry.get("so_names")
-            if not product or not isinstance(so_names, list):
+            weak_only = entry.get("weak_anchor_so_names")
+            combined_so: list[object] = []
+            if isinstance(so_names, list):
+                combined_so.extend(so_names)
+            if isinstance(weak_only, list):
+                combined_so.extend(weak_only)
+            if not product or not combined_so:
                 continue
-            for so in so_names:
+            for so in combined_so:
                 key = _s(so).strip().lower()
                 if key:
                     out.setdefault(key, product)

@@ -194,6 +194,59 @@ def test_cross_round_decrypt_requires_original_sample_identity():
     assert result["gaps"] == ["original_sample_identity_unconfirmed"]
 
 
+def test_cross_round_decrypt_admits_original_rounds_after_wrapper_bypass(tmp_path):
+    """旁路轮把报告级 which 改为 wrapper 后，逐轮 original 采集仍可互补解密，wrapper 轮被拒。"""
+    import hashlib
+    from fxapk.dynamic.capture_sequence import complement_decryption
+    from tests.test_merge import _c5b_encrypt_fixed_iv, _C5B_KEY
+    key, iv = _C5B_KEY, "abcdefghijklmnop"
+    cipher = _c5b_encrypt_fixed_iv('{"url":"https://api.example.test/v1"}', key, iv)
+    events = [{"src": "cipher", "event": "init", "transformation": "AES/CFB/PKCS5Padding",
+               "key_hex": key.encode().hex(), "iv_hex": iv.encode().hex()}] * 2
+
+    def _rows(which_per_round):
+        rows = []
+        for number, (messages, crypto) in enumerate([
+            ([{"url": "https://api.example.test/config",
+               "response_body": json.dumps({"data": cipher, "timestamp": 1700000000000})}], []),
+            ([], events),
+        ]):
+            path = tmp_path / f"wrap-{which_per_round[number]}-{number}.json"
+            raw = json.dumps({"package_name": "com.example.synthetic", "runtime_variant": "original-runtime",
+                              "messages": messages, "crypto_events": crypto}).encode()
+            path.write_bytes(raw)
+            rows.append({"runtime_report_path": str(path), "runtime_report_sha256": hashlib.sha256(raw).hexdigest(),
+                         "sample_sha256": "a" * 64, "identity_which": which_per_round[number]})
+        return rows
+
+    wrapper_identity = {"which": "wrapper", "original": {"sha256": "a" * 64}}
+    rep = report()
+    rep.meta = {"capture_apk_identity": dict(wrapper_identity)}
+    ok = complement_decryption(rep, _rows(["original", "original"]))
+    assert ok["decrypted"] == 1
+    assert "original_sample_identity_unconfirmed" not in ok["gaps"]
+
+    rep_mixed = report()
+    rep_mixed.meta = {"capture_apk_identity": dict(wrapper_identity)}
+    mixed = complement_decryption(rep_mixed, _rows(["original", "wrapper"]))
+    assert "round_sample_identity_mismatch" in mixed["gaps"]
+    assert mixed["decrypted"] == 0
+
+    rep_none = report()
+    rep_none.meta = {"capture_apk_identity": dict(wrapper_identity)}
+    none = complement_decryption(rep_none, _rows(["wrapper", "wrapper"]))
+    assert none["gaps"] == ["original_sample_identity_unconfirmed"]
+
+    # 旁路轮即使标注 identity_which=original 也不得作为互补解密来源。
+    bypass_rows = _rows(["original", "original"])
+    bypass_rows[1]["kind"] = "bypass"
+    rep_bypass = report()
+    rep_bypass.meta = {"capture_apk_identity": dict(wrapper_identity)}
+    bypassed = complement_decryption(rep_bypass, bypass_rows)
+    assert "bypass_round_not_a_payload_source" in bypassed["gaps"]
+    assert bypassed["decrypted"] == 0
+
+
 def test_targeted_selection_consumes_actual_static_metadata():
     rep = report()
     rep.meta = {"webview_signals": ["synthetic"], "repack_identity": {

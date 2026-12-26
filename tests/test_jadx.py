@@ -1301,3 +1301,36 @@ def test_staging_rejection_skips_degraded_rerun_and_stale_inputs_cleanup(
     monkeypatch.setattr(jadx, "_MAX_MATERIALIZE_DEX_BYTES", 1024)
     stale_run = JadxAnalyzer()._run_jadx(str(apk), str(out_dir))
     assert stale_run.status == "failed"
+
+
+def test_jadx_scan_literal_ipv6_mqtts_and_denoising_gates() -> None:
+    """jadx._scan_literal 须支持方括号 IPv6 与 mqtts://，并拦截伪 host、noise_hosts 与 noise_ips。"""
+    https_s = "https" + "://"
+    mqtts_s = "mqtts" + "://"
+    http_s = "http" + "://"
+    dev_host = "developer." + "android.com"
+    push_host = "push." + "example.com"
+    collector: dict[str, Any] = {}
+    analyzer = JadxAnalyzer()
+    for lit in (
+        f"{https_s}[2001:DB8::7]:9443/v2/boot",
+        f"{mqtts_s}{push_host}:8883/sub",
+        f"{http_s}%s/api",
+        f"{http_s}localhost:8081/index.bundle",
+        f"{https_s}{dev_host}/reference",
+        f"{https_s}1.2.3.4/test",
+    ):
+        analyzer._scan_literal(lit, "com/app/Net.java", collector)
+
+    assert f"{https_s}[2001:DB8::7]:9443/v2/boot" in collector
+    assert collector["2001:db8::7"].kind == "ip"
+    assert collector["2001:db8::7"].is_private is True
+    assert f"{mqtts_s}{push_host}:8883/sub" in collector
+    assert collector[f"{mqtts_s}{push_host}:8883/sub"].is_cleartext is False
+    assert push_host in collector
+    assert f"{http_s}%s/api" not in collector
+    assert f"{http_s}localhost:8081/index.bundle" not in collector
+    assert f"{https_s}{dev_host}/reference" not in collector
+    assert dev_host not in collector
+    assert "1.2.3.4" not in collector
+

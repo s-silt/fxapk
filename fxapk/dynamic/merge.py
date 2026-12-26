@@ -1409,6 +1409,9 @@ def merge_runtime_databases(report: Report, runtime_report_path: str) -> dict[st
         for raw in raw_events:
             ev = cryptohook.normalize_sqlcipher_event(raw)
             if ev is not None:
+                # capture 对本 run 明文库事件写入的绑定结论（规范化会丢弃未知键，此处显式保留）。
+                if isinstance(raw, dict) and isinstance(raw.get("plain_bound"), bool):
+                    ev["plain_bound"] = raw["plain_bound"]
                 events.append(preserve_origin(raw, ev))
         if not events:
             return stats
@@ -1421,7 +1424,10 @@ def merge_runtime_databases(report: Report, runtime_report_path: str) -> dict[st
 
         for ev in events:
             db_path = str(ev.get("db_path", ""))
+            is_plain_sqlite = _is_plain_sqlite_event(ev)
             if db_path in seen_db:
+                if is_plain_sqlite:
+                    continue
                 if ev.get("event") != "exported" or not ev.get("plain_path"):
                     added += _add_db_degraded_lead(report, db_path, str(ev.get("key", "")), existing, ev)
                 continue
@@ -1431,7 +1437,25 @@ def merge_runtime_databases(report: Report, runtime_report_path: str) -> dict[st
             # ★路径校验：plain_path 是设备侧不可信输入，只认解析进本 run out/dump_db
             #   的常规文件；UNC/穿越/符号链接逃逸一律按降级事件处理，绝不打开。
             trusted_plain = _trusted_plain_db_path(plain_path, runtime_report_path)
-            if ev.get("event") == "exported" and trusted_plain is not None:
+            if is_plain_sqlite and ev.get("plain_bound") is not True:
+                # 明文库仅采信 capture 本 run 绑定的落地路径；旧版报告走下方主用户裸名回退。
+                trusted_plain = None
+            if is_plain_sqlite:
+                # 平台明文 SQLite：未绑定本地路径时，仅对主用户普通存储路径按原文件名在本 run
+                #   dump_db/ 内查找已回拉副本；其余用户或设备加密存储无法确认归属，降级为未回拉。
+                if trusted_plain is None:
+                    primary = _PRIMARY_USER_DB_PATH_RE.fullmatch(db_path)
+                    if (
+                        primary is not None
+                        and "plain_bound" not in ev
+                        and _PREFIXED_LOCAL_DB_RE.match(primary.group(1)) is None
+                    ):
+                        fallback = Path(runtime_report_path).resolve().parent / "dump_db" / primary.group(1)
+                        trusted_plain = _trusted_plain_db_path(str(fallback), runtime_report_path)
+                if trusted_plain is None:
+                    added += _add_db_plain_unpulled_lead(report, db_path, existing, ev)
+                    continue
+            if trusted_plain is not None and (is_plain_sqlite or ev.get("event") == "exported"):
                 trusted_str = str(trusted_plain)
                 digest = _sha256_of_file(trusted_str)
                 if digest:
@@ -1604,6 +1628,59 @@ def _db_where_to_request(column: str) -> str:
     if any(tok in low for tok in ("card", "bank")):
         return "凭卡号向开户银行调取户名/开户行/流水（资金流向）。"
     return "向落地库归属平台调取该字段对应主体实名与关联信息（受害人/对接人物证）。"
+
+
+#: 主用户普通存储（/data/data 与其别名 /data/user/0）下的应用数据库路径，捕获安全文件名。
+_PRIMARY_USER_DB_PATH_RE = re.compile(
+    r"/data/(?:data|user/0)/[A-Za-z0-9_.]+/databases/([A-Za-z0-9_.\-]+\.db)"
+)
+#: 回拉时为其余用户/设备加密存储加的本地前缀；形似该前缀的同名文件归属不明，不参与裸名回退。
+_PREFIXED_LOCAL_DB_RE = re.compile(r"(?:u|de)\d+_")
+
+
+def _is_plain_sqlite_event(ev: dict[str, Any]) -> bool:
+    """无密钥且来源为 Android 平台 ``SQLiteDatabase``（非 SQLCipher）的明文库打开事件。"""
+    where_low = str(ev.get("where") or "").lower()
+    return (
+        not ev.get("key")
+        and "sqlcipher" not in where_low
+        and "zetetic" not in where_low
+        and "sqlite" in where_low
+    )
+
+
+def _add_db_plain_unpulled_lead(
+    report: Report, db_path: str, existing: set[tuple[str, str]], event: dict[str, Any] | None = None
+) -> int:
+    """平台明文 SQLite 库已观测到打开但未回拉落地文件：产待核 VICTIM_DATA Lead（不冒充加密库）。"""
+    db_name = db_path.rsplit("/", 1)[-1] if db_path else "db"
+    lead_value = f"DB(明文库未回拉):{db_name}"
+    snippet = "平台明文 SQLite 库，未回拉落地文件（无 root/非 debuggable 或路径不可达）"
+    dedup = (LeadCategory.VICTIM_DATA.value, lead_value)
+    if dedup in existing:
+        append_capture_ref(report, LeadCategory.VICTIM_DATA, lead_value,
+            scoped_evidence(source=_RUNTIME_SOURCE, location=db_path, snippet=snippet, runtime_event=event))
+        return 0
+    existing.add(dedup)
+    report.leads.append(
+        Lead(
+            category=LeadCategory.VICTIM_DATA,
+            value=lead_value,
+            where_to_request="回拉该明文库后凭库内 IM 账号/手机号/商户号向对应平台/运营商/支付机构核查。",
+            confidence=Confidence.MEDIUM,
+            advice="待核",
+            source_refs=[
+                scoped_evidence(
+                    source=_RUNTIME_SOURCE,
+                    location=db_path,
+                    snippet=snippet,
+                    runtime_event=event,
+                )
+            ],
+            notes=f"{_VICTIM_DATA_COMPLIANCE_NOTE} {_VICTIM_DATA_TIMING_NOTE}",
+        )
+    )
+    return 1
 
 
 def _add_db_degraded_lead(

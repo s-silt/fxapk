@@ -181,9 +181,16 @@ def complement_decryption(report: Any, records: list[dict[str, Any]]) -> dict[st
     identity = report.meta.get("capture_apk_identity")
     original = identity.get("original") if isinstance(identity, Mapping) else None
     sample_hash = original.get("sha256") if isinstance(original, Mapping) else None
-    if (not isinstance(identity, Mapping) or identity.get("which") != "original"
+    if (not isinstance(identity, Mapping)
+        or identity.get("which") not in ("original", "wrapper")
         or not isinstance(sample_hash, str) or len(sample_hash) != 64
         or any(c not in "0123456789abcdef" for c in sample_hash)):
+        summary["gaps"].append("original_sample_identity_unconfirmed")
+        return summary
+    # 旁路轮在 wrapper 上运行后报告级 which 会变为 wrapper；此时只认逐轮显式标注为 original 的采集轮。
+    if identity.get("which") != "original" and not any(
+        isinstance(r, Mapping) and r.get("identity_which") == "original" for r in records
+    ):
         summary["gaps"].append("original_sample_identity_unconfirmed")
         return summary
     if len(records) > 3:
@@ -195,6 +202,14 @@ def complement_decryption(report: Any, records: list[dict[str, Any]]) -> dict[st
         path, expected = record.get("runtime_report_path"), record.get("runtime_report_sha256")
         if record.get("status") == "error":
             summary["gaps"].append("error_round_not_a_payload_source")
+            continue
+        if record.get("kind") == "bypass":
+            # 旁路轮属行为修改采集，无论身份标注如何都不作互补解密来源。
+            summary["gaps"].append("bypass_round_not_a_payload_source")
+            continue
+        round_which = record.get("identity_which") if "identity_which" in record else identity.get("which")
+        if round_which != "original":
+            summary["gaps"].append("round_sample_identity_mismatch")
             continue
         if record.get("sample_sha256") != sample_hash:
             summary["gaps"].append("round_sample_identity_mismatch")

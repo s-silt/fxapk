@@ -158,12 +158,72 @@ def _is_known_intercept_ip(value: str) -> bool:
     return is_known_intercept_ip(value)
 
 
+def _extract_dns_records_ips(dns_records: Mapping[str, object]) -> list[str]:
+    out: list[str] = []
+    views = dns_records.get("views")
+    if isinstance(views, list) and views:
+        for view in views:
+            if not isinstance(view, Mapping):
+                continue
+            v_status = view.get("status")
+            if v_status not in (None, "hit"):
+                continue
+            v_rcode = view.get("rcode", 0)
+            if isinstance(v_rcode, bool) or v_rcode != 0:
+                continue
+            records = view.get("records")
+            if not isinstance(records, list):
+                continue
+            for rec in records:
+                if not isinstance(rec, Mapping):
+                    continue
+                rtype = rec.get("type")
+                if isinstance(rtype, bool) or (
+                    rtype not in (1, 28)
+                    and not (isinstance(rtype, str) and rtype.upper() in ("A", "AAAA"))
+                ):
+                    continue
+                raw_data = rec.get("data")
+                raw_val = raw_data if isinstance(raw_data, str) and raw_data.strip() else rec.get("value")
+                if isinstance(raw_val, str) and raw_val.strip():
+                    out.append(raw_val.strip())
+    elif (
+        isinstance(dns_records.get("records"), list)
+        and dns_records.get("status") in (None, "hit")
+        and not isinstance(dns_records.get("rcode", 0), bool)
+        and dns_records.get("rcode", 0) == 0
+    ):
+        for rec in dns_records["records"]:  # type: ignore[index]
+            if not isinstance(rec, Mapping):
+                continue
+            rtype = rec.get("type")
+            if isinstance(rtype, bool) or (
+                rtype not in (1, 28)
+                and not (isinstance(rtype, str) and rtype.upper() in ("A", "AAAA"))
+            ):
+                continue
+            raw_data = rec.get("data")
+            raw_val = raw_data if isinstance(raw_data, str) and raw_data.strip() else rec.get("value")
+            if isinstance(raw_val, str) and raw_val.strip():
+                out.append(raw_val.strip())
+    return out
+
+
+def _canonical_or_raw_ip_text(text: str) -> str:
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
+
+
 def _resolved_ips(endpoint: Endpoint) -> list[str]:
     if endpoint.kind != "domain":
         return []
     dns = provider_payload_if_hit(endpoint.enrichment, "dns")
-    raw = dns.get("ips") or dns.get("addresses")
-    if not isinstance(raw, list):
+    raw_dns = dns.get("ips") if isinstance(dns.get("ips"), list) else dns.get("addresses")
+    dns_records = provider_payload_if_hit(endpoint.enrichment, "dns_records")
+    extra_records = _extract_dns_records_ips(dns_records) if dns_records else []
+    if not isinstance(raw_dns, list) and not extra_records:
         endpoint.enrichment["resolved_ip_selection"] = {
             "observed": 0,
             "total": 0,
@@ -174,7 +234,11 @@ def _resolved_ips(endpoint: Endpoint) -> list[str]:
             "excluded_intercept": 0,
         }
         return []
-    observed = sorted({str(value).strip() for value in raw if str(value).strip()})
+    combined: list[str] = []
+    if isinstance(raw_dns, list):
+        combined.extend(v.strip() for v in raw_dns if isinstance(v, str) and v.strip())
+    combined.extend(v.strip() for v in extra_records if isinstance(v, str) and v.strip())
+    observed = sorted({_canonical_or_raw_ip_text(v) for v in combined})
     values: set[str] = set()
     excluded_nonpublic = 0
     excluded_intercept = 0

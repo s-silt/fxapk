@@ -1060,3 +1060,38 @@ def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
     assert rows["biz.example.test"]["service_operator"] == "示例实名运营有限公司"
     assert rows["198.51.100.9"]["service_operator"] == "unknown"
     assert rows["forged.example.test"]["service_operator"] == "unknown"
+
+
+def test_letters_filters_empty_parentheses_in_chain_and_recipients() -> None:
+    """A37：letters 过滤空括号 () / （），拒绝仅含空括号的受文机关，且归属链不渲染 Cloudflare（） / （，置信高）。"""
+    layer = {
+        "ip": "198.51.100.21",
+        "resource_holder": {"name": None, "confidence": "unknown"},
+        "origin_network": {"asn": 64500, "organization": "ExampleNet ()", "category": "cloud", "confidence": "high"},
+        "hosting_provider": {"name": "ExampleHost （）", "role": "", "confidence": "high"},
+        "edge_provider": {"name": "Cloudflare", "role": "", "tier": None},
+        "service_operator": {"name": None, "confidence": "unknown"},
+    }
+    view = letters.ip_chain_view(layer)
+    assert view is not None
+    row_map = dict(view[1])
+    assert row_map["边缘/CDN/代理"] == "Cloudflare"
+    assert "（）" not in row_map["边缘/CDN/代理"] and "()" not in row_map["边缘/CDN/代理"]
+    assert row_map["托管商/IDC"] == "ExampleHost（置信高）"
+    assert "()" not in row_map["网络运营方(BGP ASN)"]
+
+    hollow_lead = _payment_lead()
+    hollow_lead["where_to_request"] = " ( ) "
+    assert letters.build_letters({"leads": [hollow_lead]}) == []
+
+    noisy_lead = _payment_lead()
+    noisy_lead["where_to_request"] = "示例服务商 ()"
+    noisy_lead["subject"] = "示例主体（）"
+    noisy_lead["evidence_to_obtain"] = ["账户实名信息 ()", "（）"]
+    assert letters._norm_party("示例服务商 ()") == letters._norm_party("示例服务商")
+    drafts = letters.build_letters({"leads": [noisy_lead]})
+    assert len(drafts) == 1
+    assert drafts[0]["recipient"] == "示例服务商"
+    assert drafts[0]["subject"] == "示例主体"
+    assert drafts[0]["evidence_items"] == ["账户实名信息"]
+    assert "()" not in drafts[0]["body_md"] and "（）" not in drafts[0]["body_md"]

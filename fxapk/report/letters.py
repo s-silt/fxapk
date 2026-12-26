@@ -301,6 +301,7 @@ _UNSAFE_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 # markdown 中性化：折叠空白（含换行，堵住跳出单行结构造伪标题/伪字段的口子）+ 转义结构/行内语法字符。
 _MD_WHITESPACE_RUN = re.compile(r"\s+")
 _MD_SPECIAL_CHARS = re.compile(r"([\\`*_{}\[\]()#+\-.!|>&<])")
+_EMPTY_PARENS_RE = re.compile(r"[（(]\s*[)）]")
 
 
 def _str_or_empty(value: Any) -> str:
@@ -308,6 +309,17 @@ def _str_or_empty(value: Any) -> str:
     if value is None:
         return ""
     return str(value)
+
+
+def _strip_empty_parens(value: str) -> str:
+    """剥除空括号 ``()`` / ``（）`` 残影并折叠多余空白。"""
+    cleaned = value
+    while True:
+        nxt = _EMPTY_PARENS_RE.sub("", cleaned)
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return _MD_WHITESPACE_RUN.sub(" ", cleaned).strip()
 
 
 def _md_collapse(value: str) -> str:
@@ -346,10 +358,10 @@ def _str_list(value: Any) -> list[str]:
     seen: set[str] = set()
     for item in value:
         if isinstance(item, str):
-            text = item.strip()
+            text = _strip_empty_parens(item)
         elif item is not None:
             # 非 str（如数字）也尽力字符串化，避免丢证据项。
-            text = str(item).strip()
+            text = _strip_empty_parens(str(item))
         else:
             continue
         if text and text not in seen:
@@ -387,9 +399,9 @@ def _is_actionable(lead: dict[str, Any]) -> bool:
         return False  # 条件 1：只对建议调证的
     if not _str_list(lead.get("evidence_to_obtain")):
         return False  # 条件 2：必须有可调取证据
-    recipient = _str_or_empty(lead.get("where_to_request")).strip()
+    recipient = _strip_empty_parens(_str_or_empty(lead.get("where_to_request")))
     if not recipient:
-        return False  # 无受文机关
+        return False  # 无受文机关（含纯空括号占位）
     if _is_non_recipient(recipient):
         return False  # 条件 3：跳过非真实受文机关占位文案
     if _is_masqueraded_domain(lead):
@@ -577,7 +589,7 @@ _PIPELINE_LEGAL_ENTITY_SUFFIX = "（需核实法定主体）"
 
 
 def _norm_party(name: str) -> str:
-    return " ".join(name.split()).casefold()
+    return " ".join(_strip_empty_parens(name).split()).casefold()
 
 
 def _pipeline_recipient_party(norm: str) -> str:
@@ -719,9 +731,9 @@ def ip_chain_view(
     rows: list[tuple[str, str]] = []
 
     rh = _sub_dict(layer, "resource_holder")
-    rh_name = _str_or_empty(rh.get("name")).strip()
+    rh_name = _strip_empty_parens(_str_or_empty(rh.get("name")))
     if rh_name:
-        src = esc(_str_or_empty(rh.get("source")) or "RDAP")
+        src = esc(_strip_empty_parens(_str_or_empty(rh.get("source"))) or "RDAP")
         rows.append(("资源登记方", f"{esc(rh_name)}（{src}，置信{_conf_cn(rh)}）"))
     elif rh.get("deferred") == "case_close":
         # ★analyze 阶段域名解析 IP 未查 IP-RDAP（结案逐个补）。显式标注"待补"而非笼统「未知」，
@@ -733,8 +745,8 @@ def ip_chain_view(
     on = _sub_dict(layer, "origin_network")
     asn = on.get("asn")
     if isinstance(asn, int):
-        org = _str_or_empty(on.get("organization")).strip()
-        cat = _str_or_empty(on.get("category")).strip()
+        org = _strip_empty_parens(_str_or_empty(on.get("organization")))
+        cat = _strip_empty_parens(_str_or_empty(on.get("category")))
         org_part = f" {esc(org)}" if org else ""
         cat_part = f"，{esc(cat)}" if cat and cat != "unknown" else ""
         rows.append(("网络运营方(BGP ASN)", f"AS{asn}{org_part}{cat_part}（置信{_conf_cn(on)}）"))
@@ -742,20 +754,25 @@ def ip_chain_view(
         rows.append(("网络运营方(BGP ASN)", "未知"))
 
     hp = _sub_dict(layer, "hosting_provider")
-    hp_name = _str_or_empty(hp.get("name")).strip()
+    hp_name = _strip_empty_parens(_str_or_empty(hp.get("name")))
     if hp_name:
-        role = esc(_str_or_empty(hp.get("role")))
-        rows.append(("托管商/IDC", f"{esc(hp_name)}（{role}，置信{_conf_cn(hp)}）"))
+        role = esc(_strip_empty_parens(_str_or_empty(hp.get("role"))))
+        hp_parts = [p for p in (role, f"置信{_conf_cn(hp)}") if p]
+        rows.append(
+            ("托管商/IDC", f"{esc(hp_name)}（{'，'.join(hp_parts)}）" if hp_parts else esc(hp_name))
+        )
     else:
         rows.append(("托管商/IDC", "未知"))
 
     edge = _sub_dict(layer, "edge_provider")
-    edge_name = _str_or_empty(edge.get("name")).strip()
+    edge_name = _strip_empty_parens(_str_or_empty(edge.get("name")))
     if edge_name:
         tier = _EDGE_TIER_CN.get(str(edge.get("tier") or ""), "")
-        role = esc(_str_or_empty(edge.get("role")))
-        tail = f"，{tier}" if tier else ""
-        rows.append(("边缘/CDN/代理", f"{esc(edge_name)}（{role}{tail}）"))
+        role = esc(_strip_empty_parens(_str_or_empty(edge.get("role"))))
+        edge_parts = [p for p in (role, tier) if p]
+        rows.append(
+            ("边缘/CDN/代理", f"{esc(edge_name)}（{'，'.join(edge_parts)}）" if edge_parts else esc(edge_name))
+        )
     else:
         rows.append(("边缘/CDN/代理", "未识别专属特征"))
 
@@ -802,7 +819,8 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
         dep = attribution.get("domain_edge_provider") if isinstance(attribution, dict) else None
         dom_op = attribution.get("service_operator") if isinstance(attribution, dict) else None
         op_label, op_value = _service_operator_row(dom_op, escape=_md_safe)
-        if not isinstance(dep, dict) or not _str_or_empty(dep.get("name")).strip():
+        dep_name = _strip_empty_parens(_str_or_empty(dep.get("name"))) if isinstance(dep, dict) else ""
+        if not dep_name:
             if op_value == SERVICE_OPERATOR_ROW[1]:
                 return []
             return [
@@ -811,9 +829,8 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
                 f"- {op_label}：{op_value}",
                 "",
             ]
-        dep_name = _str_or_empty(dep.get("name")).strip()
-        dep_role = _str_or_empty(dep.get("role")).strip()
-        dep_tier = _EDGE_TIER_CN.get(str(dep.get("tier") or ""), "")
+        dep_role = _strip_empty_parens(_str_or_empty(dep.get("role"))) if isinstance(dep, dict) else ""
+        dep_tier = _EDGE_TIER_CN.get(str(dep.get("tier") or ""), "") if isinstance(dep, dict) else ""
         details = [part for part in (_md_safe(dep_role) if dep_role else "", dep_tier) if part]
         detail_tail = (
             f"（{'，'.join(details)}；边缘产品非源站、非实际运营者）"
@@ -1128,9 +1145,9 @@ def _lead_to_letter(
     回带。缺/无匹配 → 不渲染该段。
     """
     category = _str_or_empty(lead.get("category"))
-    recipient = _str_or_empty(lead.get("where_to_request")).strip()
+    recipient = _strip_empty_parens(_str_or_empty(lead.get("where_to_request")))
     target = _str_or_empty(lead.get("value"))
-    subject = _str_or_empty(lead.get("subject"))
+    subject = _strip_empty_parens(_str_or_empty(lead.get("subject")))
     evidence_items = _str_list(lead.get("evidence_to_obtain"))
     evidence_refs = _evidence_refs(lead)
     template = _template_for(category, templates)

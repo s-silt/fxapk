@@ -932,18 +932,78 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         secret_rules: SecretRules,
         protected_cloud_keys: frozenset[str],
     ) -> bool:
-        """resources.arsc 与 locale strings.xml 过滤器：仅保留前缀规则 / 受保护云键 / 真凭据。"""
-        if not key_name.strip() or not value.strip():
+        """resources.arsc 与 res/values*/strings.xml 过滤器：仅保留前缀规则 / 受保护云键 / 有效归属锚点 / 真凭据。"""
+        clean_key = key_name.strip()
+        clean_val = value.strip()
+        if not clean_key or not clean_val:
             return False
-        if self._is_protected_cloud_config_key(key_name, protected_cloud_keys):
+        if self._is_protected_cloud_config_key(clean_key, protected_cloud_keys):
             return True
-        if self._match_pattern(key_name, patterns) is not None:
+        if self._match_pattern(clean_key, patterns) is not None:
             return True
-        if self._advice_for(key_name, None) == _ADVICE_SKIP:
-            return False
-        upper = key_name.upper()
+        upper = clean_key.upper()
+        # 真凭据须在样板过滤前保留（如 startup_api_token 虽含 startup 子串仍应触发 HIGH 凭据告警）。
         if any(tok in upper for tok in _SECRET_TOKENS) and is_real_secret(
-            key_name, value, secret_rules
+            clean_key, clean_val, secret_rules
+        ):
+            return True
+        low_key = clean_key.lower()
+        low_val = clean_val.lower()
+        # 预签名云存储 URL 与样本编译路径属明确资源归属锚点，在样板过滤前保留。
+        if "://" in low_val and any(
+            param in low_val
+            for param in (
+                "accesskeyid=",
+                "ossaccesskeyid=",
+                "x-amz-credential=",
+                "q-ak=",
+            )
+        ):
+            return True
+        if (
+            any(tok in low_key for tok in ("build_path", "buildpath", "pdb_path", "source_path"))
+            and ("/" in clean_val or "\\" in clean_val)
+            and not any(ch.isspace() for ch in clean_val)
+        ):
+            return True
+        # 明确业务归属锚点键（如 startup_mch_id / mch_id / app_id 等）前置于样板过滤，
+        # 同时排除 _hint/_label/_title 等 UI 提示后缀及含空白/纯中文文案值。
+        ui_suffixes = (
+            "_hint",
+            "_label",
+            "_title",
+            "_tip",
+            "_tips",
+            "_desc",
+            "_description",
+            "_text",
+            "_msg",
+            "_message",
+            "_placeholder",
+            "_error",
+            "_prompt",
+            "_name",
+        )
+        anchor_markers = (
+            "mch_id",
+            "sub_mch_id",
+            "mchid",
+            "merchant_id",
+            "merchantid",
+            "partner_id",
+            "appid",
+            "app_id",
+            "client_id",
+            "channel_id",
+            "access_key",
+            "accesskey",
+        )
+        if (
+            not low_key.endswith(ui_suffixes)
+            and any(marker in low_key for marker in anchor_markers)
+            and not any(ch.isspace() for ch in clean_val)
+            and any(ch.isascii() and ch.isalnum() for ch in clean_val)
+            and not any("\u4e00" <= ch <= "\u9fff" for ch in clean_val)
         ):
             return True
         return False
@@ -1022,7 +1082,11 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 )
                 sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
                 continue
-            if matched_target == "res/values-*/strings.xml" and patterns is not None and secret_rules is not None:
+            if (
+                matched_target in ("res/values/strings.xml", "res/values-*/strings.xml")
+                and patterns is not None
+                and secret_rules is not None
+            ):
                 extracted = [
                     ck
                     for ck in extracted

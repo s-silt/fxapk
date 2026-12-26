@@ -1037,6 +1037,43 @@ def test_auto_selects_serial_and_threads_to_all_downstream(
     assert seen["capture_serial"] == "emulator-5554"
 
 
+def test_auto_explicit_serial_skips_selection_and_threads_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式 serial 不再调用 select_target_serial，并透传至脱壳与抓包。"""
+    import fxapk.dynamic.provision as _prov
+    import fxapk.dynamic.unpack as unpack_mod
+    import fxapk.dynamic.capture as capture_mod
+
+    _patch_doctor(monkeypatch, ok=True)
+    _patch_static_ok(monkeypatch, "com.fraud.app")
+    _patch_merge(monkeypatch)
+
+    def _no_select() -> str:
+        raise AssertionError("select_target_serial must not be called when serial is pinned")
+
+    monkeypatch.setattr(auto.device, "select_target_serial", _no_select)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        _prov, "ensure_frida_server", lambda *a, **k: {"ok": True, "action": "already_running"}
+    )
+    monkeypatch.setattr(_prov, "install_apk", lambda apk, serial=None: {"ok": True, "detail": ""})
+    monkeypatch.setattr(
+        unpack_mod, "run",
+        lambda apk_path, *a, **k: seen.__setitem__("unpack_serial", k.get("serial"))
+        or _dynamic_result(STATUS_DONE),
+    )
+    monkeypatch.setattr(
+        capture_mod, "run",
+        lambda package, *a, **k: seen.__setitem__("capture_serial", k.get("serial"))
+        or _dynamic_result(STATUS_DONE, report_paths=["out/runtime_report.json"]),
+    )
+
+    auto.run("sample.apk", out_dir="out", serial=" pinned-device-01 ")
+    assert seen["unpack_serial"] == "pinned-device-01"
+    assert seen["capture_serial"] == "pinned-device-01"
+
+
 def test_auto_threads_static_report_into_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

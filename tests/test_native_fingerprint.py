@@ -597,3 +597,32 @@ def test_validate_elf_structure_accepts_adjacent_4kb_and_16kb_congruent_segments
         (6, 0x2000, 0x2000, 0x1000, 0x1000, 0x10000),
     )
     assert _validate_elf_structure(mixed_16k_overlap) == (False, -1)
+
+
+def test_bugly_weak_anchor_preserved_without_triggering_packing() -> None:
+    """libBugly.so 仅保留于共享 .so 弱锚与策略摘要，不触发加固判定且保持 RD7 规则摘要一致。"""
+    from fxapk.analyzers.packing import PackingAnalyzer
+    from fxapk.core import linkage
+    from fxapk.core._rd7_linkage import load_bundled_rule_calibration
+    from tests.conftest import FakeContext
+
+    corpus._packer_so_names.cache_clear()
+    try:
+        ctx = FakeContext(
+            native_libs=["lib/arm64-v8a/libBugly.so"],
+            dex_strings=[
+                "com.tencent.bugly.crashreport.CrashReport",
+                *[f"com.sample.demoapp.Class{i}" for i in range(1200)],
+            ],
+        )
+        res = PackingAnalyzer().analyze(ctx)
+        assert res.meta["is_hardened"] is False
+        assert res.meta["packed"] is None
+        assert corpus.native_anchor_weakness("lib/arm64-v8a/libBugly.so") is not None
+        digest, status = linkage._current_policy_metadata()
+        assert status == "complete"
+        assert digest == "c08ab9a3c742d2403e4642ca27131562ebbdf8dc704524f1be2ad75b692465f5"
+        cal = load_bundled_rule_calibration()
+        assert cal.rule_engine["policy_digest"] == digest
+    finally:
+        corpus._packer_so_names.cache_clear()

@@ -463,6 +463,23 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             ):
                 verdict = VERDICT_UNKNOWN
 
+            signals = _build_signals(signature, stack_hits, api_view)
+            if (
+                verdict == VERDICT_UNKNOWN
+                and rd8_meta.get("v2_v3_only") is True
+                and rd8_out is not None
+                and not is_dex_blind_env
+                and rd8_out.get("verdict") == VERDICT_REPACK_SUSPECTED
+            ):
+                verdict = VERDICT_REPACK_SUSPECTED
+                signals.append(
+                    {
+                        "id": "rd8-structural-repack",
+                        "direction": "repack",
+                        "detail": "未见 v1 签名块，RD8 静态特征提示疑似重打包",
+                    }
+                )
+
             prefix_candidates = (
                 rd8_out["isolated_package_prefix_candidates"]
                 if (rd8_out is not None and not is_dex_blind_env)
@@ -480,7 +497,7 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             meta.update(
                 {
                     "verdict": verdict,
-                    "signals": _build_signals(signature, stack_hits, api_view),
+                    "signals": signals,
                     "signature": signature,
                     "stack": {"families": stack_hits, "family_count": len(stack_hits)},
                     "api_paths": api_view,
@@ -491,7 +508,7 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
                     "rd8_isolation": rd8_block,
                 }
             )
-            if legacy_verdict == VERDICT_REPACK_SUSPECTED:
+            if verdict == VERDICT_REPACK_SUSPECTED:
                 result.findings.append(self._repack_finding(signature, stack_hits, so_map))
             elif verdict == VERDICT_SELF_BUILT:
                 result.findings.append(self._self_built_finding(signature, stack_hits))
@@ -563,7 +580,12 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             cert_count >= 1
             and not sig_files
             and not v1_present
-            and ("v2" in raw_schemes or "v3" in raw_schemes)
+            and (
+                not raw_schemes
+                or "v2" in raw_schemes
+                or "v3" in raw_schemes
+                or "v4" in raw_schemes
+            )
         )
         rd8_meta: dict[str, Any] = {
             "package_name": package_name,
@@ -714,7 +736,7 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             )
         else:
             lead_clause = (
-                f"静态元数据与有界包前缀结构提示宿主隔离异常（技术栈：{families}）——"
+                f"未见 v1 签名块，RD8 静态特征提示疑似重打包（技术栈：{families}）——"
             )
         evidences = [
             Evidence(source="resource", location=p, snippet="签名块文件（随机大写重签别名）")

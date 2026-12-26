@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING
 from fxapk.config.discover import classify_dead_drop_url
 from fxapk.core import infra
 from fxapk.core.tld_policy import BARE_STRICT_TLDS as _SAFE_BARE_TLDS
+from fxapk.core.tld_policy import url_host_tld_ok as _url_host_tld_ok
 from fxapk.core.models import (
     AnalyzerResult,
     Evidence,
@@ -62,9 +63,11 @@ from fxapk.analyzers._common import EndpointCollector
 from fxapk.core.textutil import as_str_list as _as_str_list
 from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
+from fxapk.core.textutil import ip_in_noise_list as _ip_in_noise_list
 from fxapk.core.textutil import ip_is_private as _ip_is_private
 from fxapk.core.textutil import is_noise_bare_ip as _is_noise_bare_ip
 from fxapk.core.textutil import looks_keyish as _looks_keyish
+from fxapk.core.textutil import parse_ip as _parse_ip
 from fxapk.core.textutil import parse_ipv4 as _parse_ipv4
 from fxapk.core.textutil import strip_url_tail as _strip_url_tail
 from fxapk.core.textutil import truncate as _short
@@ -126,9 +129,9 @@ _STRING_LITERAL_RE = re.compile(
     re.VERBOSE,
 )
 
-# 完整 URL（http/https）。host 到首个空白 / 引号 / 反引号 / 括号 / 反斜杠等终止。
+# 完整 URL（http/https/ws/wss/mqtt/mqtts，含 RFC 3986 方括号 IPv6 字面量）。
 _URL_RE = re.compile(
-    r"""https?://[^\s"'`<>()\[\]{}\\^|,;]+""",
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/?#@]+@)?(?:\[[^\s"'`<>()\[\]{}\\^|,;/]+\][^\s"'`<>()\[\]{}\\^|,;]*|\[[^\s"'`<>()\[\]{}\\^|,;]+|[^\s"'`<>()\[\]{}\\^|,;]+)""",
     re.IGNORECASE,
 )
 
@@ -747,12 +750,15 @@ class JsBundleAnalyzer(BaseAnalyzer):
                 continue
             host = _host_from_url(cleaned)
             if not host or not _valid_url_host(host):
+                if "://[" in cleaned or "@[" in cleaned:
+                    consumed.append((m.start(), m.start() + len(cleaned)))
                 continue
             if self._is_noise(cleaned, host, rules):
+                consumed.append((m.start(), m.start() + len(cleaned)))
                 continue
             consumed.append((m.start(), m.start() + len(cleaned)))
-            is_cleartext = cleaned.lower().startswith("http://")
-            host_ip = _parse_ipv4(host)
+            is_cleartext = cleaned.lower().startswith(("http" + "://", "ws" + "://", "mqtt" + "://"))
+            host_ip = _parse_ip(host)
             collector.add(
                 cleaned,
                 "url",
@@ -760,20 +766,21 @@ class JsBundleAnalyzer(BaseAnalyzer):
                 is_cleartext=is_cleartext,
                 is_private=(host_ip is not None and _ip_is_private(host_ip)) or _host_is_private(host),
             )
-            # 把 URL 的 host 作为独立 domain/ip 端点产出（富化器只作用于 domain/ip）。
+            # 把 URL 的 host 作为独立 domain/ip 端点产出（富化器只作用于 domain/ip），与 endpoints 同口径去噪。
             host_snippet = _short(raw, rules.snippet_max)
             if host_ip is not None:
-                collector.add(
-                    host,
-                    "ip",
-                    evidence(host_snippet, m.start()),
-                    is_private=_ip_is_private(host_ip),
-                )
-                # ★IP 与域名同样要打来源档：此前只有域名分支标 tier，IP 整类不降档，
-                #   于是第三方 bundle（ethers 等库）里硬编码的公共节点会以 is_c2=true
-                #   进调证出口——实测一份 vendor bundle 就送进 28 个这样的"目标"。
-                collector.mark_tier(host, infra.domain_source_tier(path, len(literal), context=self._tier_context))
-            elif _looks_like_domain(host):
+                ip_str = str(host_ip)
+                if not _ip_in_noise_list(host_ip, rules.noise_ips):
+                    collector.add(
+                        ip_str,
+                        "ip",
+                        evidence(host_snippet, m.start()),
+                        is_private=_ip_is_private(host_ip),
+                    )
+                    collector.mark_tier(ip_str, infra.domain_source_tier(path, len(literal), context=self._tier_context))
+            elif _looks_like_domain(host) and (
+                _url_host_tld_ok(host) or host.rsplit(".", 1)[-1].lower().startswith("xn--")
+            ):
                 collector.add(
                     host,
                     "domain",
@@ -988,6 +995,8 @@ class JsBundleAnalyzer(BaseAnalyzer):
     # ------------------------------------------------------------------
 
     def _is_noise(self, full: str, host: str, rules: _Rules) -> bool:
+        if "://" in full and infra.is_xml_namespace_url(full):
+            return True
         low_full = full.lower()
         for sub in rules.noise_substrings:
             if sub.lower() in low_full:

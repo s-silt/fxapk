@@ -219,3 +219,67 @@ def test_clean_scan_writes_no_coverage_keys() -> None:
     meta = _meta(_Ctx(files=["assets/ok.json"], contents={"assets/ok.json": b"nothing here"}))
     for suffix in ("list_failed", "read_failed", "oversize_skipped", "budget_exhausted"):
         assert f"card_merchant_{suffix}" not in meta
+
+
+def test_distant_known_infra_url_in_h5_bundle_does_not_suppress_real_hit() -> None:
+    """大 H5 bundle 头部含已知公共基础设施 URL 时，不得短路屏蔽远处（>1000 字符）真实关键词命中。"""
+    infra_host = ".".join(("res", "wx", "qq", "com"))
+    bundle = (
+        f'var sdkUrl = "https://{infra_host}/open/js/jweixin-1.6.0.js";\n'
+        + ("/* normal bundle padding */\n" * 50)
+        + 'var notice = "长期合作专业卡商一手货源";\n'
+    )
+    leads = _leads(
+        _Ctx(
+            files=["assets/www/app.js"],
+            contents={"assets/www/app.js": bundle.encode("utf-8")},
+        )
+    )
+    assert len(leads) == 1
+    assert "卡商" in leads[0].value
+    assert "卡商" in leads[0].source_refs[0].snippet
+
+
+def test_nearby_known_infra_url_still_suppresses_while_later_hit_survives() -> None:
+    """近邻窗口内已知基础设施 URL 仍抑制该处命中，但同文件远处另一处命中仍可被检出。"""
+    docs_host = ".".join(("docs", "aliyun", "com"))
+    bundle = (
+        f'var doc = "https://{docs_host}/guide 卡商示例";\n'
+        + ("/* bundle body */\n" * 40)
+        + 'var ad = "专业卡商批发渠道";\n'
+    )
+    leads = _leads(
+        _Ctx(
+            files=["assets/www/bundle.js"],
+            contents={"assets/www/bundle.js": bundle.encode("utf-8")},
+        )
+    )
+    assert len(leads) == 1
+    assert "卡商" in leads[0].value
+    assert docs_host not in leads[0].source_refs[0].snippet
+
+
+def test_long_known_infra_url_overlapping_window_still_suppresses_hit() -> None:
+    """超长（>600 字符）已知基础设施 URL 尾部与近邻窗口重叠时，须回溯至完整 URL 令牌并抑制该处命中。"""
+    docs_host = ".".join(("docs", "aliyun", "com"))
+    long_url = f"https://{docs_host}/" + ("segment/" * 80) + "guide"
+    assert len(long_url) > 600
+    assert _leads(_Ctx(dex=[f"{long_url} 卡商接入示例"])) == []
+    # 超过窗口距离的另一处仍正常检出
+    bundle = f"{long_url} 卡商接入示例" + ("/* pad */\n" * 60) + "专业卡商一手货源"
+    leads = _leads(_Ctx(files=["assets/www/long.js"], contents={"assets/www/long.js": bundle.encode("utf-8")}))
+    assert len(leads) == 1
+    assert "卡商" in leads[0].value
+
+
+def test_long_alnum_blob_with_url_scans_in_linear_time() -> None:
+    """长连续字母数字块与 URL 共现时，单趟无正则 URL 区间预计算保持线性耗时（<1s）。"""
+    import time
+
+    blob = "https://a.example.test " + ("a" * 200_000) + " 专业卡商一手货源"
+    t0 = time.perf_counter()
+    leads = _leads(_Ctx(dex=[blob]))
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"expected linear scan <1s, took {elapsed:.3f}s"
+    assert len(leads) == 1
+    assert "卡商" in leads[0].value

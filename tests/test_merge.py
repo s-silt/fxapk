@@ -1923,3 +1923,103 @@ def test_merge_refresh_preserves_confirmed_visibility_gap_after_metadata_trim(
     assert current["sources"]["dex"]["visibility"] == visibility.VIS_STUB_ONLY
     assert "static_endpoint_exhaustive" in current["blocked_claims"]
     assert any("沿用先前快照" in w for w in current["sources"]["dex"]["why"])
+
+
+def test_merge_runtime_databases_distinguishes_plain_sqlite_from_sqlcipher(tmp_path) -> None:  # noqa: ANN001
+    """平台明文 SQLiteDatabase：已回拉则抠值；未回拉产“明文库未回拉”而非 SQLCipher 加密库线索。"""
+    from tests.test_victim_db import _build_plain_db, _dump_db, _make_report, _write_runtime_report
+
+    plain_where = "android.database.sqlite.SQLiteDatabase.openDatabase"
+    pulled = _dump_db(tmp_path) / "chat.db"
+    _build_plain_db(pulled)
+    rr = _write_runtime_report(
+        tmp_path,
+        sqlcipher_events=[
+            {"event": "key_only", "db_path": "/data/data/com.test.app/databases/chat.db",
+             "plain_path": None, "where": plain_where},
+            {"event": "key_only", "db_path": "/data/data/com.test.app/databases/cache.db",
+             "plain_path": None, "where": plain_where},
+            {"event": "key_only", "db_path": "/data/data/com.test.app/databases/secure.db",
+             "plain_path": None, "key": "s3c\u20263456",
+             "where": "net.sqlcipher.database.SQLiteDatabase.openOrCreateDatabase"},
+        ],
+    )
+    rep = _make_report()
+    merge.merge_runtime_databases(rep, rr)
+    values = [lead.value for lead in rep.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert any(v.startswith("DB:chat.db/") for v in values)
+    assert "DB(\u660e\u6587\u5e93\u672a\u56de\u62c9):cache.db" in values
+    assert "DB(\u52a0\u5bc6\u672a\u5bfc\u51fa):cache.db" not in values
+    assert "DB(\u52a0\u5bc6\u672a\u5bfc\u51fa):chat.db" not in values
+    assert "DB(\u52a0\u5bc6\u672a\u5bfc\u51fa):secure.db" in values
+
+
+def test_merge_plain_sqlite_fallback_only_for_primary_user_storage(tmp_path) -> None:  # noqa: ANN001
+    """工作资料/设备加密存储的同名库不得回退误读主用户副本，降级为明文库未回拉。"""
+    from tests.test_victim_db import _build_plain_db, _dump_db, _make_report, _write_runtime_report
+
+    _build_plain_db(_dump_db(tmp_path) / "chat.db")
+    plain_where = "android.database.sqlite.SQLiteDatabase.openDatabase"
+    rr = _write_runtime_report(
+        tmp_path,
+        sqlcipher_events=[
+            {"event": "key_only", "db_path": "/data/user/10/com.test.app/databases/chat.db",
+             "plain_path": None, "where": plain_where},
+        ],
+    )
+    rep = _make_report()
+    merge.merge_runtime_databases(rep, rr)
+    values = [lead.value for lead in rep.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert values == ["DB(\u660e\u6587\u5e93\u672a\u56de\u62c9):chat.db"]
+
+    # 反向撞名：主用户普通存储 de0_chat.db 未绑定时，不得裸名误读 DE 存储回拉的 de0_chat.db。
+    _build_plain_db(_dump_db(tmp_path) / "de0_chat.db")
+    rr2 = _write_runtime_report(
+        tmp_path,
+        sqlcipher_events=[
+            {"event": "key_only", "db_path": "/data/data/com.test.app/databases/de0_chat.db",
+             "plain_path": None, "where": plain_where},
+        ],
+    )
+    rep2 = _make_report()
+    merge.merge_runtime_databases(rep2, rr2)
+    values2 = [lead.value for lead in rep2.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert values2 == ["DB(\u660e\u6587\u5e93\u672a\u56de\u62c9):de0_chat.db"]
+
+
+def test_merge_plain_sqlite_respects_capture_unbound_conclusion(tmp_path) -> None:  # noqa: ANN001
+    """capture 已判定未绑定（plain_bound=False）时，预置的同名无关文件不得被裸名回退采信。"""
+    from tests.test_victim_db import _build_plain_db, _dump_db, _make_report, _write_runtime_report
+
+    _build_plain_db(_dump_db(tmp_path) / "chat.db")
+    plain_where = "android.database.sqlite.SQLiteDatabase.openDatabase"
+    event = {"event": "key_only", "db_path": "/data/data/com.test.app/databases/chat.db",
+             "plain_path": None, "where": plain_where}
+    rr = _write_runtime_report(tmp_path, sqlcipher_events=[{**event, "plain_bound": False}])
+    rep = _make_report()
+    merge.merge_runtime_databases(rep, rr)
+    values = [lead.value for lead in rep.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert values == ["DB(\u660e\u6587\u5e93\u672a\u56de\u62c9):chat.db"]
+
+    # plain_bound=False 但设备侧 plain_path 指向本 run dump_db/chat.db：仍不得采信。
+    rr_forged = _write_runtime_report(tmp_path, sqlcipher_events=[
+        {**event, "plain_bound": False, "plain_path": str(_dump_db(tmp_path) / "chat.db")}])
+    rep_forged = _make_report()
+    merge.merge_runtime_databases(rep_forged, rr_forged)
+    forged = [lead.value for lead in rep_forged.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert forged == ["DB(\u660e\u6587\u5e93\u672a\u56de\u62c9):chat.db"]
+
+    # plain_bound=True 且 plain_path 为本 run 绑定副本：正常只读抠值。
+    rr_bound = _write_runtime_report(tmp_path, sqlcipher_events=[
+        {**event, "plain_bound": True, "plain_path": str(_dump_db(tmp_path) / "chat.db")}])
+    rep_bound = _make_report()
+    merge.merge_runtime_databases(rep_bound, rr_bound)
+    bound = [lead.value for lead in rep_bound.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert any(v.startswith("DB:chat.db/") for v in bound)
+
+    # 无 plain_bound 字段的旧版报告仍保留主用户裸名回退。
+    rr_legacy = _write_runtime_report(tmp_path, sqlcipher_events=[event])
+    rep_legacy = _make_report()
+    merge.merge_runtime_databases(rep_legacy, rr_legacy)
+    legacy = [lead.value for lead in rep_legacy.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert any(v.startswith("DB:chat.db/") for v in legacy)
