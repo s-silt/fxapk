@@ -3,6 +3,13 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## Unreleased
+
+### 测试与 CI
+- Windows CI 的 pytest 步骤由 624–713 秒降到 516–563 秒（合入后 master 连续 3 次，约快 15%）；用例集合、断言与 CI 门禁不变，macOS 无明显变化。
+- 新增 pytest 标记 `heavy(seconds, group)`：`--dist worksteal` 下长耗时用例分摊到各 worker 开头，同 `group` 的用例排进同一进程；`loadscope` 与串行运行的顺序不变。
+- `tests/contracts` 下三份 meta 契约在同一进程内共享一次全仓扫描，各自取独立深拷贝。
+
 ## 2.9.0
 
 ### DEX 字符串覆盖上限
