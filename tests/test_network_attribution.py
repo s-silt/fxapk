@@ -3,6 +3,7 @@ passive discipline, and the anti-over-inference acceptance negatives."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import sys
@@ -1095,9 +1096,17 @@ def test_role_feature_adapter_decoupled_from_dict_schema() -> None:
         business_api_paths=frozenset({"/api/order"}), login_paths=frozenset({"/login"}),
         has_cloaking_host=False, max_overseas_ts=110.0, target_attributed=True)
     signals = {f.signal.value for f in RoleFeatureAdapter.from_attribution(ip, attribution, observations)}
-    # 境内直连 + 业务/登录 + 同轮紧邻 ≤15s 连境外——全从 typed 字段派生，无 dict 参与
+    # 境内直连 + 业务/登录——全从 typed 字段派生，无 dict 参与
+    assert {"direct_connection", "domestic_network", "business_api", "login_endpoint"} <= signals
+    # 只有 max_overseas_ts、没有同轮境外接触记录：不授 subsequent_overseas_connection
+    assert "subsequent_overseas_connection" not in signals
+    # 同轮 + 目标已归因 + 紧邻 ≤15s 的境外接触记录齐备才授信（同样只读 typed 字段）
+    same_round = dataclasses.replace(
+        observations, observation_round="round-1", overseas_contacts=(("round-1", 110.0),))
+    same_round_signals = {
+        f.signal.value for f in RoleFeatureAdapter.from_attribution(ip, attribution, same_round)}
     assert {"direct_connection", "domestic_network", "business_api",
-            "login_endpoint", "subsequent_overseas_connection"} <= signals
+            "login_endpoint", "subsequent_overseas_connection"} <= same_round_signals
 
     # 拦截节点：runtime_signal_ok=False → 一切**运行时行为**信号被抑制；纯归属**资源事实**（domestic_network /
     #   non_public_cdn=idc 无 tier）不受影响照发——区分"行为"与"资源"正是不变量核心。
@@ -1105,7 +1114,8 @@ def test_role_feature_adapter_decoupled_from_dict_schema() -> None:
         endpoint_value="183.192.65.101", is_this_ip=True, is_intercept=True,
         contact_observed=True, asn_country="CN", first_contact_ts=100.0,
         business_api_paths=frozenset({"/api/order"}), login_paths=frozenset(),
-        has_cloaking_host=True, max_overseas_ts=110.0, target_attributed=True)
+        has_cloaking_host=True, max_overseas_ts=110.0, target_attributed=True,
+        observation_round="round-1", overseas_contacts=(("round-1", 110.0),))
     blocked = {f.signal.value for f in RoleFeatureAdapter.from_attribution(ip, attribution, intercepted)}
     assert blocked == {"domestic_network", "non_public_cdn"}  # 仅资源事实，无一行为信号
     assert not ({"direct_connection", "business_api", "login_endpoint",

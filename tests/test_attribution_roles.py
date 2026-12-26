@@ -949,3 +949,87 @@ def test_subsequent_overseas_connection_requires_target_attributed_same_round_wi
     )
     emitted = {f.signal for f in RoleFeatureAdapter.from_attribution(ip_ent, attr_view, obs_empty_tuple)}
     assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION not in emitted
+
+
+def test_subsequent_overseas_connection_not_granted_from_max_overseas_ts_alone() -> None:
+    """A37：只有 max_overseas_ts（无 overseas_contacts 接触记录）时，即使时间差在 15 秒内也不授信。"""
+    from fxapk.attribution.assemble import (
+        InfrastructureAttribution,
+        NetworkObservations,
+        RoleFeatureAdapter,
+        _ip_entity,
+        _ip_signal_features,
+    )
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    # 1) typed 视图：其余条件（境内自身 IP、运行时接触、目标归因、轮次、时刻）全部满足，仅缺接触记录。
+    ip_ent = _entity("203.0.113.10")
+    attr_view = InfrastructureAttribution(
+        country="CN", origin_category="idc", hosting_category="idc", edge_tier=None, edge_name=None
+    )
+    scalar_only = NetworkObservations(
+        endpoint_value="203.0.113.10",
+        is_this_ip=True,
+        is_intercept=False,
+        contact_observed=True,
+        asn_country="CN",
+        first_contact_ts=100.0,
+        business_api_paths=frozenset(),
+        login_paths=frozenset(),
+        has_cloaking_host=False,
+        max_overseas_ts=105.0,
+        target_attributed=True,
+        observation_round="round-1",
+    )
+    assert scalar_only.overseas_contacts is None
+    emitted = {f.signal for f in RoleFeatureAdapter.from_attribution(ip_ent, attr_view, scalar_only)}
+    assert RoleSignal.DIRECT_CONNECTION in emitted
+    assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION not in emitted
+
+    # 对照：同一视图补上同轮、Δt=5s 的境外接触记录即授信，说明上面的拒绝只因缺少接触记录。
+    with_contact = dataclasses.replace(scalar_only, overseas_contacts=(("round-1", 105.0),))
+    emitted_with_contact = {
+        f.signal for f in RoleFeatureAdapter.from_attribution(ip_ent, attr_view, with_contact)
+    }
+    assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION in emitted_with_contact
+
+    # 2) 端点入口 _ip_signal_features：只传 max_overseas_ts 同样不授信。
+    entry: dict[str, object] = {
+        "ip": "203.0.113.10",
+        "country": "CN",
+        "origin_network": {"asn": 4134, "category": "idc"},
+        "hosting_provider": {"category": "idc"},
+        "edge_provider": {"tier": None},
+    }
+    endpoint = Endpoint(
+        value="203.0.113.10",
+        kind="ip",
+        enrichment={
+            "source_status": {"asn": {"status": "hit"}},
+            "asn": {"country": "CN"},
+            "runtime": {"first_contact_ts": 100.0, "target_attributed": True},
+            "attribution": {"ips": [entry]},
+        },
+        evidences=[
+            Evidence(source="runtime", location="round-1::pcap", scope=EvidenceScope.CASE_EVIDENCE)
+        ],
+    )
+    endpoint_ip = _ip_entity("203.0.113.10")
+    assert endpoint_ip is not None
+    scalar_signals = {
+        f.signal
+        for f in _ip_signal_features(endpoint_ip, entry, endpoint=endpoint, max_overseas_ts=105.0)
+    }
+    assert RoleSignal.DIRECT_CONNECTION in scalar_signals
+    assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION not in scalar_signals
+    contact_signals = {
+        f.signal
+        for f in _ip_signal_features(
+            endpoint_ip,
+            entry,
+            endpoint=endpoint,
+            max_overseas_ts=105.0,
+            overseas_contacts=(("round-1", 105.0),),
+        )
+    }
+    assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION in contact_signals

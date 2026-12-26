@@ -3363,7 +3363,7 @@ def reconcile_inventory(
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         return {
             "input_kind": input_kind,
-            "applied": apply,
+            "applied": False,
             "added": 0,
             "case_bound": 0,
             "counts": {**counts, "invalid_report": 1},
@@ -3395,7 +3395,7 @@ def reconcile_inventory(
             counts["invalid_report"] = 1
             return {
                 "input_kind": input_kind,
-                "applied": apply,
+                "applied": False,
                 "added": 0,
                 "case_bound": 0,
                 "counts": counts,
@@ -3539,7 +3539,7 @@ def reconcile_inventory(
 
     return {
         "input_kind": input_kind,
-        "applied": apply,
+        "applied": effective_apply,
         "added": added,
         "case_bound": bound,
         "counts": counts,

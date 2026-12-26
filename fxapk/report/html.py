@@ -656,19 +656,23 @@ def _render_template(template: Any, report: Report) -> str:
     ):
         refs = serialized_lead_case_evidence_refs(serialized_projection, serialized_lead)
         admitted = admitted_refs(refs, "lead_priority")
-        if admitted:
+        if admitted and _advice_of(lead) == ADVICE_NEED:
             lead.source_refs = [_evidence_from_dict(ref) for ref in admitted]
         elif _advice_of(lead) != ADVICE_NEED:
             from fxapk.core.models import EvidenceScope
 
+            # 待复核线索保留全部原始出处；已准入的引用维持原 scope，其余按下方规则降级。
+            admitted_ids = {evidence_identity(ref) for ref in admitted}
             preserved = [deepcopy(ev) for ev in lead.source_refs]
-            seen_ids = {
+            preserved_ids = [
                 evidence_identity(report_json._to_jsonable(ev)) for ev in preserved
-            }
+            ]
+            seen_ids = set(preserved_ids)
             for ref in refs:
                 ident = evidence_identity(ref)
                 if ident not in seen_ids:
                     preserved.append(_evidence_from_dict(ref))
+                    preserved_ids.append(ident)
                     seen_ids.add(ident)
             if (
                 not preserved
@@ -682,9 +686,13 @@ def _render_template(template: Any, report: Report) -> str:
                     ident = evidence_identity(report_json._to_jsonable(ep_ev))
                     if ident not in seen_ids:
                         preserved.append(deepcopy(ep_ev))
+                        preserved_ids.append(ident)
                         seen_ids.add(ident)
-            for ev_item in preserved:
-                if getattr(ev_item, "scope", None) is EvidenceScope.CASE_EVIDENCE:
+            for ev_item, ident in zip(preserved, preserved_ids, strict=True):
+                if (
+                    getattr(ev_item, "scope", None) is EvidenceScope.CASE_EVIDENCE
+                    and ident not in admitted_ids
+                ):
                     ev_item.scope = EvidenceScope.LEGACY_UNSPECIFIED
             lead.source_refs = preserved
         else:

@@ -597,6 +597,30 @@ _BENIGN_NUMERIC_KEYS: frozenset[str] = frozenset(
         "lang",
     }
 )
+#: 明确是普通数值配置的键（端口/超时）；仅 4–8 位纯数字不足以把它们误判成 OTP。
+_BENIGN_CONFIG_NUMERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "apiport",
+        "serverport",
+        "listenport",
+        "localport",
+        "remoteport",
+        "hostport",
+        "proxyport",
+        "clientport",
+        "serviceport",
+        "timeout",
+        "apitimeout",
+        "connecttimeout",
+        "connectiontimeout",
+        "requesttimeout",
+        "readtimeout",
+        "writetimeout",
+        "sockettimeout",
+        "timeout_ms",
+        "timeoutms",
+    }
+)
 _SENSITIVE_HEADER_KEYS: frozenset[str] = frozenset(
     {"authorization", "cookie", "token", "access-token", "x-token", "x-auth-token", "x-access-token"}
 )
@@ -725,6 +749,10 @@ def _is_otp_kv(low_key: str, raw_val: str) -> bool:
         return False
     if low_key in _RESOURCE_ATTRIBUTION_KEYS or low_key in _BENIGN_NUMERIC_KEYS:
         return False
+    # 仅豁免明确的普通配置键（端口/超时）本身；不得用 _port/_timeout 后缀放行
+    # otp_port/pin_timeout 这类带 OTP 特征的键，也不放行未知短键（如 x_port）。
+    if low_key in _BENIGN_CONFIG_NUMERIC_KEYS:
+        return False
     if any(tok in low_key for tok in ("otp", "sms_code", "smscode", "verify", "vcode", "passcode", "pin")):
         return True
     return 0 < len(low_key) <= 12
@@ -758,6 +786,40 @@ def _strip_fallback_url(url: str) -> str:
     return _mask_jwts(base)
 
 
+#: 白名单资源归属键取值开头的连续标识符部分（在首个非标识符字符处结束）。
+_ANCHOR_VALUE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:@%+/-]*")
+_QUERY_DELIMITER_RE = re.compile(r"([?&])")
+
+
+def _mask_phone_numbers_keeping_query_anchors(text: str) -> str:
+    """手机号打码，但保留内嵌 URL 查询串里白名单资源归属键的取值。
+
+    内嵌 URL 的参数已由 :func:`_desensitize_url` 逐个处理；在其结果上再整体打码，会把形似手机号的
+    归属锚点（如 11 位商户号）误抹。这里只豁免查询串里白名单键取值开头的连续标识符部分（键名判定
+    与 ``_desensitize_url`` 相同：百分号解码、去空白、小写），参数名、其它参数值以及紧跟在取值
+    后面的文本照常打码。
+    """
+    if "://" not in text:
+        return _mask_phone_numbers(text)
+    parts: list[str] = []
+    pos = 0
+    for match in _EMBEDDED_URL_RE.finditer(text):
+        head, sep, query = match.group(0).partition("?")
+        parts.append(_mask_phone_numbers(text[pos:match.start()] + head))
+        parts.append(sep)
+        for piece in _QUERY_DELIMITER_RE.split(query):
+            key, eq, value = piece.partition("=")
+            if eq and unquote_plus(key).strip().lower() in _RESOURCE_ATTRIBUTION_KEYS:
+                token = _ANCHOR_VALUE_TOKEN_RE.match(value)
+                keep = token.group(0) if token is not None else ""
+                parts.append(f"{key}={keep}{_mask_phone_numbers(value[len(keep):])}")
+            else:
+                parts.append(_mask_phone_numbers(piece))
+        pos = match.end()
+    parts.append(_mask_phone_numbers(text[pos:]))
+    return "".join(parts)
+
+
 def _scrub_inline_text(text: str, _depth: int = 0) -> str:
     cleaned = text
     if "://" in cleaned:
@@ -766,7 +828,7 @@ def _scrub_inline_text(text: str, _depth: int = 0) -> str:
         else:
             cleaned = _EMBEDDED_URL_RE.sub(lambda m: _desensitize_url(m.group(0), _depth + 1), cleaned)
     cleaned = _MATRIX_SESSION_RE.sub("", cleaned)
-    return _mask_jwts(_mask_phone_numbers(cleaned))
+    return _mask_jwts(_mask_phone_numbers_keeping_query_anchors(cleaned))
 
 
 def _desensitize_url(url: str, _depth: int = 0) -> str:

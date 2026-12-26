@@ -394,6 +394,26 @@ def test_clean_exit_utf8_stdout_and_env_passthrough() -> None:
     assert "env-穿透" in res.stdout, "自定义 env 未穿过门进程传到命令"
 
 
+def test_invalid_utf8_stderr_and_stdout_decoded_with_replacement() -> None:
+    """A37 回归（等价于被删的 test_html_to_pdf_decodes_output_as_utf8）：子进程输出非法 UTF-8 字节时，
+    必须显式 UTF-8 + errors=replace 解码，不得抛 UnicodeDecodeError 或丢诊断。"""
+    res = proctree.run_owned(
+        [
+            sys.executable, "-c",
+            "import sys; "
+            "sys.stderr.buffer.write(b'bad-\\xff\\xfe-stderr'); sys.stderr.buffer.flush(); "
+            "sys.stdout.buffer.write(b'bad-\\xff\\xfe-stdout'); sys.stdout.buffer.flush()",
+        ],
+        timeout=30.0,
+    )
+    assert res.returncode == 0
+    assert res.timed_out is False
+    assert res.ownership_complete and res.termination_complete
+    assert res.stderr == "bad-\ufffd\ufffd-stderr"
+    assert res.stdout == "bad-\ufffd\ufffd-stdout"
+    assert "中文-jadx-输出" not in res.stdout
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object fail-closed 路径")
 def test_windows_job_failure_fails_closed_command_never_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path,  # noqa: ANN001

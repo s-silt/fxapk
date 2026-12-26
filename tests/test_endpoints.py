@@ -1059,3 +1059,134 @@ def test_endpoints_extracts_bracketed_ipv6_and_mqtts_urls() -> None:
     assert eps.get(mqtt_url) is not None
     assert eps[mqtt_url].is_cleartext is True
 
+
+def test_overlong_port_urls_do_not_abort_any_analyzer_scan(monkeypatch, tmp_path) -> None:
+    """端口为 5000 位数字的 URL 只被丢弃：endpoints / js_bundle / jadx 真入口均不因它中断扫描，
+    同一输入里的正常端点照常产出。"""
+    from pathlib import Path
+
+    from fxapk.analyzers import jadx
+    from fxapk.analyzers.js_bundle import JsBundleAnalyzer
+    from fxapk.core import proctree
+
+    https_s = "https" + "://"
+    # 带前导零、数值为 443 的 5000 位端口串：不限长就 int() 的实现在解释器设有整数转换位数上限时
+    # 抛异常并中断扫描，上限关闭时则按端口 443 误收——两种解释器配置下都能检出。
+    overlong = "0" * 4997 + "443"
+    v6_bad = f"{https_s}[2001:db8::5]:{overlong}/v6"
+    host_bad = f"{https_s}overlong-port.example.org:{overlong}/plain"
+    keep_url = f"{https_s}keep.example.org/ok"
+
+    def _assert_clean(values: set[str], channel: str) -> None:
+        assert keep_url in values, f"{channel}: 同一输入里的正常 URL 丢失"
+        assert {"keep.example.org"} <= values, f"{channel}: 正常 URL 的主机端点丢失"
+        assert all(overlong not in value for value in values), f"{channel}: 超长端口 URL 被产出"
+        assert "2001:db8::5" not in values, f"{channel}: 超长端口的方括号 IPv6 主机被产出"
+
+    dex_result = _analyze(dex_strings=[f"{v6_bad} {host_bad} {keep_url}"])
+    assert dex_result.error is None
+    _assert_clean(set(_by_value(dex_result)), "endpoints/dex")
+
+    cfg = f'{{"a": "{v6_bad}", "b": "{host_bad}", "c": "{keep_url}"}}'
+    res_result = _analyze(files={"assets/cfg.json": cfg.encode("utf-8")})
+    assert res_result.error is None
+    _assert_clean(set(_by_value(res_result)), "endpoints/resource")
+
+    js_code = f'const a = "{v6_bad}"; const b = "{host_bad}"; const c = "{keep_url}";\n'
+    js_result = JsBundleAnalyzer().analyze(
+        FakeContext(files={"assets/www/app.js": js_code.encode("utf-8")})
+    )
+    assert js_result.error is None
+    _assert_clean({ep.value for ep in js_result.endpoints}, "js_bundle")
+
+    java = (
+        "public class C {\n"
+        f'  String a = "{v6_bad}";\n'
+        f'  String b = "{host_bad}";\n'
+        f'  String c = "{keep_url}";\n'
+        "}\n"
+    )
+
+    def _run_owned(cmd, *, timeout, env=None):  # noqa: ANN001
+        pkg = Path(cmd[cmd.index("-d") + 1]) / "sources" / "com" / "x"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "C.java").write_text(java, encoding="utf-8")
+        return proctree.OwnedRun(
+            returncode=0, stdout="", stderr="", timed_out=False, ownership_complete=True,
+            termination_complete=True, forced_tree_kill=False, reason_codes=(),
+        )
+
+    monkeypatch.setattr(jadx.tools, "resolve_jadx", lambda: (["jadx"], {}))
+    monkeypatch.setattr(jadx.proctree, "run_owned", _run_owned)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04placeholder")
+    jadx_result = jadx.JadxAnalyzer().analyze(FakeContext(apk_path=str(apk)))
+    assert jadx_result.error is None
+    assert jadx_result.meta["jadx_status"] == "ok"
+    assert jadx_result.meta["jadx_receipt"]["scan"]["scan_exceptions"] == 0
+    _assert_clean({ep.value for ep in jadx_result.endpoints}, "jadx")
+
+
+def test_zero_padded_overlong_port_in_scanned_literal_is_rejected(monkeypatch, tmp_path) -> None:
+    """js_bundle 与 jadx 只扫描不超过 4096 字符的字符串字面量：5000 位端口的 URL 进不了它们的
+    URL 解析，test_overlong_port_urls_do_not_abort_any_analyzer_scan 对这两个分析器只验证了不中断。
+    这里用能进入扫描的 3000 位前导零端口（数值 443）确认两者的真入口同样拒收，而不是按端口 443
+    收下主机；与解释器的整数转换位数上限无关。"""
+    from pathlib import Path
+
+    from fxapk.analyzers import jadx
+    from fxapk.analyzers.js_bundle import JsBundleAnalyzer
+    from fxapk.core import proctree
+
+    https_s = "https" + "://"
+    padded = "0" * 2997 + "443"
+    v6_bad = f"{https_s}[2001:db8::6]:{padded}/v6"
+    host_bad = f"{https_s}padded-port.example.org:{padded}/plain"
+    # 对照：不短于上面两条字面量的正常 URL 能被抽到，说明这个长度的字面量确实进入了扫描。
+    keep_url = f"{https_s}keep.example.org/ok/" + "a" * 3040
+    assert len(keep_url) >= max(len(v6_bad), len(host_bad))
+
+    js_code = f'const a = "{v6_bad}"; const b = "{host_bad}"; const c = "{keep_url}";\n'
+    js_result = JsBundleAnalyzer().analyze(
+        FakeContext(files={"assets/www/app.js": js_code.encode("utf-8")})
+    )
+    assert js_result.error is None
+
+    java = (
+        "public class C {\n"
+        f'  String a = "{v6_bad}";\n'
+        f'  String b = "{host_bad}";\n'
+        f'  String c = "{keep_url}";\n'
+        "}\n"
+    )
+
+    def _run_owned(cmd, *, timeout, env=None):  # noqa: ANN001
+        pkg = Path(cmd[cmd.index("-d") + 1]) / "sources" / "com" / "x"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "C.java").write_text(java, encoding="utf-8")
+        return proctree.OwnedRun(
+            returncode=0, stdout="", stderr="", timed_out=False, ownership_complete=True,
+            termination_complete=True, forced_tree_kill=False, reason_codes=(),
+        )
+
+    monkeypatch.setattr(jadx.tools, "resolve_jadx", lambda: (["jadx"], {}))
+    monkeypatch.setattr(jadx.proctree, "run_owned", _run_owned)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04placeholder")
+    jadx_result = jadx.JadxAnalyzer().analyze(FakeContext(apk_path=str(apk)))
+    assert jadx_result.error is None
+    assert jadx_result.meta["jadx_status"] == "ok"
+    assert jadx_result.meta["jadx_receipt"]["scan"]["scan_exceptions"] == 0
+
+    produced = {
+        "js_bundle": {ep.value for ep in js_result.endpoints},
+        "jadx": {ep.value for ep in jadx_result.endpoints},
+    }
+    for channel, values in produced.items():
+        assert keep_url in values, f"{channel}: 等长的正常 URL 未被抽到，超长端口字面量未必进入了扫描"
+    # 各分析器误收的端点（含该端口串的 URL，或其方括号 IPv6 主机）应为空。
+    accepted = {
+        channel: sorted(v[:48] for v in values if padded in v or v == "2001:db8::6")
+        for channel, values in produced.items()
+    }
+    assert accepted == {"js_bundle": [], "jadx": []}
