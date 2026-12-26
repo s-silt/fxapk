@@ -476,6 +476,13 @@ _DEOBF_GAP_REASONS = {
     "decode_limit": "超出 DecodeLimits 未并入",
 }
 _DEOBF_GAP_UNITS = {"dex": "个 DEX", "classes": "个类", "methods": "个方法", "budget": "次 DEX 调用", "records": "条已还原记录"}
+_DEOBF_METHOD_COUNTS = (
+    ("deobf_methods_attempted", "尝试"),
+    ("deobf_methods_completed", "完成"),
+    ("deobf_methods_skipped", "跳过"),
+    ("deobf_methods_interrupted", "中途中断"),
+    ("deobf_methods_not_reached", "未到达"),
+)
 
 
 def _dex_deobf_gap_detail(decoded: dict) -> list[str]:
@@ -489,6 +496,9 @@ def _dex_deobf_gap_detail(decoded: dict) -> list[str]:
                 if reason == "code_units_over_limit" and type(largest) is int and largest > 0:
                     text += f"（最长 {largest} 代码单元）"
                 parts.append(text)
+    counts = [(label, decoded.get(key)) for key, label in _DEOBF_METHOD_COUNTS]
+    if parts and all(type(n) is int for _, n in counts):
+        parts.append("方法" + "、".join(f"{label} {n}" for label, n in counts))
     return [_DEX_DEOBF_GAP_PREFIX + "；".join(parts)] if parts else []
 
 
@@ -554,7 +564,10 @@ _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
 
 
 def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
-    """DEX 层可见性 + 判定依据：``_DEX_RULES`` 按优先级首个命中定档；全未命中 = 已扫描完整。"""
+    """DEX 层可见性 + 判定依据：``_DEX_RULES`` 按优先级首个命中定档；全未命中 = 已扫描完整。
+
+    定档只看首个命中；判定依据另外按规则顺序追加其余命中规则的原因（去重），高优先级档位不遮蔽其他缺口。
+    """
     if _norm_platform(meta) not in {"android", "web"}:
         default: tuple[str, str | None] = (
             VIS_UNKNOWN,
@@ -562,7 +575,12 @@ def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
         )
     else:
         default = (VIS_COMPLETE, None)
-    return _ordered_visibility(meta, _DEX_RULES, default)
+    status, why = _ordered_visibility(meta, _DEX_RULES, default)
+    for rule in _DEX_RULES:
+        produced = rule.evaluate(meta)
+        if isinstance(produced, Mapping) and isinstance(produced.get("status"), str):
+            why.extend(w for w in produced.get("why") or () if isinstance(w, str) and w not in why)
+    return status, why
 
 
 def _java_complete_conflicts(receipt: Mapping[str, object]) -> bool:
@@ -1543,21 +1561,21 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
         decoded = meta.get("dex_decode_visibility")
         main_vis = meta.get("main_dex_visibility")
         extra_vis = meta.get("extra_dex_visibility")
-        deobf_only = (
-            isinstance(dex_why, list)
-            and _DEX_DEOBF_PARTIAL_REASON in dex_why
-            and not any(
+        deobf_hit = isinstance(dex_why, list) and _DEX_DEOBF_PARTIAL_REASON in dex_why
+        other_partial = (
+            not deobf_hit
+            or any(
                 isinstance(w, str)
                 and w not in (_DEX_DEOBF_PARTIAL_REASON, RESTORED_SOURCE_NOTE)
                 and not w.startswith(("原包加固", _DEX_DEOBF_GAP_PREFIX))
-                for w in dex_why
+                for w in (dex_why if isinstance(dex_why, list) else ())
             )
-            and not meta.get("dex_strings_truncated")
-            and not (isinstance(decoded, dict) and decoded.get("status") == "partial")
-            and not (isinstance(main_vis, dict) and main_vis.get("complete") is False)
-            and not (isinstance(extra_vis, dict) and int(extra_vis.get("failed") or 0) > 0)
+            or bool(meta.get("dex_strings_truncated"))
+            or (isinstance(decoded, dict) and decoded.get("status") == "partial")
+            or (isinstance(main_vis, dict) and main_vis.get("complete") is False)
+            or (isinstance(extra_vis, dict) and int(extra_vis.get("failed") or 0) > 0)
         )
-        if deobf_only:
+        if deobf_hit:
             if isinstance(decoded, dict) and decoded.get("status") == "complete":
                 actions.append(
                     "DEX 静态字节码反混淆触发预算上限（DeobfBudget，原始字符串池已完整读取）："
@@ -1567,7 +1585,7 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
                 actions.append(
                     "DEX 静态字节码反混淆触发预算上限（部分方法未完成扫描）；调大 DeobfBudget 或配合动态/JADX 复核"
                 )
-        else:
+        if other_partial:
             actions.append("DEX 字符串被截断：调高扫描上限或分片重跑，确认截断段内无遗漏端点")
     if dex in _INSUFFICIENT and runtime == VIS_UNAVAILABLE:
         actions.append(

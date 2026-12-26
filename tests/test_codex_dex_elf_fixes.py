@@ -960,6 +960,8 @@ def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pyt
     assert recs == ()
     assert elapsed_ms < 50.0
     assert stats["budget_exhausted"] is False
+    assert stats["coverage_gaps"] == {}
+    assert (stats["methods_attempted"], stats["methods_completed"]) == (1, 1)
 
     # Deadline expiring directly inside _cfg_info returns None and flags budget_exhausted=True
     cfg_calls = {"n": 0}
@@ -972,18 +974,29 @@ def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pyt
     assert dex_string_deobf._cfg_info(tuple(w), 10.5) is None
     assert cfg_calls["n"] == 2
 
-    calls = {"n": 0}
+    # Full call chain: the clock expires only once deobfuscate_dex_bytes has really entered _cfg_info
+    # for the dense method, so the deadline fires inside the CFG analysis, not before it.
+    expired = {"on": False}
+    cfg_results: list[object] = []
+    real_cfg_info = dex_string_deobf._cfg_info
 
-    def fake_mono() -> float:
-        calls["n"] += 1
-        return 10.0 if calls["n"] == 1 else 20.0
+    def cfg_then_expire(words: tuple[int, ...], dl: float) -> object:
+        expired["on"] = True
+        out = real_cfg_info(words, dl)
+        cfg_results.append(out)
+        return out
 
-    monkeypatch.setattr(dex_string_deobf.time, "monotonic", fake_mono)
-    recs2, stats2 = deobfuscate_dex_bytes(raw, budget=DeobfBudget(max_wall_sec=0.5))
+    monkeypatch.setattr(dex_string_deobf.time, "monotonic", lambda: 20.0 if expired["on"] else 10.0)
+    monkeypatch.setattr(dex_string_deobf, "_cfg_info", cfg_then_expire)
+    budget2 = DeobfBudget(max_wall_sec=0.5)
+    recs2, stats2 = deobfuscate_dex_bytes(raw, budget=budget2)
+    assert cfg_results == [None]
     assert recs2 == ()
     assert stats2["budget_exhausted"] is True
-    assert stats2["coverage_gaps"]["classes"] == {"wall_clock": 1}
-    assert stats2["coverage_gaps"]["budget"] == {"wall_clock": 1}
+    assert budget2.budget_exhausted is True
+    assert stats2["coverage_gaps"] == {"methods": {"wall_clock": 1}, "budget": {"wall_clock": 1}}
+    assert budget2.gaps == stats2["coverage_gaps"]
+    assert [stats2[k] for k in dex_string_deobf.METHOD_COUNT_KEYS] == [1, 0, 0, 1, 0]
 
 
 def test_rereview_4_deobf_budget_preserves_stronger_dex_visibility() -> None:

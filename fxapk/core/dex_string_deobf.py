@@ -34,6 +34,7 @@ class DeobfBudget:
 
     ``gaps`` counts everything the pass could not fully process, as ``{scope: {reason: count}}`` with
     scope in ``dex`` / ``classes`` / ``methods`` / ``budget``; any entry also sets ``budget_exhausted``.
+    ``methods_attempted`` counts every method taken from class data and is what ``max_methods`` bounds.
     """
     max_wall_sec: float = 0.250
     max_methods: int = 4096
@@ -43,7 +44,7 @@ class DeobfBudget:
     max_tracked_elems: int = 1 << 20
     deadline: float | None = None
     spent_sec: float = 0.0
-    methods_scanned: int = 0
+    methods_attempted: int = 0
     recovered_count: int = 0
     budget_exhausted: bool = False
     gaps: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
@@ -57,6 +58,12 @@ class DeobfBudget:
             bucket = self.gaps.setdefault(scope, {})
             bucket[reason] = bucket.get(reason, 0) + count
             self.budget_exhausted = True
+
+#: Per-call method outcome counters; ``attempted == completed + skipped + interrupted + not_reached``.
+METHOD_COUNT_KEYS = ("methods_attempted", "methods_completed", "methods_skipped", "methods_interrupted", "methods_not_reached")
+
+class _DeadlineHit(Exception):
+    """The wall-clock deadline expired while one method was being analysed."""
 
 def _now() -> float:
     return time.monotonic()
@@ -235,7 +242,7 @@ def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tup
     esc_regs: set[int] = set()
     while pc < n and (step := _step_w(words, pc)) > 0 and pc + step <= n:
         if ((ticks := ticks + 1) & 0xFF) == 0 and _now() >= dl:
-            return None
+            raise _DeadlineHit
         if (w0 := words[pc]) not in _PAY:
             op = w0 & 0xFF
             for dr in _def_regs(words, pc):
@@ -1061,7 +1068,8 @@ def merge_deobf_stats(acc: dict[str, Any], stats: Mapping[str, Any]) -> dict[str
     """Fold one per-DEX stats mapping into an APK-level accumulator (``acc`` is updated and returned)."""
     acc["elapsed_ms"] = float(acc.get("elapsed_ms", 0.0)) + float(stats.get("elapsed_ms", 0.0) or 0.0)
     acc["budget_exhausted"] = bool(acc.get("budget_exhausted")) or bool(stats.get("budget_exhausted"))
-    acc["methods_scanned"] = int(acc.get("methods_scanned", 0)) + int(stats.get("methods_scanned", 0) or 0)
+    for key in METHOD_COUNT_KEYS:
+        acc[key] = int(acc.get(key, 0)) + int(stats.get(key, 0) or 0)
     acc["largest_skipped_code_units"] = max(int(acc.get("largest_skipped_code_units", 0)), int(stats.get("largest_skipped_code_units", 0) or 0))
     gaps: dict[str, dict[str, int]] = acc.setdefault("coverage_gaps", {})
     raw_gaps = stats.get("coverage_gaps")
@@ -1076,15 +1084,22 @@ def merge_deobf_stats(acc: dict[str, Any], stats: Mapping[str, Any]) -> dict[str
 def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", budget: DeobfBudget | None = None, base_provenance: Mapping[str, Any] | None = None) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
     """Statically recover obfuscated strings from raw DEX bytes within hard cumulative budgets.
 
-    Stats carry ``methods_scanned`` / ``coverage_gaps`` / ``largest_skipped_code_units`` for this call;
-    every method, class or DEX left unprocessed is counted there under its reason.
+    Stats carry the :data:`METHOD_COUNT_KEYS` outcome counters, ``coverage_gaps`` and
+    ``largest_skipped_code_units`` for this call; every method, class or DEX left unprocessed is
+    counted in ``coverage_gaps`` under its reason. A method counts as completed only once both passes
+    finished on it; one cut by the deadline mid-analysis is ``interrupted``.
     """
     t0, b = _now(), (budget if budget is not None else DeobfBudget())
-    before, scanned0, largest = {s: dict(r) for s, r in b.gaps.items()}, b.methods_scanned, 0
+    before, largest, mc = {s: dict(r) for s, r in b.gaps.items()}, 0, dict.fromkeys(METHOD_COUNT_KEYS, 0)
     dl = b.call_deadline(t0)
-    if stop := ("recovered_cap" if b.recovered_count >= b.max_recovered else ("method_cap" if b.methods_scanned >= b.max_methods else ("wall_clock" if t0 >= dl else ""))):
+    if stop := ("recovered_cap" if b.recovered_count >= b.max_recovered else ("method_cap" if b.methods_attempted >= b.max_methods else ("wall_clock" if t0 >= dl else ""))):
         b.note_gap("dex", stop)
-        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True, "methods_scanned": 0, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": 0}
+        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True, **mc, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": 0}
+
+    def _skipped(reason: str) -> None:
+        b.note_gap("methods", reason)
+        mc["methods_skipped"] += 1
+
     pb = {k: val for k, val in base_provenance.items() if isinstance(k, str)} if base_provenance is not None else {}
     pctx, records = (dex_name, "\0".join((str(pb.get("member_sha256") or pb.get("entry_sha256") or ""), str(pb.get("source_kind") or ""), str(pb.get("member_path") or pb.get("member_name") or dex_name), str(pb.get("split_id") or pb.get("container") or ""))), pb), []
     try:
@@ -1093,13 +1108,13 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
         else:
             sfields, helpers, targets, seen, n_cls = {}, {}, [], set(), v.hdr[10]
             for ci in range(n_cls):
-                if _over(b, dl, b.methods_scanned >= b.max_methods):
-                    b.note_gap("classes", "method_cap" if b.methods_scanned >= b.max_methods else "wall_clock", n_cls - ci)
+                if _over(b, dl, b.methods_attempted >= b.max_methods):
+                    b.note_gap("classes", "method_cap" if b.methods_attempted >= b.max_methods else "wall_clock", n_cls - ci)
                     break
                 c_idx, _, _, _, _, _, cd_off, sv_off = struct.unpack_from("<8I", v.data, v.hdr[11] + ci * 32)
                 if not cd_off:
                     continue
-                if cd_off >= v.size or (cdesc := v.type_desc(c_idx)) is None or (parsed := _class_data(v, cd_off, b.max_methods - b.methods_scanned, dl)) is None:
+                if cd_off >= v.size or (cdesc := v.type_desc(c_idx)) is None or (parsed := _class_data(v, cd_off, b.max_methods - b.methods_attempted, dl)) is None:
                     b.note_gap("classes", "class_data_unreadable")
                     continue
                 sf_ids, methods, cut_why = parsed
@@ -1111,32 +1126,44 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                         if (dec := _enc_val(v, pos, b.max_string_bytes, enc_steps, dl)) is None:
                             break
                         pos = dec[1] if (not (isinstance(dec[0], (bytes, str, int)) and not isinstance(dec[0], bool)) or sfields.__setitem__(sf_ids[i], dec[0]) is None) else dec[1]
+                cut_in_class = False
                 for m_pos, (mid, coff) in enumerate(methods):
-                    if _over(b, dl, b.methods_scanned >= b.max_methods):
-                        b.note_gap("methods", "method_cap" if b.methods_scanned >= b.max_methods else "wall_clock", len(methods) - m_pos)
+                    if _over(b, dl, b.methods_attempted >= b.max_methods):
+                        b.note_gap("methods", "method_cap" if b.methods_attempted >= b.max_methods else "wall_clock", len(methods) - m_pos)
                         break
-                    b.methods_scanned += 1
+                    b.methods_attempted += 1
+                    mc["methods_attempted"] += 1
                     if (cnt := v.code_units(coff)) is None:
-                        b.note_gap("methods", "code_unreadable")
+                        _skipped("code_unreadable")
                         continue
                     if (mi := v.method_info(mid)) is None:
-                        b.note_gap("methods", "method_ref_unresolved")
+                        _skipped("method_ref_unresolved")
                         continue
                     if cnt > b.max_code_units:
-                        b.note_gap("methods", "code_units_over_limit")
+                        _skipped("code_units_over_limit")
                         largest = max(largest, cnt)
                         continue
                     ioff, proto = coff + 16, f"({''.join(mi[2])}){mi[3]}"
                     is_clinit, is_helper_sig = mi[1] == "<clinit>", (mi[3] in ("Ljava/lang/String;", "[B") and mi[2] in _HELPER_PARAMS)
-                    if is_clinit or is_helper_sig:
-                        words = struct.unpack_from(f"<{cnt}H", v.data, ioff)
-                        if is_clinit:
-                            _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)})
-                        if is_helper_sig:
-                            regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
-                            if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz, dl=dl)) is not None:
-                                helpers[mid] = h
+                    try:
+                        if is_clinit or is_helper_sig:
+                            words = struct.unpack_from(f"<{cnt}H", v.data, ioff)
+                            if is_clinit and not _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)}):
+                                raise _DeadlineHit
+                            if is_helper_sig:
+                                regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
+                                if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz, dl=dl)) is not None:
+                                    helpers[mid] = h
+                    except _DeadlineHit:
+                        b.budget_exhausted = True
+                        b.note_gap("methods", "wall_clock", len(methods) - m_pos)
+                        mc["methods_interrupted"] += 1
+                        cut_in_class = True
+                        break
                     targets.append((cdesc, mid, mi[1], proto, ioff, cnt))
+                if cut_in_class:
+                    b.note_gap("classes", "wall_clock", n_cls - ci - 1)
+                    break
             xor_bb = {m for m, (k, _, _, _) in helpers.items() if k == "xor_bb"}
             pure_xor_bb = {m for m, (k, _, deps, kro) in helpers.items() if k == "xor_bb" and deps == () and kro}
             pure_helpers = {m for m, (_, _, deps, _) in helpers.items() if deps is not None and all(cm in pure_xor_bb for cm in deps)}
@@ -1152,19 +1179,24 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                     resolved[mid] = (hk, harg, mid in pure_helpers, kro)
             helper_ids = frozenset(resolved)
             for t_pos, (cdesc, mid, m_name, proto, ioff, cnt) in enumerate(targets):
+                left = len(targets) - t_pos
                 if _over(b, dl, b.recovered_count >= b.max_recovered):
-                    b.note_gap("methods", "recovered_cap" if b.recovered_count >= b.max_recovered else "wall_clock", len(targets) - t_pos)
+                    b.note_gap("methods", "recovered_cap" if b.recovered_count >= b.max_recovered else "wall_clock", left)
+                    mc["methods_not_reached"] += left
                     break
                 words = _target_words(v, ioff, cnt, helper_ids, mid not in resolved, dl)
                 if words is None or (words and not _scan_method(v, ioff, words, (cdesc, m_name, proto, mid), pctx, sfields, resolved, b, dl, seen, records, clinit=False, inline=(mid not in resolved))):
-                    b.note_gap("methods", "wall_clock", len(targets) - t_pos)
+                    b.note_gap("methods", "wall_clock", left)
+                    mc["methods_interrupted"] += 1
+                    mc["methods_not_reached"] += left - 1
                     break
+                mc["methods_completed"] += 1
     finally:
         now = _now()
         if now >= dl:
             b.note_gap("budget", "wall_clock")
         b.spent_sec += max(0.0, now - t0)
         b.largest_skipped_code_units = max(b.largest_skipped_code_units, largest)
-    return tuple(records), {"recovered_count": len(records), "elapsed_ms": round(max(0.0, now - t0) * 1000.0, 2), "budget_exhausted": bool(b.budget_exhausted), "methods_scanned": b.methods_scanned - scanned0, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": largest}
+    return tuple(records), {"recovered_count": len(records), "elapsed_ms": round(max(0.0, now - t0) * 1000.0, 2), "budget_exhausted": bool(b.budget_exhausted), **mc, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": largest}
 
-__all__ = ["DeobfBudget", "deobfuscate_dex_bytes", "merge_deobf_stats"]
+__all__ = ["METHOD_COUNT_KEYS", "DeobfBudget", "deobfuscate_dex_bytes", "merge_deobf_stats"]

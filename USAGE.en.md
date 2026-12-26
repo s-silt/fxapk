@@ -313,8 +313,11 @@ at most 65536 code units and 64 inline candidates per method), merging standard
 without adding top-level `meta` keys. Over-long methods, wall-clock cuts,
 method/record/candidate caps and unreadable or unsupported DEX are never skipped silently:
 they are counted by reason in `meta.dex_decode_visibility.deobf_coverage_gaps` (with
-`deobf_methods_scanned` and `deobf_largest_skipped_code_units`), downgrade DEX visibility to
-`partial`, and are listed in its reasons.
+`deobf_largest_skipped_code_units` and per-outcome method counts `deobf_methods_attempted` /
+`_completed` / `_skipped` / `_interrupted` / `_not_reached`; a method cut by the deadline is never
+counted as completed), downgrade DEX visibility to `partial`, and are listed in its reasons.
+When several DEX coverage gaps apply at once, the visibility level still follows rule priority
+while the reasons list every applicable gap once.
 
 Parser process limits are opt-in. Set both `FXAPK_PARSER_TIMEOUT_SEC` and
 `FXAPK_PARSER_MEMORY_MB`; `FXAPK_PARSER_OUTPUT_MB` is optional and defaults to a 64 MiB
