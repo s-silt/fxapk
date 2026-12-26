@@ -1659,6 +1659,17 @@ def extract_ios_macho_aot_candidates(raw: _BytesLike) -> dict[str, object]:
     for clo, chi in parsed.crypt_ranges:
         if chi > clo and ((vm_off < chi and clo < vm_end) or (iso_off < chi and clo < iso_end)):
             return _ios_unavailable("encrypted_macho_payload")
+    return _heuristic_isolate_scan(
+        slice_mv, iso_off, iso_len, iso_snap, parsed.slice_offset,
+        platform="ios", reason="ios_isolate_heuristic_scan",
+    )
+
+
+def _heuristic_isolate_scan(
+    slice_mv: _BytesLike, iso_off: int, iso_len: int, iso_snap: bytes, slice_offset: int,
+    *, platform: str, reason: str,
+) -> dict[str, object]:
+    """Bounded printable-run scan of an already-validated isolate snapshot (no object-graph parsing)."""
     iso_span = min(iso_len + 4, _MAX_CLUSTER_BYTES)
     budget_clipped = (iso_len + 4) > _MAX_CLUSTER_BYTES
     scan_truncated = budget_clipped
@@ -1667,7 +1678,7 @@ def extract_ios_macho_aot_candidates(raw: _BytesLike) -> dict[str, object]:
     flags_bytes = region[:nul_flags] if nul_flags > 0 else b""
     body_start = (nul_flags + 1) if nul_flags > 0 else 0
     body = region[body_start:]
-    base_off = parsed.slice_offset + iso_off + 52 + body_start
+    base_off = slice_offset + iso_off + 52 + body_start
 
     profile = _VERIFIED_PROFILES.get(iso_snap)
     dart_hint = profile.dart_version if profile is not None else "unknown"
@@ -1777,8 +1788,8 @@ def extract_ios_macho_aot_candidates(raw: _BytesLike) -> dict[str, object]:
     return {
         "available": True,
         "status": "partial",
-        "reason": "ios_isolate_heuristic_scan",
-        "platform": "ios",
+        "reason": reason,
+        "platform": platform,
         "snapshot": iso_snap.decode("ascii"),
         "snapshot_flags": flags_bytes.decode("ascii", errors="ignore"),
         "dart_version_hint": dart_hint,
@@ -1797,3 +1808,76 @@ def extract_ios_macho_aot_candidates(raw: _BytesLike) -> dict[str, object]:
         "business_term_total_matched": len(seen_terms),
         "business_term_budget_truncated": len(seen_terms) > _MAX_BUSINESS_TERMS,
     }
+
+
+#: Windows desktop Flutter ships the Dart AOT snapshot as ELF ``data/app.so`` (x86-64, or AArch64 on Windows on Arm).
+_WINDOWS_ELF_MACHINES = frozenset({62, 183})
+
+
+def _elf_dynsym_offsets(raw: _BytesLike, names: frozenset[bytes]) -> dict[bytes, tuple[int, int]] | None:
+    """File offsets of exported ELF64 LE dynamic symbols, resolved through their section; None on any layout doubt."""
+    if len(raw) < 64 or raw[:6] != b"\x7fELF\x02\x01":
+        return None
+    e_type, machine = struct.unpack_from("<HH", raw, 16)
+    if e_type != 3 or machine not in _WINDOWS_ELF_MACHINES:
+        return None
+    sh, = struct.unpack_from("<Q", raw, 40)
+    ss, sn = struct.unpack_from("<HH", raw, 58)
+    if ss != 64 or not 0 < sn <= 128 or not 64 <= sh <= len(raw) - ss * sn:
+        return None
+    sections = [struct.unpack_from("<IIQQQQIIQQ", raw, sh + i * ss) for i in range(sn)]
+    dyn = [sec for sec in sections if sec[1] == 11]
+    if len(dyn) != 1:
+        return None
+    _, _, _, _, start, size, link, _, _, entry = dyn[0]
+    if entry != 24 or size % 24 or not 0 < size <= 24 * 4096 or start + size > len(raw) or not 0 < link < sn:
+        return None
+    _, kind, _, _, str_off, str_len, *_ = sections[link]
+    if kind != 3 or not 0 < str_len <= 1 << 20 or str_off + str_len > len(raw):
+        return None
+    strtab = bytes(raw[str_off:str_off + str_len])
+    found: dict[bytes, tuple[int, int]] = {}
+    for pos in range(start, start + size, 24):
+        name, info, _other, index, addr, extent = struct.unpack_from("<IBBHQQ", raw, pos)
+        if name >= str_len:
+            return None
+        end = strtab.find(b"\0", name)
+        label = strtab[name:end if end >= 0 else str_len]
+        if label not in names:
+            continue
+        if label in found or info & 0xF != 1 or not 0 < index < sn:
+            return None
+        _, sec_kind, _, va, off, span, *_ = sections[index]
+        if sec_kind != 1 or extent <= 0 or not va <= addr or addr + extent > va + span or off + span > len(raw):
+            return None
+        found[label] = (off + addr - va, extent)
+    return found if len(found) == len(names) else None
+
+
+def extract_windows_elf_aot_candidates(raw: _BytesLike) -> dict[str, object]:
+    """Bounded heuristic URL / Chinese business-term scan over a Windows Flutter ``data/app.so``.
+
+    The canonical cluster parser is profile-locked to verified Android ARM64 builds, so Windows
+    snapshots get the same printable-run heuristic as iOS: ``status=partial``, ``heuristic_static``.
+    """
+    if len(raw) > MAX_FILE:
+        return _ios_unavailable("budget")
+    syms = _elf_dynsym_offsets(raw, frozenset({b"_kDartVmSnapshotData", b"_kDartIsolateSnapshotData"}))
+    if syms is None:
+        return _ios_unavailable("snapshot_symbols")
+    (vm_off, vm_extent), (iso_off, iso_extent) = syms[b"_kDartVmSnapshotData"], syms[b"_kDartIsolateSnapshotData"]
+    if vm_off == iso_off or vm_off + 56 > len(raw) or iso_off + 56 > len(raw):
+        return _ios_unavailable("invalid_layout")
+    vm_magic, vm_len, vm_kind = struct.unpack_from("<Iqq", raw, vm_off)
+    iso_magic, iso_len, iso_kind = struct.unpack_from("<Iqq", raw, iso_off)
+    if vm_magic != 0xDCDCF5F5 or iso_magic != 0xDCDCF5F5 or vm_kind != 3 or iso_kind != 3:
+        return _ios_unavailable("invalid_layout")
+    # 快照必须整段落在各自符号声明的范围内：扫描不得越出所属符号。
+    if vm_len <= 48 or iso_len <= 48 or vm_len + 4 > vm_extent or iso_len + 4 > iso_extent:
+        return _ios_unavailable("invalid_layout")
+    vm_snap, iso_snap = bytes(raw[vm_off + 20:vm_off + 52]), bytes(raw[iso_off + 20:iso_off + 52])
+    if vm_snap != iso_snap or not all(c in b"0123456789abcdef" for c in iso_snap):
+        return _ios_unavailable("invalid_layout")
+    return _heuristic_isolate_scan(
+        raw, iso_off, iso_len, iso_snap, 0, platform="windows", reason="windows_isolate_heuristic_scan",
+    )

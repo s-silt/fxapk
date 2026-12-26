@@ -13,6 +13,7 @@ import typer
 
 from fxapk.core.redact import safe_exception_text
 from fxapk.core.closure import ClosureConfig, close_report
+from fxapk.core.closure.historical import to_epoch_seconds
 from fxapk.core.case_package import (
     CasePackageError,
     create_case_package,
@@ -95,6 +96,12 @@ def close_command(
     ),
     refresh: bool = typer.Option(False, "--refresh", help="忽略成功来源状态，重新执行联网查询。"),
     max_source_calls: int | None = typer.Option(None, "--max-source-calls", min=0, help="本次闭环及解析 IP 共用的富化器调用上限；不等于积分/金额上限。"),
+    incident_at: str | None = typer.Option(
+        None,
+        "--incident-at",
+        help="案发时点：epoch 秒、YYYY-MM-DD（按 UTC 当日 00:00）或 ISO 时间（无时区按 UTC）。"
+        "历史被动 DNS 只有区间覆盖它时才计当前案件证据。",
+    ),
 ) -> None:
     """Close an existing report in place and refresh a sibling HTML report when present."""
     try:
@@ -106,6 +113,10 @@ def close_command(
     for warning in report_revision_warnings(report.meta):
         typer.echo(warning, err=True)
 
+    incident_epoch = to_epoch_seconds(incident_at) if incident_at is not None else None
+    if incident_at is not None and incident_epoch is None:
+        typer.echo(f"错误：--incident-at 无法解析：{incident_at!r}", err=True)
+        raise typer.Exit(code=2)
     try:
         config = ClosureConfig(
             online=online,
@@ -114,6 +125,7 @@ def close_command(
             refresh=refresh,
             max_source_calls=max_source_calls,
             strict_unmodified_closure=strict_unmodified_closure,
+            incident_at=incident_epoch,
         )
     except ValueError as exc:
         typer.echo(f"错误：闭环参数无效：{safe_exception_text(exc)}", err=True)

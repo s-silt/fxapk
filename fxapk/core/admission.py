@@ -25,6 +25,8 @@ ADMISSION_NOTE = "该用途仅有存疑、未核或非当前案件观察支撑�
 _WEAK_STRUCTURE = frozenset({"invalid", "malformed", "failed", "unsupported", "name-only"})
 _WEAK_REFERENCE = frozenset({"name-only", "name_only", "comment-only", "comment_only"})
 _DOWNSTREAM_CLOSURE_SOURCES = frozenset({"origin-check", "subpoena-return"})
+#: 历史被动 DNS：作闭环候选须 provenance 记明区间覆盖案发时点。
+_HISTORICAL_WINDOW_SOURCES = frozenset({"historical-passive-dns"})
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _T = TypeVar("_T")
 
@@ -109,6 +111,10 @@ def evaluate_evidence(evidence: object, purpose: str) -> Verdict:
     if source in _DOWNSTREAM_CLOSURE_SOURCES and purpose == "closure_candidate":
         if not _has_verified_downstream_anchor(source, _field(evidence, "provenance")):
             reasons.add("downstream_evidence_not_app_contact")
+    if source in _HISTORICAL_WINDOW_SOURCES and purpose == "closure_candidate":
+        provenance = _field(evidence, "provenance")
+        if not isinstance(provenance, Mapping) or provenance.get("window_covers_incident") is not True:
+            reasons.add("historical_window_not_covering_incident")
     if reasons:
         return Verdict("review", tuple(sorted(reasons)))
     runtime = isinstance(source, str) and source in OBSERVED_CONTACT_SOURCES

@@ -167,7 +167,7 @@ def controller_for(url: str | bytes) -> RateController | None:
         if group is None:
             return None
         key = (group, groups[group])
-    except (ValueError, TypeError, UnicodeError, KeyError) as exc:
+    except (ValueError, TypeError, UnicodeError, KeyError, RecursionError) as exc:
         raise RequestThrottled("invalid_rate_configuration") from exc
     with _registry_lock:
         if key not in _controllers:

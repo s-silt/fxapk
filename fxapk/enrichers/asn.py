@@ -58,6 +58,7 @@ class AsnEnricher(BaseEnricher):
     """对 IP 端点做 ASN 富化（ISP / 机构 / ASN / 国家）。"""
 
     name = "asn"
+    zero_key_public = True
     applies_to = ["ip"]
 
     def __init__(self) -> None:

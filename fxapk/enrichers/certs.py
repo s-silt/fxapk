@@ -49,6 +49,8 @@ CRTSH_TIMEOUT = 20
 #: 归一化截断上限（防个别热门域名拉回上万条证书塞爆缓存 / 报告）。
 _MAX_HOSTNAMES = 80
 _MAX_ISSUERS = 20
+#: 逐证书 SAN 分组最多保留几张证书。
+_MAX_CERT_GROUPS = 20
 
 #: 进程级礼貌限速：crt.sh 是公共免费服务，相邻请求间隔下限（秒），避免一次跑一片域名打爆它。
 _MIN_INTERVAL = 1.5
@@ -112,6 +114,8 @@ def _parse_crtsh(payload: object, base_domain: str) -> dict[str, Any]:
     issuers: list[str] = []
     seen_issuers: set[str] = set()
     cert_count = 0
+    # 逐证书 SAN：同一张证书上的名字才算「同证关联」；不按 base_domain 过滤，备用域名常不同主域。
+    groups: dict[str, set[str]] = {}
 
     records = payload if isinstance(payload, list) else []
     for rec in records:
@@ -131,6 +135,13 @@ def _parse_crtsh(payload: object, base_domain: str) -> dict[str, Any]:
             if host and host not in seen:
                 seen.add(host)
                 hosts.append(host)
+        cert_id = rec.get("id")
+        if type(cert_id) is int and (str(cert_id) in groups or len(groups) < _MAX_CERT_GROUPS):
+            names = groups.setdefault(str(cert_id), set())
+            for cand in candidates:
+                name = cand.strip().lower().rstrip(".") if isinstance(cand, str) else ""
+                if name and len(names) < _MAX_HOSTNAMES:
+                    names.add(name)
         issuer = rec.get("issuer_name")
         if isinstance(issuer, str) and issuer.strip():
             iss = issuer.strip()
@@ -145,6 +156,7 @@ def _parse_crtsh(payload: object, base_domain: str) -> dict[str, Any]:
         "hostname_total": len(hosts),
         "issuers": issuers[:_MAX_ISSUERS],
         "cert_count": cert_count,
+        "certificates": [{"id": cid, "names": sorted(names)} for cid, names in sorted(groups.items())],
         "source": "crtsh",
     }
 
@@ -158,6 +170,7 @@ class CertsEnricher(BaseEnricher):
     """
 
     name = "certs"
+    zero_key_public = True
     applies_to = ["domain"]
     #: 境外归属阶段（两遍富化的第二遍）；active=False 标记被动（不向目标发连接）。
     phase = "overseas"

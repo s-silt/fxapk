@@ -18,6 +18,28 @@
 - 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
 - 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
+### 推送/RTC 目录与文书时间窗注记（C4a）
+- 厂商受理目录新增 `push_saas`、`rtc_saas` 通用清单与极光、个推、友盟推送、即构 ZEGO 条目，声网 Agora 改用 `rtc_saas`。
+- `capture` 测量设备时钟偏移写入运行时报告，合并为 `meta.device_clock_skew_ms`；本地文书末尾新增「观测时间窗与时钟校准」小节（UTC+8），不进 `digest`。
+
+### 历史解析隔离、NRD 与离线源站计划（C3）
+- `case close` 新增 `--incident-at`。被动 DNS 历史解析 IP 只进 `historical_resolution_targets`，按时间窗区分当前案件证据与批次参考，闭环恒 `partial`；当前解析字段不受影响。
+- 结案目标新增 `registration_age`（短命 NRD 标记）与 `ct_related`；`meta.closure.origin_check_plan` 汇总候选源站 IP，纯离线不执行。
+- `meta.closure.reverse_proxy_clusters` 按被动 JA4S+JA4X 成对指纹把 ≥2 个非具名边缘 IP 聚成待复核簇，不写入任何边缘归因。
+
+### 免凭据公开被动富化（C1）
+- 普通 `analyze --online` 现在默认查询 Shodan InternetDB（`internetdb`，复用既有适配器、免 Key、只对境外与辖区未知 IP 运行），不再记 `deferred_case_close`；`--offline` 下仍不运行。asn、certs、rdap、ip_rdap、dns 同样标为免凭据公开源，行为不变。
+- `bgp_topology` 改为只在 `case close` 与 `enrich batch` 运行：普通 `analyze`（含深度富化）记 `deferred_case_close`，`origin-check --enrich-providers` 不再接受它；结案时缺 `FXAPK_HTTP_RATE_LIMITS` 在预算准入前记 `disabled`，不占用结案预算。
+
+### 内存脱壳、云控回灌与静态黑盒破拆（C2）
+- Split（`.xapk` / `.apks`）输入的 Hermes 字节码不再记 `single_apk_required`：按 `split_bundle.file_sources` 取含 HBC 的分包，核对外层容器哈希后交隔离 worker；`meta.sample_sha256` 仍为外层容器哈希，回执带 `container_sha256` 与 `member_sha256`，二者不符时 Hermes 结果作废。
+- Unity IL2CPP：`global-metadata.dat` 字面量表在 8 MiB / 10 万条内解码，单个合法网络 URL 字面量回灌为端点；计数见 `meta.unity_il2cpp_literals`，`meta.unity_il2cpp` 清点回执不变。
+- `dex_string_deobf` 内联解密循环识别 ≤3 步算术链（元素 ± 常量、与密钥 xor、结果 ± / ^ 常量），解出串记 `deobf_kind="inline_arith_xor"`；超过 3 步或没有密钥 xor 的循环不认。
+- `native_config_channel` 新增 `algo_channel_bridge`：把 `%s` 子域模板映射为 `fxapk config-channel` 的基域、路径与 `yyyyMMdd` 日期桶输入；前缀不猜，截断 MD5 时标 `digest_compatible=false`。
+- `fxapk-flutter`：Windows 桌面 ZIP（`data/app.so` + `flutter_windows.dll`）做有界启发式 AOT 字符串提取，`partial` / `heuristic_static`，同 iOS 档位。
+- 内存脱壳：CompactDEX 经共享数据区读字符串表；`extractNativeLibs="false"` 时按 `maps.txt` 定位 `base.apk` 内直映射的 `.so`；`emulate` 支持 `PT_DYNAMIC` 共享库（RELA 重定位、`.bss` 零页、按符号名声明的外部导入桩，其余导入调用即停并列名）。
+- 云控回灌：dead-drop 回包为加密信封时先按运行时活体密钥 / 静态 `crypto_recipe` 解密再做二级 C2 分析；`okhttp_hook.js` 观察异步 `enqueue` 与 `RealWebSocket` 帧（只读，调用原实现），帧内 URL 回灌端点、链上地址经校验和后产 `PAYMENT` 线索。设备侧 hook 尚未真机验收。
+
 ### 发行与打包清单
 - 核心版本升级为 `2.8.0`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI（#414、#415）。
 

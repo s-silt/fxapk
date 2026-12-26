@@ -23,7 +23,7 @@ _HOOKS = {
     ),
     "jsbridge": frozenset({"add_interface", "dsbridge_call", "events"}),
     "sensitive_api": frozenset({"sensitive_api", "events"}),
-    "okhttp": frozenset({"execute", "proceed", "events"}),
+    "okhttp": frozenset({"execute", "enqueue", "proceed", "websocket", "events"}),
     "sqlcipher": frozenset({"cipher_open", "sqlite_open", "events"}),
     "clipboard": frozenset({"primary_clip", "get_text", "coerce_text", "events"}),
     "accessibility": frozenset(

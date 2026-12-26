@@ -151,7 +151,9 @@ def _execute_origin_batch(
     elif case_id and ndjson_path.exists():
         raise ValueError("legacy_ledger_has_no_case_binding")
 
-    enrichers = [e for e in discover_enrichers() if getattr(e, "active", False) is False]
+    # case_close_strict 源只在 case close / enrich batch 运行，不进 origin-check 的富化入口。
+    enrichers = [e for e in discover_enrichers()
+                 if getattr(e, "active", False) is False and not getattr(e, "case_close_strict", False)]
     enrichers = select_enrichers(enrichers, stage, providers)
     for enricher in enrichers:
         if retain_responses:

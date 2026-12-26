@@ -28,7 +28,12 @@ from fxapk.core.models import Endpoint, Evidence
 from fxapk.plugins.contracts import PLUGIN_API_VERSION
 
 from . import evidence as _evidence
-from .aot_unicode import extract_aot_static_candidates, extract_ios_macho_aot_candidates, unicode_coverage
+from .aot_unicode import (
+    extract_aot_static_candidates,
+    extract_ios_macho_aot_candidates,
+    extract_windows_elf_aot_candidates,
+    unicode_coverage,
+)
 from .evidence import FlutterError, validate_bundle
 from .index import query
 from .projection import attach, project
@@ -41,6 +46,10 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _LIBFLUTTER_ARM64 = "lib/arm64-v8a/libflutter.so"
 _TARGET_MEMBERS = (_LIBAPP_ARM64, _LIBFLUTTER_ARM64)
+#: Windows 桌面 Flutter：Dart AOT 在 ``<root>/data/app.so``，引擎 ``<root>/flutter_windows.dll`` 与 ``data/`` 同级。
+_WINDOWS_APP_SO_RE = re.compile(r"^(?:[^/]+/)*data/app\.so\Z")
+_WINDOWS_APP_SUFFIX = "data/app.so"
+_WINDOWS_ENGINE = "flutter_windows.dll"
 _IOS_APP_FRAMEWORK_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/App\.framework/App\Z")
 _IOS_FLUTTER_ENGINE_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/Flutter\.framework/Flutter\Z")
 _MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
@@ -600,6 +609,7 @@ class _StreamingApkZip:
         fold_key: Callable[[str], str],
         ios_mode: bool = False,
         expected_ios_app_member: str | None = None,
+        explicit_targets: tuple[str, ...] | None = None,
     ) -> None:
         if size > limits.archive_bytes:
             raise archive_error("apk_zip_input_budget")
@@ -623,7 +633,9 @@ class _StreamingApkZip:
                     raise archive_error("archive_directory_invalid")
                 boundary = archive.start_dir
         active_targets: tuple[str, ...]
-        if ios_mode:
+        if explicit_targets is not None:
+            active_targets = explicit_targets
+        elif ios_mode:
             if expected_ios_app_member is not None:
                 if _IOS_APP_FRAMEWORK_RE.fullmatch(expected_ios_app_member) is not None:
                     app_prefix = expected_ios_app_member[: -len("Frameworks/App.framework/App")]
@@ -713,7 +725,7 @@ class _StreamingApkZip:
                     raise archive_error("apk_zip_unsupported_member_type")
                 if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     raise archive_error("apk_zip_unsupported_compression")
-                read_local_header(self.stream, item, apk_alignment=not ios_mode)
+                read_local_header(self.stream, item, apk_alignment=not (ios_mode or explicit_targets))
                 pos = self.stream.tell()
                 if pos > size or pos + item.compress_size > boundary:
                     raise archive_error("apk_zip_member_overlap")
@@ -759,7 +771,7 @@ class _StreamingApkZip:
                         anc_lfh_usize, anc_lfh_csize = _resolve_lfh_zip64_sizes(
                             anc_lfh_usize, anc_lfh_csize, anc_extra, archive_error
                         )
-                    read_local_header(self.stream, item, apk_alignment=not ios_mode)
+                    read_local_header(self.stream, item, apk_alignment=not (ios_mode or explicit_targets))
                     pos = self.stream.tell()
                     if pos > size or pos + item.compress_size > boundary:
                         raise archive_error("apk_zip_member_overlap")
@@ -925,6 +937,14 @@ def _run_aot_static_fallback(
     if not isinstance(expected_apk_sha256, str) or not _HEX64_RE.fullmatch(expected_apk_sha256):
         return _failed_static_result("apk_identity_mismatch")
     pinned_ios_member: str | None = None
+    windows_targets: tuple[str, ...] | None = None
+    if target_platform == "windows":
+        if not isinstance(expected_app_member, str) or _WINDOWS_APP_SO_RE.fullmatch(expected_app_member) is None:
+            return _failed_static_result("invalid_expected_app_member")
+        windows_targets = (
+            expected_app_member,
+            expected_app_member[: -len(_WINDOWS_APP_SUFFIX)] + _WINDOWS_ENGINE,
+        )
     if target_platform == "ios" and expected_app_member is not None:
         if not isinstance(expected_app_member, str) or _IOS_APP_FRAMEWORK_RE.fullmatch(expected_app_member) is None:
             return _failed_static_result("invalid_expected_app_member")
@@ -1013,6 +1033,7 @@ def _run_aot_static_fallback(
                     fold_key=_key,
                     ios_mode=(target_platform == "ios"),
                     expected_ios_app_member=pinned_ios_member,
+                    explicit_targets=windows_targets,
                 )
             except (
                 ArchiveError,
@@ -1027,7 +1048,15 @@ def _run_aot_static_fallback(
                 return _failed_static_result(code)
 
             is_ios = target_platform == "ios"
-            if is_ios:
+            is_windows = windows_targets is not None
+            if windows_targets is not None:
+                app_member, engine_member = windows_targets
+                if app_member not in archive.files or engine_member not in archive.files:
+                    return _unavailable_static_result(
+                        "windows_flutter_members_not_present",
+                        source={"apk_sha256": actual_sha256},
+                    )
+            elif is_ios:
                 if pinned_ios_member is not None:
                     if pinned_ios_member not in archive.files:
                         return _unavailable_static_result(
@@ -1069,10 +1098,14 @@ def _run_aot_static_fallback(
                 engine_member = _LIBFLUTTER_ARM64
 
             engine_info = archive.files[engine_member]
-            min_engine_hdr = 32 if is_ios else _ELF_HEADER_BYTES
+            min_engine_hdr = 32 if (is_ios or is_windows) else _ELF_HEADER_BYTES
+            engine_invalid = (
+                "ios_flutter_engine_invalid" if is_ios
+                else "windows_flutter_engine_invalid" if is_windows else "arm64_flutter_engine_invalid"
+            )
             if engine_info.file_size < min_engine_hdr or engine_info.file_size > _evidence.MAX_FILE:
                 return _unavailable_static_result(
-                    "ios_flutter_engine_invalid" if is_ios else "arm64_flutter_engine_invalid",
+                    engine_invalid,
                     source={"apk_sha256": actual_sha256},
                 )
             try:
@@ -1087,7 +1120,13 @@ def _run_aot_static_fallback(
                     code,
                     source={"apk_sha256": actual_sha256},
                 )
-            if is_ios:
+            if is_windows:
+                if engine_header[:2] != b"MZ":
+                    return _unavailable_static_result(
+                        "windows_flutter_engine_invalid",
+                        source={"apk_sha256": actual_sha256},
+                    )
+            elif is_ios:
                 if len(engine_header) < 4 or engine_header[:4] not in _MACHO_MAGICS:
                     return _unavailable_static_result(
                         "ios_flutter_engine_invalid",
@@ -1121,8 +1160,11 @@ def _run_aot_static_fallback(
             "size": len(libapp_raw),
         },
     }
-    if target_platform == "ios":
-        candidates = extract_ios_macho_aot_candidates(libapp_raw)
+    if target_platform in ("ios", "windows"):
+        candidates = (
+            extract_ios_macho_aot_candidates(libapp_raw) if target_platform == "ios"
+            else extract_windows_elf_aot_candidates(libapp_raw)
+        )
 
         def _cand_int(key: str) -> int:
             raw_v = candidates.get(key)
@@ -1186,9 +1228,11 @@ def _run_aot_static_fallback(
     ev_snippet = (
         "dart aot ios isolate heuristic string candidate (runtime_observed=false)"
         if is_ios
+        else "dart aot windows isolate heuristic string candidate (runtime_observed=false)"
+        if is_windows
         else "dart aot static string pool candidate (runtime_observed=false)"
     )
-    ev_basis = "heuristic_static" if is_ios else "derived_static"
+    ev_basis = "heuristic_static" if (is_ios or is_windows) else "derived_static"
     endpoints: list[Endpoint] = []
     for row in url_records:
         url = str(row["url"])
@@ -1257,9 +1301,12 @@ def _run_aot_static_fallback(
     aot_static_summary["business_term_total_matched"] = business_term_total_matched
     aot_static_summary["business_term_budget_truncated"] = business_term_budget_truncated
 
-    coverage_gaps = ["ios_isolate_heuristic_scan"] if is_ios else ["canonical_isolate_only"]
-    if is_ios and candidates.get("scan_truncated"):
-        coverage_gaps.append("ios_scan_budget_truncated")
+    coverage_gaps = (
+        ["ios_isolate_heuristic_scan"] if is_ios
+        else ["windows_isolate_heuristic_scan"] if is_windows else ["canonical_isolate_only"]
+    )
+    if (is_ios or is_windows) and candidates.get("scan_truncated"):
+        coverage_gaps.append("ios_scan_budget_truncated" if is_ios else "windows_scan_budget_truncated")
     if url_budget_truncated:
         coverage_gaps.append("url_budget_truncated")
     if business_term_budget_truncated:
@@ -1302,7 +1349,8 @@ class FlutterPlugin:
         req_platform = str(request.get("platform") or "android").strip().lower()
         explicit_toolchain = request.get("toolchain")
         toolchain_path = Path(explicit_toolchain) if explicit_toolchain else None
-        if req_platform == "ios" or (toolchain_path is None and not config_path(None).is_file()):
+        # iOS 与 Windows 只有无 Docker 的启发式扫描；Docker 工具链（blutter）只接 Android ARM64。
+        if req_platform in ("ios", "windows") or (toolchain_path is None and not config_path(None).is_file()):
             return _run_aot_static_fallback(
                 Path(request["apk"]),
                 expected_apk_sha256=request.get("expected_apk_sha256"),

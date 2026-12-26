@@ -50,6 +50,7 @@ from fxapk.core.models import (
     Confidence,
     Endpoint,
     Evidence,
+    OBSERVED_CONTACT_SOURCES,
     EvidenceScope,
     Finding,
     Lead,
@@ -140,6 +141,7 @@ META_WRITE_CATEGORIES = {
     'runtime_endpoint_count': 'record',
     'runtime_jsbridge': 'signal',
     'runtime_merged': 'signal',
+    'runtime_websocket_frames': 'record',
     # 各并回子步骤的结局：ok（跑完了，可能没结果）/ error（崩了）。★没有它，
     # 「样本没有凭据」与「凭据解析器崩了」都是 runtime_credential_count=0，无从分辨。
     'runtime_merge_steps': 'coverage',
@@ -150,6 +152,7 @@ META_WRITE_CATEGORIES = {
     'runtime_sensitive_apis': 'signal',
     'runtime_traced': 'coverage',
     'runtime_variant': 'signal',
+    'device_clock_skew_ms': 'record',
     'ui_observations': 'record',
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
@@ -351,6 +354,21 @@ def merge_runtime_variant(report: Report, runtime_report_path: str) -> str:
         return ""
     report.meta["runtime_variant"] = variant
     return variant
+
+
+def merge_device_clock_skew(report: Report, runtime_report_path: str) -> int | None:
+    """把 ``runtime_report.json`` 的 ``device_clock_skew_ms``（设备减宿主机，整数毫秒）拷进报告 meta。
+
+    只作时间对齐注记，不参与任何闭环门控。本轮缺失或不是整数 → 清掉旧值、返回 None：
+    上一轮的偏移不能套到本轮的观测上。
+    """
+    payload = _read_runtime_payload(runtime_report_path)
+    skew = payload.get("device_clock_skew_ms") if isinstance(payload, Mapping) else None
+    if type(skew) is not int:
+        report.meta.pop("device_clock_skew_ms", None)
+        return None
+    report.meta["device_clock_skew_ms"] = skew
+    return skew
 
 
 def load_runtime_endpoints(runtime_report_path: str) -> list[Endpoint]:
@@ -630,6 +648,20 @@ _PLAINTEXT_PATH_RE = re.compile(
 )
 
 
+def _recipe_candidates(appcrypto: Any, static_meta: Any, live_meta: dict[str, Any] | None) -> list[Any]:
+    """候选配方（按优先级）：实测合并配方优先、纯静态配方兜底；都没有 → []。"""
+    candidates = []
+    merged_recipe = appcrypto.CryptoRecipe.from_meta(_merge_recipe_meta(static_meta, live_meta))
+    if merged_recipe is not None:
+        candidates.append(merged_recipe)
+    if live_meta:
+        # 静态配方独立兜底：实测配方无效（合并后解析失败）时仍保留可用的静态配方。
+        static_recipe = appcrypto.CryptoRecipe.from_meta(static_meta)
+        if static_recipe is not None:
+            candidates.append(static_recipe)
+    return candidates
+
+
 def decrypt_runtime_messages(report: Report, runtime_report_path: str, *,
                              recipe_events: list[dict[str, Any]] | None = None) -> dict[str, int]:
     """用 ``report.meta["crypto_recipe"]`` 对 runtime_report.json 的信封报文解密，
@@ -682,17 +714,10 @@ def decrypt_runtime_messages(report: Report, runtime_report_path: str, *,
         # 关键：「实测优先但绝不回归静态」——实测拿到二进制 key 覆盖、却与静态 iv 推导口径不兼容
         # （如静态 md5(key+ts) 对 hex key 失效）时，仍能用纯静态配方解出原本能解的信封。
         # 也顺带消解 iv 伪恒定风险：实测 fixed iv 解错其它信封时自动回退静态 md5 推导。
-        static_meta = report.meta.get("crypto_recipe")
-        merged_meta = _merge_recipe_meta(static_meta, live_meta)
-        merged_recipe = appcrypto.CryptoRecipe.from_meta(merged_meta)
-        if merged_recipe is None:
+        candidates = _recipe_candidates(appcrypto, report.meta.get("crypto_recipe"), live_meta)
+        if not candidates:
             logger.info("[merge] 无静态/运行时 crypto 配方，跳过运行时信封解密")
             return stats
-        candidates = [merged_recipe]
-        if live_meta:
-            static_recipe = appcrypto.CryptoRecipe.from_meta(static_meta)
-            if static_recipe is not None:
-                candidates.append(static_recipe)  # 实测优先、静态兜底
 
         messages = _load_runtime_messages(runtime_report_path)
         if not messages:
@@ -881,6 +906,15 @@ def merge_runtime_credentials(report: Report, runtime_report_path: str) -> dict[
         if not events:
             return stats
 
+        ws_frames = [ev for ev in events if ev.get("source") == cryptohook.WEBSOCKET_CREDENTIAL_SOURCE]
+        events = [ev for ev in events if ev.get("source") != cryptohook.WEBSOCKET_CREDENTIAL_SOURCE]
+        if ws_frames:
+            ws_stats = _merge_websocket_frames(report, ws_frames)
+            stats.update(ws_stats)
+            report.meta["runtime_websocket_frames"] = {"frames": len(ws_frames), **ws_stats}
+        if not events:
+            return stats
+
         stats["credential_leads"] = _add_runtime_credential_leads(report, events)
 
         # OkHttp 明文真实 host → 端点并入（走 infra 分级，CDN 自动判无需调证）。
@@ -900,6 +934,94 @@ def merge_runtime_credentials(report: Report, runtime_report_path: str) -> dict[
     except Exception:  # noqa: BLE001 - 凭据并回失败不得抛给调用方（不破坏已产出报告）
         logger.exception("[merge] 运行时凭据并回异常")
     return stats
+
+
+#: 入站 WebSocket 帧 JSON 里的收款账户键（银行卡 / 支付宝 / 收款账号等）。键名命中才取值，不按值形态猜。
+_WS_ACCOUNT_KEYS = frozenset({
+    "bankcard", "bankcardno", "bankcardnumber", "cardno", "cardnumber", "bankaccount", "bankaccountno",
+    "alipay", "alipayaccount", "payeeaccount", "receiveaccount", "receiveraccount", "collectionaccount",
+    "收款账号", "收款账户", "收款卡号", "银行卡", "银行卡号", "卡号",
+})
+_WS_DIRECTION_LABEL = {"in": "入站（服务端下发）", "out": "出站（客户端发送）"}
+
+
+def _websocket_accounts(body: str) -> list[tuple[str, str]]:
+    """入站帧 JSON 里按键名取收款账户值（4–64 字符、非脱敏占位）；非 JSON 不取。"""
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    pairs, _truncated = _walk_json_strings(parsed)
+    return [(k, v.strip()) for k, v in pairs
+            if re.sub(r"[_\-\s]", "", k).casefold() in _WS_ACCOUNT_KEYS
+            and 4 <= len(v.strip()) <= 64 and "[REDACTED]" not in v]
+
+
+def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dict[str, int]:
+    """WebSocket 帧 → 帧内 URL / 域名端点（走 infra 分级）、链上地址与（入站帧）收款账户 PAYMENT 线索。
+
+    链上地址经 ``chainaddr`` 校验和过滤；全小写 / 全大写 EVM 地址无法校验，降 MEDIUM 并标注。
+    """
+    from fxapk.core import chainaddr
+
+    found: dict[str, Endpoint] = {}
+    for ev in frames:
+        url = str(ev.get("url", ""))
+        for ep in (*_endpoints_from_plaintext(url, url), *_endpoints_from_plaintext(str(ev.get("body", "")), url)):
+            for evidence in ep.evidences:
+                bind_evidence(evidence, ev)
+                evidence.provenance["derivation"] = "runtime_websocket_frame"
+            if ep.value not in found:
+                found[ep.value] = ep
+            else:
+                found[ep.value].evidences.extend(e for e in ep.evidences if e not in found[ep.value].evidences)
+    if found:
+        merge_runtime_endpoints(report, list(found.values()))
+    existing = {(lead.category.value, lead.value) for lead in report.leads}
+    added = 0
+    for ev in frames:
+        body = str(ev.get("body", ""))
+        for addr in chainaddr.find_addresses(body):
+            evidence = scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
+                                       snippet=addr.value, runtime_event=ev)
+            if (LeadCategory.PAYMENT.value, addr.value) in existing:
+                append_capture_ref(report, LeadCategory.PAYMENT, addr.value, evidence)
+                continue
+            existing.add((LeadCategory.PAYMENT.value, addr.value))
+            report.leads.append(Lead(
+                category=LeadCategory.PAYMENT,
+                value=addr.value,
+                subject=f"{addr.chain} 链上地址（WebSocket {_WS_DIRECTION_LABEL.get(str(ev.get('direction')), '方向未知')}帧）",
+                where_to_request="链上回溯交易对手；对接触该地址的交易所调取 KYC 与出入金记录。",
+                confidence=Confidence.HIGH if addr.checksum_verified else Confidence.MEDIUM,
+                advice="建议调证",
+                source_refs=[evidence],
+                notes=("运行时 WebSocket 帧里出现的链上地址，长连接传输、静态不可见。"
+                       + ("" if addr.checksum_verified else "全小写/全大写未通过大小写校验，低可信、需人工复核。")
+                       + "区分收款地址与链 RPC / 官方合约 / SDK 内置地址需人工核实。"),
+            ))
+            added += 1
+    accounts = 0
+    for ev in frames:
+        if ev.get("direction") != "in":
+            continue
+        for key, value in _websocket_accounts(str(ev.get("body", ""))):
+            if (LeadCategory.PAYMENT.value, value) in existing:
+                continue
+            existing.add((LeadCategory.PAYMENT.value, value))
+            report.leads.append(Lead(
+                category=LeadCategory.PAYMENT,
+                value=value,
+                subject="收款账户（WebSocket 入站帧下发）",
+                where_to_request="凭账户向开户行 / 支付机构调取实名、绑定手机号与交易流水。",
+                confidence=Confidence.MEDIUM,
+                advice="建议调证",
+                source_refs=[scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
+                                             snippet=f"{key}={value}", runtime_event=ev)],
+                notes=f"服务端经长连接下发的字段 {key}；按键名识别，账户类型与真伪需人工核实。",
+            ))
+            accounts += 1
+    return {"websocket_endpoints": len(found), "websocket_chain_addresses": added, "websocket_accounts": accounts}
 
 
 def _add_runtime_credential_leads(report: Report, events: list[dict[str, Any]]) -> int:
@@ -1968,6 +2090,15 @@ def resolve_dead_drop_c2(report: Report, runtime_report_path: str) -> dict[str, 
         if not messages:
             return stats
 
+        # 云控回包常是加密信封：用同一套候选配方（运行时活体 key 优先、静态 crypto_recipe 兜底）
+        # 先解出明文，再做回包关系分析；解不出就按原文分析（与未加密回包同口径）。
+        from fxapk.core import appcrypto
+        from fxapk.dynamic import cryptohook
+
+        crypto_events = _load_crypto_events(runtime_report_path)
+        live_meta = cryptohook.recipe_from_events(crypto_events) if crypto_events else None
+        candidates = _recipe_candidates(appcrypto, report.meta.get("crypto_recipe"), live_meta)
+
         # 回包关系：命令域名 → 其回包里浮出的二级真实 C2 域名集合（去重保序）。
         relations: dict[str, list[str]] = {}
         for msg in messages:
@@ -1975,6 +2106,12 @@ def resolve_dead_drop_c2(report: Report, runtime_report_path: str) -> dict[str, 
             resp_body = str(msg.get("response_body", ""))
             if not resp_body:
                 continue
+            env = _parse_envelope(resp_body) if candidates else None
+            if env is not None:
+                plain = _decrypt_with_candidates(appcrypto, env["data"], candidates, env["timestamp"])
+                if plain is not None:
+                    resp_body = plain
+                    stats["decrypted_responses"] = stats.get("decrypted_responses", 0) + 1
             for domain in _new_domains_in_response(resp_body, cmd_host):
                 # infra 兜底：只有「建议调证」才作二级 C2 浮出（CDN/SDK/公共服务/私网不升）。
                 advice, _reason = infra.classify_domain(domain)
@@ -1997,7 +2134,8 @@ def resolve_dead_drop_c2(report: Report, runtime_report_path: str) -> dict[str, 
             for ep in report.endpoints
             if any(
                 ev.scope is EvidenceScope.CASE_EVIDENCE
-                and str(getattr(ev, "source", "")).startswith("runtime")
+                # 只认真实接触来源：信封解密 / 回包推导出的 runtime-decrypted、runtime-derived 不算实连。
+                and str(getattr(ev, "source", "")) in OBSERVED_CONTACT_SOURCES
                 for ev in ep.evidences
             )
         }
@@ -2629,6 +2767,7 @@ def _merge_and_rerender(
         variant = merge_runtime_variant(report, rr_path)  # P0-a：original/modified 轮标注 → report.meta
         if variant:
             stats["runtime_variant"] = variant
+        merge_device_clock_skew(report, rr_path)
         payload = _read_runtime_payload(rr_path)
         report.meta["runtime_report_input"] = _retain_input_receipt(
             report.meta.get("runtime_report_input"), input_receipt(payload),

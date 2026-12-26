@@ -206,6 +206,7 @@ class RdapEnricher(BaseEnricher):
     """对域名端点做 RDAP 富化（RDAP 优先 + whois 兜底）。"""
 
     name = "rdap"
+    zero_key_public = True
     applies_to = ["domain"]
 
     def __init__(self) -> None:

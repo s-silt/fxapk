@@ -95,6 +95,41 @@ def md5_date_subdomains(
     return out
 
 
+def bridge_native_templates(templates: list[dict[str, str]], crypto_symbols: list[str],
+                            missing_inputs: list[str]) -> list[dict[str, Any]]:
+    """把 ``native_config_channel`` 的 ``%s`` 子域模板映射成 ``config-channel`` 的日期轮换桶输入。
+
+    只搬静态事实：基域、路径、协议与日期桶粒度（``yyyyMMdd``，临近年界另含 week-year）。
+    前缀不猜：它由运行时输入或样本常量决定，``prefix_inputs`` 列出缺的运行时输入；
+    含截断 MD5 符号（short*MD5）时子域是截断摘要，截断长度静态未知，``digest_compatible`` 记 False，
+    此时 ``md5_date_subdomains`` 的全长候选不能直接当当日地址。
+    """
+    short = any(s.startswith("short") and s.endswith("MD5") for s in crypto_symbols)
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in templates:
+        url = str(row.get("url_template", ""))
+        scheme, sep, rest = url.partition("://")
+        host, _, path = rest.partition("/")
+        if not sep or not host.startswith(("%s.", "%v.")):
+            continue
+        base = host[3:].lower()
+        key = (scheme, base, "/" + path if path else "")
+        if not base or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "scheme": scheme, "base_domain": base, "path": key[2],
+            # 路径里的 %s / %v 是另一个运行时输入（对象名），config-channel 不代填。
+            "path_placeholders": key[2].count("%s") + key[2].count("%v"),
+            "date_bucket": "yyyyMMdd", "week_year_adjacent": True,
+            "digest": "short_md5" if short else "md5",
+            "digest_compatible": not short,
+            "prefix_inputs": list(missing_inputs),
+        })
+    return out
+
+
 def date_window(center: date, back: int = 0, fwd: int = 0) -> list[date]:
     """以 ``center`` 为中心、往前 ``back`` 天、往后 ``fwd`` 天的日期列表（含端点）。back/fwd 负值按 0。"""
     b = max(0, back)

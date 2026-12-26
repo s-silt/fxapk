@@ -68,6 +68,11 @@ class BaseEnricher(ABC):
     active: bool = False
     #: Expensive/key-gated providers that are reserved for the bounded case-close target set.
     case_close_only: bool = False
+    #: 免凭据公开被动源：普通 ``analyze --online`` 也会运行，即便同时标了 ``case_close_only``
+    #: （``case_close_only`` 对这类源只表示结案目标集里同样会跑）。``--offline`` 下所有富化都不运行。
+    zero_key_public: bool = False
+    #: 只在 ``case close`` / ``enrich batch`` 运行：普通解析即便开了深度富化也不运行（记 ``deferred_case_close``）。
+    case_close_strict: bool = False
     #: Any one non-empty variable enables the provider. Empty means no credential is required.
     required_env: tuple[str, ...] = ()
 
@@ -75,6 +80,11 @@ class BaseEnricher(ABC):
     def enrich(self, ep: Endpoint) -> EnrichmentResult:
         """对单个端点做富化，返回 EnrichmentResult。异常由 pipeline 捕获并记录。"""
         ...
+
+
+def deferred_to_case_close(enricher: object) -> bool:
+    """普通解析是否把该源推迟到结案：``case_close_only`` 且不是免凭据公开源（``zero_key_public``）。"""
+    return bool(getattr(enricher, "case_close_only", False)) and not getattr(enricher, "zero_key_public", False)
 
 
 # ---------------------------------------------------------------------------

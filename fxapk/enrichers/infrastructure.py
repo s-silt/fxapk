@@ -146,6 +146,9 @@ class CymruEnricher(_PassiveLookupEnricher):
 class InternetDbEnricher(_PassiveLookupEnricher):
     name = "internetdb"
     applies_to = ["ip"]
+    #: 端口 / 主机名画像属第②遍（与 shodan、certs 同属境外 + 未知端点的承载与 Origin 候选收集）。
+    phase = "overseas"
+    zero_key_public = True
 
     def _lookup(self, endpoint: Endpoint, credential: str) -> object:
         url = "https://internetdb.shodan.io/" + _public_ip(endpoint.value)

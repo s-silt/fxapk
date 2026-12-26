@@ -547,3 +547,65 @@ def test_overlong_recipient_is_not_interpreted() -> None:
     assert match_catalog_providers("Cloudflare " + "x" * 600) == []
     assert [h["provider_id"] for h in match_catalog_providers("腾讯云通信")] == ["tencent_im"]
     assert [h["provider_id"] for h in match_catalog_providers("Cloudflare")] == ["cloudflare"]
+
+
+def test_push_and_rtc_saas_templates_and_entries() -> None:
+    for key in ("push_saas", "rtc_saas"):
+        assert len(generic_evidence_template(key)) >= 3, key
+    by_id = {e["provider_id"]: e for e in catalog_providers()}
+    assert by_id["agora"]["evidence_template"] == "rtc_saas"
+    for provider_id in ("jpush", "getui", "umeng_push"):
+        entry = by_id[provider_id]
+        assert entry["evidence_template"] == "push_saas" and entry["roles"] == []
+        assert entry["intake_status"] == "unverified_lead" and entry["references"] == []
+    assert [h["provider_id"] for h in match_catalog_providers("极光推送 JPush 服务")] == ["jpush"]
+    assert [h["provider_id"] for h in match_catalog_providers("个推（getui）")] == ["getui"]
+    assert [h["provider_id"] for h in match_catalog_providers("声网 Agora")] == ["agora"]
+
+
+@pytest.mark.parametrize(("hint", "template_line"), [
+    ("极光推送", "推送下发记录"),
+    ("声网 Agora", "频道/房间创建与加入记录"),
+])
+def test_push_rtc_letter_appendix_uses_service_template(hint: str, template_line: str) -> None:
+    body = build_letters(_letter_report(hint, "", category="SDK_SERVICE"))[0]["body_md"]
+    assert "厂商调证受理参考" in body and template_line in body
+    assert "基础设施角色" not in body
+
+
+
+def _sdk_rule_lead(name: str) -> dict:
+    from fxapk.core.registry import load_rules
+
+    rules = load_rules("sdks")
+    assert isinstance(rules, dict)
+    rule = next(r for r in rules["sdks"] if r["name"] == name)
+    lead = _letter_report(rule.get("where_to_request") or rule["vendor"], rule["vendor"], category="SDK_SERVICE")
+    lead["leads"][0]["value"] = rule["name"]
+    return lead
+
+
+@pytest.mark.parametrize(("sdk_name", "expect"), [
+    ("极光推送 (JPush / JIGUANG)", "极光推送 JPush"),
+    ("个推 (GeTui / Getui)", "个推 Getui"),
+    ("友盟推送 (UMeng Push)", "友盟推送"),
+])
+def test_real_push_sdk_rules_reach_push_template(sdk_name: str, expect: str) -> None:
+    body = build_letters(_sdk_rule_lead(sdk_name))[0]["body_md"]
+    assert f"### {expect}" in body and "推送下发记录" in body
+
+
+def test_umeng_analytics_does_not_get_push_template() -> None:
+    body = build_letters(_sdk_rule_lead("友盟统计 (UMeng Analytics)"))[0]["body_md"]
+    assert "### 友盟推送" not in body and "推送下发记录" not in body
+
+
+
+def test_sdk_target_matching_only_adds_push_and_rtc_entries() -> None:
+    assert match_catalog_providers("U-Push") == []
+    report = _sdk_rule_lead("网易云信 (NetEase IM / NIM)")
+    lead = report["leads"][0]
+    recipient_only = catalog_appendix_lines(lead["where_to_request"], None, allow_infra=False)
+    body = build_letters(report)[0]["body_md"]
+    # IM 路由仍只按受文机关匹配：标的名里的「网易云信」不得新增附录。
+    assert ("### 网易云信" in body) is any("### 网易云信" in line for line in recipient_only)
