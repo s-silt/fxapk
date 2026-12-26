@@ -1,0 +1,104 @@
+name: CI bench
+
+# 手动触发的计时基准：同一台 runner 上按 A-B-B-A 顺序跑两种 pytest 配置（tools/ci_bench.py），
+# 只产出测量数据，不是门禁，不进分支保护的必需检查项。用例集合与门禁仍以 ci.yml 为准。
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: runner
+        type: choice
+        options: [windows-latest, ubuntu-latest, macos-latest]
+        default: windows-latest
+      python-version:
+        description: Python 版本
+        type: choice
+        options: ["3.12", "3.11"]
+        default: "3.12"
+      a_args:
+        description: 配置 A 追加的 pytest 参数
+        type: string
+        default: "-n auto"
+      b_args:
+        description: 配置 B 追加的 pytest 参数
+        type: string
+        default: "-n logical"
+      a_env:
+        description: 配置 A 的环境变量（空格分隔 KEY=VALUE）
+        type: string
+        default: ""
+      b_env:
+        description: 配置 B 的环境变量（空格分隔 KEY=VALUE）
+        type: string
+        default: ""
+      rounds:
+        description: 每台机器跑几轮 A-B-B-A（每轮 2 对）
+        type: choice
+        options: ["1", "2"]
+        default: "1"
+      replicas:
+        description: 并行开几台机器
+        type: choice
+        options: ["[1]", "[1,2]", "[1,2,3]", "[1,2,3,4,5]"]
+        default: "[1,2,3]"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: bench (${{ inputs.os }} / py${{ inputs.python-version }} / #${{ matrix.replica }})
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: ${{ fromJSON(inputs.replicas) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            plugins/fxapk-android-ui/pyproject.toml
+            plugins/fxapk-rea/pyproject.toml
+            plugins/fxapk-flutter/pyproject.toml
+            plugins/fxapk-ebpf/pyproject.toml
+      # 与 ci.yml 的 test job 同一条安装行。
+      - name: Install package + test deps
+        run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
+      - name: Set up pinned Node.js LTS (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Run A-B-B-A
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+          FXAPK_MATRIX_PYTHON: ${{ inputs.python-version }}
+          FXAPK_BENCH_A_ARGS: ${{ inputs.a_args }}
+          FXAPK_BENCH_B_ARGS: ${{ inputs.b_args }}
+          FXAPK_BENCH_A_ENV: ${{ inputs.a_env }}
+          FXAPK_BENCH_B_ENV: ${{ inputs.b_env }}
+          FXAPK_BENCH_ROUNDS: ${{ inputs.rounds }}
+          FXAPK_BENCH_REPLICA: ${{ matrix.replica }}
+          FXAPK_BENCH_OS: ${{ runner.os }}
+        shell: bash
+        run: |
+          plat=$(echo "$FXAPK_BENCH_OS" | tr '[:upper:]' '[:lower:]')
+          python tools/ci_bench.py run --platform "$plat" --rounds "$FXAPK_BENCH_ROUNDS" --out "$RUNNER_TEMP/fxapk-bench"
+      - name: Upload bench results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-bench-${{ github.run_id }}-${{ matrix.replica }}
+          path: ${{ runner.temp }}/fxapk-bench
+          if-no-files-found: error
+          retention-days: 30

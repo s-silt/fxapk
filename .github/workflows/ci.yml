@@ -203,6 +203,10 @@ jobs:
         #   显式装上让它们真跑——守门测试静默 skip 等于没有门（#363 红叉根因）。
         # - pytest-xdist：全量并行（-n auto；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
         run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
+      # 计时观测：记录 runner 的 CPU 型号、核数与 xdist `-n auto` 实际 worker 数，配合下面各平台
+      # pytest 的 --durations 与上传的 JUnit 判断耗时去向。只读，不影响用例与门禁。
+      - name: Report runner CPU and xdist worker count
+        run: python tools/ci_bench.py cpu
       # 覆盖率门禁只在 Linux py3.12 跑（基线 83%，阈值 80 留 3% 余量），host + 隔离 + 并行三段
       # 全部汇入同一份 .coverage。Linux py3.11 跑完全相同的节点与排除项、各一次，但不插桩。
       # macOS/Windows 覆盖到的行不同（平台分支），共用一个阈值会假红；那两个 job 只验跨平台正确性。
@@ -280,6 +284,7 @@ jobs:
             # Do not overlap the live process-table fixture with another pytest worker.
             host_tests+=(tests/test_proctree.py::test_descendants_after_root_exit_force_killed)
           fi
+          echo "ci-phase host start=$(date -u +%s)"
           python -m pytest -q -n 0 "${host_tests[@]}" \
             "${host_coverage[@]}" \
             --junitxml=${{ runner.temp }}/fxapk-host-test.xml
@@ -309,15 +314,18 @@ jobs:
           if [ "$FXAPK_MATRIX_PYTHON" = "3.12" ]; then
             # This test's native process-table checks require a private process namespace.
             # Only exclude it from xdist after the required isolated JUnit and coverage receipt.
+            echo "ci-phase descendant-fixture start=$(date -u +%s)"
             python -IB tools/ci_descendant_fixture.py "$GITHUB_SHA"
             isolated+=(--ignore=tests/test_ci_descendant_fixture.py)
           fi
-          python -m pytest -q -n auto --dist loadscope \
+          echo "ci-phase parallel start=$(date -u +%s)"
+          python -m pytest -q -n auto --dist loadscope --durations=50 --durations-min=1 \
             --deselect=tests/test_proctree.py::test_linux_preexisting_nondumpable_process_does_not_break_owned_run \
             "${serial_deselect[@]}" \
             "${isolated[@]}" \
             "${parallel_coverage[@]}" \
             --junitxml=${{ runner.temp }}/fxapk-tests.xml
+          echo "ci-phase parallel end=$(date -u +%s)"
       - name: Verify Linux process ownership tests actually ran
         if: runner.os == 'Linux'
         env:
@@ -369,7 +377,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
-        run: python -m pytest -q -n auto --dist worksteal
+        run: python -m pytest -q -n auto --dist worksteal --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml
       - name: Set up pinned Node.js LTS (Windows)
         if: runner.os == 'Windows'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -396,7 +404,16 @@ jobs:
         if: runner.os == 'Windows'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
-        run: python -m pytest -q -n auto --dist worksteal --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+        run: python -m pytest -q -n auto --dist worksteal --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+      # 计时观测：保留各平台 JUnit（含逐用例耗时），供 tools/ci_bench.py 与人工分析耗时分布。
+      - name: Upload test JUnit (timing data)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-${{ matrix.os }}-py${{ matrix.python-version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fxapk-*.xml
+          if-no-files-found: warn
+          retention-days: 30
       # ★合成基线不可变守卫：CI 运行期间 tests/synthetic（快照基线 + 检出基线 + 夹具）被任何
       #   步骤改写即红。测试进程内的 env 自检（test_baseline_update_env_var_not_set）只看得见
       #   pytest 自己的环境——"某步骤先设 APKSCAN_ALLOW_BASELINE_UPDATE=1 跑更新器、unset 后

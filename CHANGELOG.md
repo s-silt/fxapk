@@ -9,6 +9,7 @@
 - Windows CI 的 pytest 步骤由 624–713 秒降到 516–563 秒（合入后 master 连续 3 次，约快 15%）；用例集合、断言与 CI 门禁不变，macOS 无明显变化。
 - 新增 pytest 标记 `heavy(seconds, group)`：`--dist worksteal` 下长耗时用例分摊到各 worker 开头，同 `group` 的用例排进同一进程；`loadscope` 与串行运行的顺序不变。
 - `tests/contracts` 下三份 meta 契约在同一进程内共享一次全仓扫描，各自取独立深拷贝。
+- CI `test` 作业记录 CPU 型号、核数与 xdist 实际 worker 数，各平台 pytest 输出最慢 50 条用例耗时并上传 JUnit；新增仅手动触发的 `CI bench` 工作流与 `tools/ci_bench.py`，在同一台 runner 上按 A-B-B-A 顺序对比两种 pytest 配置并汇总配对差。用例集合与门禁不变。
 
 ## 2.9.0
 
