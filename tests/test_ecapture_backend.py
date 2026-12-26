@@ -40,6 +40,7 @@ from fxapk.dynamic import (
     provision,
     tshark_backend,
 )
+from tests.conftest import gc_isolated_from_prior_heap
 
 
 def _valid_arm64_elf(e_type: int = 3) -> bytes:
@@ -2878,12 +2879,13 @@ def test_r10_mitm_sni_bridge_gates_reused_generations_and_scales_linearly(
         tbl_hot = socket_attr.UidSockets(
             entries=entries, by_remote={(hot_rip, 443): entries}, by_conn=by_conn, target_uid=10100,
         )
-        t0 = time.perf_counter()
-        q_hot = capture._build_capture_quality(
-            hot_summary, [hot_mitm], hot_attr, channel_ready=True, snapshot_table=tbl_hot,
-            labeled_sources=(("floor", hot_summary),), source_attrs={"floor": hot_attr},
-        )
-        elapsed = time.perf_counter() - t0
+        with gc_isolated_from_prior_heap():
+            t0 = time.perf_counter()
+            q_hot = capture._build_capture_quality(
+                hot_summary, [hot_mitm], hot_attr, channel_ready=True, snapshot_table=tbl_hot,
+                labeled_sources=(("floor", hot_summary),), source_attrs={"floor": hot_attr},
+            )
+            elapsed = time.perf_counter() - t0
         assert q_hot["bidirectional_mitm_attributed_count"] == 1, mode
         assert q_hot["dynamic_status"] == "complete", mode
         assert elapsed < 0.5, f"{mode} took {elapsed:.3f}s"
