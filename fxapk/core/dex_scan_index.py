@@ -1,7 +1,7 @@
 """DEX 字符串的只读、确定性预索引（离线源视图）。
 
 ★ 动机：~20 个分析器各自经 ``analyzers._common.collect_dex_strings`` 把同一份 dex 字符串池重新遍历、
-过滤（``isinstance(s, str) and s``）、按同一 200_000 上限截断、再物化成新 list。本模块把「遍历 + 过滤 +
+过滤（``isinstance(s, str) and s``）、按同一上限截断、再物化成新 list。本模块把「遍历 + 过滤 +
 截断」做成一次性、按上限缓存的不可变视图，供同一上下文内的多个消费者共享。
 
 不变量（与 ``collect_dex_strings`` 逐项一致，tests/test_dex_scan_index.py 钉死）：

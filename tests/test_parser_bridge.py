@@ -218,6 +218,81 @@ def test_configured_loader_uses_real_child_and_parses_local_synthetic_apk(
     assert context.read_file("assets/settings.json") == b'{"mode":"offline"}'
 
 
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_isolated_loader_ships_large_string_pool_within_output_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.fixtures.dex_query.dexgen import build_dex
+
+    _set_limits(monkeypatch)
+    monkeypatch.setenv("FXAPK_PARSER_OUTPUT_MB", "4")
+    pool = tuple(f"https://api{i % 97}.example.test/v1/resource/path{i:06d}" for i in range(30_000))
+    apk_path = tmp_path / "synthetic.apk"
+    _make_apk(apk_path, **{"classes.dex": build_dex((), extra_strings=pool).data})
+    monkeypatch.setattr(apk_module, "_load_apk_inprocess", lambda *_a, **_kw: pytest.fail("must parse in child"))
+
+    context = apk_module.load_apk(str(apk_path), AnalysisConfig(online=False))
+
+    records = list(context.dex_string_records())
+    assert context.parser_execution["status"] == "completed_under_limits"
+    assert {r.value for r in records} >= set(pool)
+    assert len({id(r.provenance) for r in records}) == len(records)
+    assert {r.provenance["member_path"] for r in records} == {"classes.dex"}
+    assert all(r.locator["offset_unit"] == "dex-bytes" and r.locator["byte_offset"] > 0 for r in records)
+    legacy_wire = sum(
+        len(json.dumps({"value": r.value, "provenance": r.provenance, "locator": r.locator}, ensure_ascii=False)) + 1
+        for r in records
+    )
+    assert legacy_wire > 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [],
+        {"rows": []},
+        {"provenances": [], "rows": [], "extra": 1},
+        {"provenances": [1], "rows": []},
+        {"provenances": [{}], "rows": [["v", 1, 0]]},
+        {"provenances": [{}, {}], "rows": [["v", True, 0]]},
+        {"provenances": [{}], "rows": [["v", 0, -1]]},
+        {"provenances": [{}], "rows": [["v", 0, "0"]]},
+        {"provenances": [{}], "rows": [["v", 0]]},
+        {"provenances": [{}], "rows": [[1, 0, 0]]},
+    ],
+)
+def test_snapshot_receiver_rejects_malformed_compact_records(records: object, tmp_path: Path) -> None:
+    _make_apk(tmp_path / "synthetic.apk")
+    payload = parser_worker.snapshot_to_dict(_snapshot(tmp_path / "synthetic.apk", _limits()))
+    parser_worker.snapshot_from_dict(json.loads(json.dumps(payload)))
+    payload["records"] = records
+    with pytest.raises(ValueError, match=r"^parser_invalid_response:record"):
+        parser_worker.snapshot_from_dict(payload)
+
+
+def test_compact_records_round_trip_shorthand_and_custom_locators() -> None:
+    shared = {"source_kind": "main", "member_path": "classes.dex"}
+    other = {"source_kind": "extra", "member_path": "classes2.dex"}
+    originals = [
+        DexStringRecord("a", shared, {"byte_offset": 112, "offset_unit": "dex-bytes"}),
+        DexStringRecord("b", dict(shared), {"byte_offset": 0, "offset_unit": "dex-bytes"}),
+        DexStringRecord("c", other, {"class_descriptor": "Lx;", "code_offset": 3, "offset_unit": "dex-code-units"}),
+        DexStringRecord("d", other, {}),
+        DexStringRecord("e", other, {"byte_offset": 5}),
+        DexStringRecord("f", other, {"byte_offset": 7, "offset_unit": "dex-code-units"}),
+    ]
+    wire = parser_worker._records_to_wire(originals)  # pyright: ignore[reportPrivateUsage]
+    assert wire["provenances"] == [shared, other]
+    assert [row[1:] for row in wire["rows"]] == [
+        [0, 112], [0, 0], [1, originals[2].locator], [1, {}], [1, originals[4].locator], [1, originals[5].locator],
+    ]
+    restored = parser_worker._records_from_wire(json.loads(json.dumps(wire)))  # pyright: ignore[reportPrivateUsage]
+    assert restored == originals
+
+
 @pytest.mark.parametrize(
     ("run", "expected"),
     [

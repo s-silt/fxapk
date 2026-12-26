@@ -88,7 +88,7 @@ _UTS_MODULE_RE = re.compile(
 )
 _DEX_URL_RE = re.compile(r"""(?<![A-Za-z0-9_])(?:https?|wss?)://[^\s'"`<>()\[\]{}\\^|]{4,}""", re.IGNORECASE)
 _DEX_URL_SPLIT_RE = re.compile(r"[,;](?=(?:https?|wss?)://)", re.IGNORECASE)
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 _MAX_DEX_URLS = 512
 _MAX_DEX_URL_INSPECTIONS = 2048
 _MAX_DEX_URL_RAW_SCAN = 32_768

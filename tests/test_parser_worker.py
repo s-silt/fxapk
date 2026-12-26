@@ -172,11 +172,10 @@ def test_snapshot_receiver_uses_records_without_a_second_string_tuple(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = parser_worker.snapshot_to_dict(_make_snapshot({}, isolated=True))
-    payload["records"] = [
-        {"value": "", "provenance": {}, "locator": {}},
-        {"value": "same", "provenance": {"source_kind": "main"}, "locator": {"byte_offset": 0}},
-        {"value": "same", "provenance": {"source_kind": "main"}, "locator": {"byte_offset": 8}},
-    ]
+    payload["records"] = {
+        "provenances": [{}, {"source_kind": "main"}],
+        "rows": [["", 0, {}], ["same", 1, {"byte_offset": 0}], ["same", 1, {"byte_offset": 8}]],
+    }
 
     def from_records(**kwargs: Any) -> SnapshotContext:
         assert kwargs["dex_strings"] == ()

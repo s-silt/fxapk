@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: 采样上限（与其它 dex 分析器同口径）。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 #: 参与统计的最短串长：过短的串（单字符、两字符标识符）判不出可读性，一律不计。
 _MIN_LEN = 4

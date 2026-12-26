@@ -291,10 +291,10 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 ## 解析预算
 
 DEX 解码预算复用既有数量、字符数和快照容量边界；这些边界本身不提供解析进程隔离，
-隔离通过以下环境变量单独启用。加载主 DEX、脱壳额外 DEX 与 Split Bundle DEX 时同步执行有界纯标准库静态字符串反混淆（覆盖 StringFog `byte[]`/`byte[]` XOR、静态密钥、Base64+XOR、内联 `fill-array-data` 字节数组 XOR 及 ≤3 步内联算术+密钥 XOR 循环 `inline_arith_xor`，单 APK 硬预算 250ms / 4096 方法 / 2048 条，单方法上限 65536 代码单元、单方法内联候选 64 组），恢复记录以标准 `DexStringRecord` 并入既有 `meta.dex_decode_visibility` 计数，不新增顶层 `meta` 键。超长方法、墙钟截断、方法数/条数/候选上限、不可读或格式不支持的 DEX 不会静默跳过：按原因与数量写入 `meta.dex_decode_visibility.deobf_coverage_gaps`（另记 `deobf_largest_skipped_code_units` 与按结果分列的方法数 `deobf_methods_attempted` / `_completed` / `_skipped` / `_interrupted` / `_truncated` / `_not_reached`；被墙钟截断的方法计为中途中断，因候选数、还原条数或数组跟踪上限丢弃部分结果的方法计为资源截断，二者都不计为完成），并使 DEX 可见性降为 `partial`、在判定依据中逐项列出；多种 DEX 覆盖缺口同时存在时，可见性档位仍按规则优先级确定，判定依据逐项列出全部适用缺口且不重复。
+隔离通过以下环境变量单独启用。加载主 DEX、脱壳额外 DEX 与 Split Bundle DEX 时同步执行有界纯标准库静态字符串反混淆（覆盖 StringFog `byte[]`/`byte[]` XOR、静态密钥、Base64+XOR、内联 `fill-array-data` 字节数组 XOR 及 ≤3 步内联算术+密钥 XOR 循环 `inline_arith_xor`，单 APK 硬预算 2s / 65536 方法 / 16384 条，单方法上限 65536 代码单元、单方法内联候选 64 组），恢复记录以标准 `DexStringRecord` 并入既有 `meta.dex_decode_visibility` 计数，不新增顶层 `meta` 键。超长方法、墙钟截断、方法数/条数/候选上限、不可读或格式不支持的 DEX 不会静默跳过：按原因与数量写入 `meta.dex_decode_visibility.deobf_coverage_gaps`（另记 `deobf_largest_skipped_code_units` 与按结果分列的方法数 `deobf_methods_attempted` / `_completed` / `_skipped` / `_interrupted` / `_truncated` / `_not_reached`；被墙钟截断的方法计为中途中断，因候选数、还原条数或数组跟踪上限丢弃部分结果的方法计为资源截断，二者都不计为完成），并使 DEX 可见性降为 `partial`、在判定依据中逐项列出；多种 DEX 覆盖缺口同时存在时，可见性档位仍按规则优先级确定，判定依据逐项列出全部适用缺口且不重复。
 
 可选解析器进程限制通过环境变量启用：必须同时设置 `FXAPK_PARSER_TIMEOUT_SEC` 与
-`FXAPK_PARSER_MEMORY_MB`；`FXAPK_PARSER_OUTPUT_MB` 可选，未设置时 IPC 输出上限为 64 MiB。
+`FXAPK_PARSER_MEMORY_MB`；`FXAPK_PARSER_OUTPUT_MB` 可选，未设置时 IPC 输出上限为 64 MiB；DEX 字符串记录按共享出处表紧凑传输。
 任一必需项缺失或配置无效都会失败关闭。限制按一次解析或一次隔离延迟读取分别生效，
 不是整次分析的总时限，也不是原生代码沙箱。未配置时维持进程内解析，回执明确标为
 `not_enforced`；默认不宣称性能收益。Linux 的内存限制是地址空间上限（RLIMIT_AS），不是

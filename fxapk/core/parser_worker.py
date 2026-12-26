@@ -22,6 +22,7 @@ import time
 import weakref
 import zipfile
 import zlib
+from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -270,6 +271,53 @@ def _component_set_to_dict(components: ComponentSet) -> dict[str, list[dict[str,
     }
 
 
+def _records_to_wire(records: Iterable[DexStringRecord]) -> dict[str, list[Any]]:
+    """``provenances`` holds each distinct provenance once; a row is ``[value, provenance_index, locator]``.
+
+    A ``{"byte_offset": n, "offset_unit": "dex-bytes"}`` locator travels as the bare integer ``n``.
+    """
+    provenances: list[dict] = []
+    index: dict[str, int] = {}
+    by_id: dict[int, int] = {}
+    alive: list[dict] = []
+    rows: list[list[Any]] = []
+    for record in records:
+        prov = record.provenance
+        if (slot := by_id.get(id(prov))) is None:
+            key = json.dumps(prov, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+            if (slot := index.get(key)) is None:
+                slot = index[key] = len(provenances)
+                provenances.append(prov)
+            by_id[id(prov)] = slot
+            alive.append(prov)
+        loc = record.locator
+        offset = loc.get("byte_offset")
+        rows.append([record.value, slot, offset if len(loc) == 2 and loc.get("offset_unit") == "dex-bytes" and type(offset) is int and offset >= 0 else loc])
+    return {"provenances": provenances, "rows": rows}
+
+
+def _records_from_wire(value: object) -> list[DexStringRecord]:
+    if not isinstance(value, dict) or set(value) != {"provenances", "rows"}:
+        raise ValueError("parser_invalid_response:records")
+    provenances, rows = value["provenances"], value["rows"]
+    if not isinstance(provenances, list) or not isinstance(rows, list) or not all(isinstance(p, dict) for p in provenances):
+        raise ValueError("parser_invalid_response:records")
+    records: list[DexStringRecord] = []
+    for row in rows:
+        if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str)
+                and type(row[1]) is int and 0 <= row[1] < len(provenances)):
+            raise ValueError("parser_invalid_response:record")
+        loc = row[2]
+        if type(loc) is int and loc >= 0:
+            locator: dict = {"byte_offset": loc, "offset_unit": "dex-bytes"}
+        elif isinstance(loc, dict):
+            locator = loc
+        else:
+            raise ValueError("parser_invalid_response:record")
+        records.append(DexStringRecord(row[0], dict(provenances[row[1]]), locator))
+    return records
+
+
 def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
     components = snapshot.components()
     files = snapshot._files
@@ -287,14 +335,7 @@ def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
         "jadx_baseline_index": snapshot.jadx_baseline_index,
         "permissions": snapshot.permissions(),
         "components": _component_set_to_dict(components),
-        "records": [
-            {
-                "value": record.value,
-                "provenance": record.provenance,
-                "locator": record.locator,
-            }
-            for record in snapshot.dex_string_records()
-        ],
+        "records": _records_to_wire(snapshot.dex_string_records()),
         "file_list": snapshot.list_files(),
         "native_libs": snapshot.native_libs(),
         "certificates": [asdict(item) for item in snapshot.certificates()],
@@ -400,20 +441,7 @@ def snapshot_from_dict(value: object) -> Any:
         raise ValueError("parser_invalid_response:status")
     if raw["manifest_anomaly"] is not None and not isinstance(raw["manifest_anomaly"], str):
         raise ValueError("parser_invalid_response:manifest_anomaly")
-    records_raw = raw["records"]
-    if not isinstance(records_raw, list):
-        raise ValueError("parser_invalid_response:records")
-    records: list[DexStringRecord] = []
-    for row in records_raw:
-        item = _require_dict(row, "record")
-        if (
-            set(item) != {"value", "provenance", "locator"}
-            or not isinstance(item["value"], str)
-            or not isinstance(item["provenance"], dict)
-            or not isinstance(item["locator"], dict)
-        ):
-            raise ValueError("parser_invalid_response:record")
-        records.append(DexStringRecord(**item))
+    records = _records_from_wire(raw["records"])
     certificates_raw = raw["certificates"]
     if not isinstance(certificates_raw, list):
         raise ValueError("parser_invalid_response:certificates")

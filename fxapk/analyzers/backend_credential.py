@@ -84,7 +84,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RULES_NAME = "backend_credentials"
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 

@@ -75,7 +75,7 @@ _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
 )
 
 # DEX 字符串扫描上限：样本字符串池可能很大，避免极端情况下扫描过久。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 # dex_strings 命中后用于证据片段的截断长度。
 _SNIPPET_MAX = 200

@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RULES_NAME = "webview_jsbridge"
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 # 资源扫描上限：避免极端样本读太多/太大文件（4MB 前缀扫描阈值 + 64MB 有界解压硬顶防膨胀炸弹）。
 _MAX_RESOURCE_FILES = 500

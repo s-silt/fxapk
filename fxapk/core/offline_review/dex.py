@@ -57,7 +57,7 @@ def review(data: bytes, options: dict) -> dict:
     # Bound every fixed-size table before handing bytes to the third-party parser.
     for offset, width in ((56, 4), (64, 4), (72, 12), (80, 8), (88, 8), (96, 32)):
         count, position = struct.unpack_from("<II", data, offset)
-        if count > 200000 or position + count * width > len(data):
+        if count > 1_000_000 or position + count * width > len(data):
             raise ValueError("dex_table_budget_or_bounds")
     targets = options.get("targets")
     if not isinstance(targets, list) or not 1 <= len(targets) <= 64 or not all(isinstance(t, str) and "->" in t for t in targets):

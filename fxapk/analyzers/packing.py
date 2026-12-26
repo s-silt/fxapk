@@ -97,7 +97,7 @@ _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
 _FINDING_TITLE = "已加固，静态端点不完整，建议脱壳或真机动态补全"
 
 # DEX 字符串扫描上限：加固样本字符串池可能很大，避免极端情况下扫描过久。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 # dex_strings 命中后用于证据片段的截断长度。
 _SNIPPET_MAX = 200

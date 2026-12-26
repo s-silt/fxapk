@@ -36,10 +36,10 @@ class DeobfBudget:
     scope in ``dex`` / ``classes`` / ``methods`` / ``budget``; any entry also sets ``budget_exhausted``.
     ``methods_attempted`` counts every method taken from class data and is what ``max_methods`` bounds.
     """
-    max_wall_sec: float = 0.250
-    max_methods: int = 4096
+    max_wall_sec: float = 2.0
+    max_methods: int = 65536
     max_code_units: int = 65536
-    max_recovered: int = 2048
+    max_recovered: int = 16384
     max_string_bytes: int = 4096
     max_tracked_elems: int = 1 << 20
     deadline: float | None = None

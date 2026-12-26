@@ -697,7 +697,7 @@ def is_single_structured_url_candidate(text: str) -> bool:
 
 
 # DEX 字符串扫描上限：样本字符串池可能很大，避免极端情况下扫描过久。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 # 视为文本、值得做关键字扫描的资源后缀 / 路径前缀（payment / contacts 共用）。
 TEXT_RESOURCE_SUFFIXES: tuple[str, ...] = (

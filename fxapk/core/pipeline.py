@@ -20,57 +20,13 @@ from fxapk.config.decode import decode_config_blob
 from fxapk.config.fetch import fetch_config_object
 from fxapk.core import appframework, config_probe_run
 from fxapk.core.appcrypto import CryptoRecipe
-from fxapk.core.attribution import build_domain_control, build_endpoint_attribution, cluster_fronting
+from fxapk.core.attribution import (
+    build_domain_control,
+    build_endpoint_attribution,
+    cluster_fronting,
+)
 from fxapk.core.coverage_lattice import STEP_GAP_RANK, StageReceipt
-from fxapk.core.models import (
-    ANALYSIS_MODE_AUTHORIZED_ACTIVE,
-    ANALYSIS_MODE_PASSIVE,
-    ANALYSIS_STATUS_COMPLETE,
-    ANALYSIS_STATUS_FAILED,
-    ANALYSIS_STATUS_PARTIAL,
-    MAX_ANALYZE_ENRICH_TARGETS,
-    MAX_ANALYZE_STATIC_IP_TARGETS,
-    AnalysisConfig,
-    AnalyzerResult,
-    Endpoint,
-    Lead,
-    LeadCategory,
-    Report,
-    seal_base_advice,
-)
-from fxapk.core.meta_contract import (
-    MERGE_BOOLEAN_AND,
-    MERGE_BOOLEAN_OR,
-    MISSING_ANALYZERS_KEY,
-    META_KEY_REGISTRY,
-    PIPELINE_OWNER,
-    allowed_meta_keys,
-    validate_registry_owners,
-)
-from fxapk.core.hub import StageHub, StageRegistry, StageSpec
-from fxapk.core.registry import (
-    deferred_to_case_close,
-    detect_capabilities,
-    discover_analyzers,
-    discover_enrichers,
-    normalize_platform,
-    platform_capabilities,
-    ruleset_digest,
-)
-from fxapk.core.stage_preservation import (
-    dedup_endpoints as _preserve_endpoints,
-    dedup_leads as _preserve_leads,
-)
-
-# 端点 → Lead 生成已物理拆到 fxapk/core/leads.py（纯搬移）；在此 re-export 供 stage 调用，
-# 并保持既有 `pipeline.build_endpoint_leads` 等测试访问路径不变。
-from fxapk.core.leads import (
-    _VERDICT_REPACK_SUSPECTED,
-    _apply_default_advice,
-    _build_overseas_targets,
-    apply_repack_quarantine,
-    build_endpoint_leads,
-)
+from fxapk.core.dex_records import DecodeLimits
 
 # 联网富化执行已物理拆到 fxapk/core/enrichment.py（纯搬移）；在此 re-export 供 _stage_enrich 调用，
 # 并保持既有 `pipeline._run_enrichment` / `pipeline.ENRICH_MAX_WORKERS` 等测试访问路径不变。
@@ -90,10 +46,61 @@ from fxapk.core.enrichment import (
     mark_enrichment_skipped,
     mark_enrichment_unexecuted,
 )
+from fxapk.core.hub import StageHub, StageRegistry, StageSpec
+
+# 端点 → Lead 生成已物理拆到 fxapk/core/leads.py（纯搬移）；在此 re-export 供 stage 调用，
+# 并保持既有 `pipeline.build_endpoint_leads` 等测试访问路径不变。
+from fxapk.core.leads import (
+    _VERDICT_REPACK_SUSPECTED,
+    _apply_default_advice,
+    _build_overseas_targets,
+    apply_repack_quarantine,
+    build_endpoint_leads,
+)
+from fxapk.core.meta_contract import (
+    MERGE_BOOLEAN_AND,
+    MERGE_BOOLEAN_OR,
+    META_KEY_REGISTRY,
+    MISSING_ANALYZERS_KEY,
+    PIPELINE_OWNER,
+    allowed_meta_keys,
+    validate_registry_owners,
+)
+from fxapk.core.models import (
+    ANALYSIS_MODE_AUTHORIZED_ACTIVE,
+    ANALYSIS_MODE_PASSIVE,
+    ANALYSIS_STATUS_COMPLETE,
+    ANALYSIS_STATUS_FAILED,
+    ANALYSIS_STATUS_PARTIAL,
+    MAX_ANALYZE_ENRICH_TARGETS,
+    MAX_ANALYZE_STATIC_IP_TARGETS,
+    AnalysisConfig,
+    AnalyzerResult,
+    Endpoint,
+    Lead,
+    LeadCategory,
+    Report,
+    seal_base_advice,
+)
 
 # 分析器进程池并行 + 内存封顶决策已物理拆到 fxapk/core/parallel.py（纯搬移）；_stage_run_analyzers
 # 经 _analyze_eligible 调用本簇。并行/内存机器的 monkeypatch 测试现打补丁到 parallel.* 命名空间。
 from fxapk.core.parallel import _analyze_eligible
+from fxapk.core.registry import (
+    deferred_to_case_close,
+    detect_capabilities,
+    discover_analyzers,
+    discover_enrichers,
+    normalize_platform,
+    platform_capabilities,
+    ruleset_digest,
+)
+from fxapk.core.stage_preservation import (
+    dedup_endpoints as _preserve_endpoints,
+)
+from fxapk.core.stage_preservation import (
+    dedup_leads as _preserve_leads,
+)
 
 META_WRITE_OWNER = "core.pipeline"
 META_WRITE_CATEGORIES = {
@@ -372,8 +379,9 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             return
         seen_srcs: set[str] = set()
         recs: Any = rec_fn()
+        cap = DecodeLimits().records
         for idx, rec in enumerate(recs):
-            if idx >= 200_000:
+            if idx >= cap:
                 break
             r_src, r_loc = record_evidence_source(rec, default_source="native", fallback_platform="non-android")
             seen_srcs.add(r_src)
@@ -526,7 +534,10 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
         with shared_dex_scan(ctx):
             rows, receipts = _analyze_eligible(ctx, first)
             if deferred_crypto:
-                from fxapk.core.jadx_sources import current_recipe_source_scope, read_verified_recipe_sources
+                from fxapk.core.jadx_sources import (
+                    current_recipe_source_scope,
+                    read_verified_recipe_sources,
+                )
 
                 verified_sources = None
                 jadx_run = next((result for name, result, error in rows if name == "jadx" and not error), None)

@@ -36,6 +36,13 @@ def test_no_truncation_leaves_meta_clean():
     assert DEX_TRUNCATED_META_KEY not in result.meta
 
 
+def test_default_scan_cap_covers_string_pools_beyond_former_200k_cap():
+    result = AnalyzerResult(analyzer="probe")
+    ok, strings = collect_dex_strings(_Ctx(250_000), "probe", result=result)
+    assert ok and len(strings) == 250_000
+    assert DEX_TRUNCATED_META_KEY not in result.meta
+
+
 def test_result_optional_keeps_old_callers_working():
     """不传 result 时行为不变——便于逐个分析器渐进接入，不必一次改完全部调用点。"""
     ok, strings = collect_dex_strings(_Ctx(50), "probe", max_strings=10)
