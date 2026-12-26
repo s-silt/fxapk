@@ -63,9 +63,22 @@ def review(data: bytes, options: dict) -> dict:
         if not isinstance(stub, dict) or not isinstance(stub.get("reason"), str) or not stub["reason"].strip():
             raise ValueError("explicit_stub_reason_required")
         address = base + integer(stub.get("address"))
+        if address % 4:
+            raise ValueError("emulation_stub_alignment")
         if address in stub_map:
             raise ValueError("duplicate_stub_address")
         stub_map[address] = integer(stub.get("return_value"))
+    # Stubs outside PT_LOAD get execute-only trap pages so the code hook runs before a fetch fault.
+    segment_pages = {page for s in segments
+                     for page in range((base + s["elf_va"]) & ~4095,
+                                       (base + s["elf_va"] + s["memory_size"] + 4095) & ~4095, 4096)}
+    trap_pages = sorted({address & ~4095 for address in stub_map} - segment_pages)
+    for page in trap_pages:
+        if page + 4096 > 2**48 or any(page < fixed + 1024**2 and page + 4096 > fixed
+                                      for fixed in (stack, arena, sentinel)):
+            raise ValueError("emulation_mapping_overlap")
+    if mapped_size + 4096 * len(trap_pages) > 32 * 1024**2:
+        raise ValueError("emulation_memory_budget")
     for index, vector in enumerate(vectors):
         machine = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)  # pyright: ignore[reportPrivateImportUsage]
         pages: dict[int, int] = {}
@@ -84,6 +97,8 @@ def review(data: bytes, options: dict) -> dict:
             machine.mem_protect(page, 4096, ((uc.UC_PROT_READ if flags & 4 else 0)
                                           | (uc.UC_PROT_WRITE if flags & 2 else 0)
                                           | (uc.UC_PROT_EXEC if flags & 1 else 0)))
+        for page in trap_pages:
+            machine.mem_map(page, 4096, uc.UC_PROT_EXEC)
         machine.mem_map(stack, 0x10000, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
         machine.mem_map(arena, 0x100000, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
         machine.mem_map(sentinel, 4096, uc.UC_PROT_READ | uc.UC_PROT_EXEC)
@@ -118,15 +133,21 @@ def review(data: bytes, options: dict) -> dict:
 
         def hook(engine, address, size, user):
             counts["instructions"] += 1
+            if address in stub_map:
+                return_address = engine.reg_read(reg.UC_ARM64_REG_LR)
+                if return_address == address:
+                    reason.append("emulation_stub_self_return")
+                    engine.emu_stop()
+                    return
+                counts["stub_calls"] += 1
+                engine.reg_write(reg.UC_ARM64_REG_X0, stub_map[address])
+                engine.reg_write(reg.UC_ARM64_REG_PC, return_address)
+                return
             instruction = bytes(engine.mem_read(address, 4))
             word = int.from_bytes(instruction, "little")
             if word & 0xff000000 == 0xd4000000:
                 reason.append("system_instruction_unsupported")
                 engine.emu_stop()
-            if address in stub_map:
-                counts["stub_calls"] += 1
-                engine.reg_write(reg.UC_ARM64_REG_X0, stub_map[address])
-                engine.reg_write(reg.UC_ARM64_REG_PC, engine.reg_read(reg.UC_ARM64_REG_LR))
 
         machine.hook_add(uc.UC_HOOK_CODE, hook)
         try:

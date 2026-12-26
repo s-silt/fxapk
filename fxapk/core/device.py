@@ -487,24 +487,19 @@ def adb_root_shell(
 
 
 def _adb_root_command(command: str, serial: str | None = None) -> subprocess.CompletedProcess | None:
-    """以 root 跑一条设备命令并返回 CompletedProcess。
+    """只读诊断专用：有 root 时以 root 跑一条设备命令并返回 CompletedProcess。
 
-    先试 ``su -c '<cmd>'``（单引号整条包裹防 flags 外泄），若 su 缺失或失败无有效输出，
-    依次回退直接 ``adb shell <cmd>``（adbd uid=0 设备）及其余统一 su 形态（``su 0 sh -c`` /
-    ``su 0 -c`` / ``su root sh -c``）。
+    root 形态的探测与执行统一走 ``adb_root_shell``（``adbd uid=0 -> su 0 sh -c -> su -c ->
+    su 0 -c -> su root sh -c``，以输出含 ``uid=0`` 为准）；探测到 root 形态后只按该形态执行，
+    命令本身失败也原样返回，不再换形态或降为非 root 重试。设备没有可用 root 形态时退回直接
+    ``adb shell``，让读 ``/proc``、``pidof``、联网状态这类只读诊断在非 root 设备上仍可用。
+    会改动设备状态的命令不得走这里，一律直接调 ``adb_root_shell``（没有 root 时返回 None、不执行）。
     """
+    mode = probe_root_su_mode(serial)
+    if mode is not None:
+        return adb_root_shell(command, serial, timeout=_DEFAULT_TIMEOUT, mode=mode)
     base = ["adb"] + (["-s", serial] if serial else []) + ["shell"]
-    proc = _run(base + ["su", "-c", _shq(command)])
-    if proc is not None and (proc.returncode == 0 or (proc.stdout or "").strip()):
-        return proc
-    direct = _run(base + [command])
-    if direct is not None and (direct.returncode == 0 or (direct.stdout or "").strip()):
-        return direct
-    for mode in ("su_0_sh", "su_0_c", "su_root_sh"):
-        alt = _run(base + [root_shell_command(command, mode)])
-        if alt is not None and (alt.returncode == 0 or (alt.stdout or "").strip()):
-            return alt
-    return proc if proc is not None else direct
+    return _run(base + [command])
 
 
 def resolve_package_uids(
@@ -777,7 +772,7 @@ def _start_root_attach_helper(
         # ★复审 #1：未定位到 helper PID → best-effort 杀掉这期间新增的 root sleep（多为晚注册、没被 20 轮窗口
         #   抓到 PID 的本 helper），避免残留设备侧 root 进程（sleep 虽 30s 自愈，但不依赖自愈）。
         for leaked in _root_sleep_pids(serial) - before:
-            _adb_root_command(f"kill -9 {leaked} 2>/dev/null || true", serial)
+            adb_root_shell(f"kill -9 {leaked} 2>/dev/null || true", serial, timeout=_DEFAULT_TIMEOUT)
         try:
             host.terminate()
             host.wait(timeout=1.0)
@@ -797,7 +792,7 @@ def _start_root_attach_helper(
 
 def _stop_root_attach_helper(host: object, pid: int, serial: str | None = None) -> None:
     if pid > 0:
-        _adb_root_command(f"kill -9 {pid} 2>/dev/null || true", serial)
+        adb_root_shell(f"kill -9 {pid} 2>/dev/null || true", serial, timeout=_DEFAULT_TIMEOUT)
     if not isinstance(host, subprocess.Popen):
         return
     try:

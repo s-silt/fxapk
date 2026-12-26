@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from fxapk.core.enrichment import safe_error_type
+from fxapk.core.enrichment import raise_if_cancelled, safe_error_type
 from fxapk.core.models import Endpoint, EnrichmentResult
 from fxapk.core.registry import BaseEnricher
 from fxapk.enrichers import _cache, _http
@@ -40,6 +40,7 @@ DROP_URL = "https://www.spamhaus.org/drop/drop_v4.json"
 HTTP_TIMEOUT_SECONDS = 20
 CACHE_TTL_SECONDS = 24 * 60 * 60
 FAILED_REFRESH_RETRY_SECONDS = 60
+_REFRESH_WAIT_SLICE_SECONDS = 0.05
 
 CACHE_DIR = _cache.cache_root() / "enrichment"
 CACHE_FILE = CACHE_DIR / "spamhaus_drop_v4.json"
@@ -197,7 +198,8 @@ class SpamhausDropEnricher(BaseEnricher):
                     raise _TableUnavailableError(cls._last_failure_error)
 
                 if cls._refreshing:
-                    cls._condition.wait()
+                    cls._condition.wait(_REFRESH_WAIT_SLICE_SECONDS)
+                    raise_if_cancelled()
                     continue
 
                 cached_table = cls._load_cache()
@@ -210,24 +212,25 @@ class SpamhausDropEnricher(BaseEnricher):
                 break
 
         try:
-            downloaded_table = cls._download_table()
-        except Exception as exc:
-            error_message = str(exc) or exc.__class__.__name__
+            try:
+                downloaded_table = cls._download_table()
+            except Exception as exc:
+                error_message = str(exc) or exc.__class__.__name__
+                with cls._condition:
+                    cls._last_failure_at = time.monotonic()
+                    cls._last_failure_error = error_message
+                    cls._last_failure_cache_file = CACHE_FILE
+                raise _TableUnavailableError(error_message) from exc
+
             with cls._condition:
-                cls._last_failure_at = time.monotonic()
-                cls._last_failure_error = error_message
-                cls._last_failure_cache_file = CACHE_FILE
+                cls._save_cache(downloaded_table)
+                cls._table = downloaded_table
+                cls._clear_failure()
+                return downloaded_table
+        finally:
+            with cls._condition:
                 cls._refreshing = False
                 cls._condition.notify_all()
-            raise _TableUnavailableError(error_message) from exc
-
-        with cls._condition:
-            cls._save_cache(downloaded_table)
-            cls._table = downloaded_table
-            cls._clear_failure()
-            cls._refreshing = False
-            cls._condition.notify_all()
-            return downloaded_table
 
     @classmethod
     def _table_is_fresh(cls, table: _DropTable | None, now: float) -> bool:

@@ -33,7 +33,7 @@
 | 设备体检 | `fxapk doctor --no-fix` 只检查；`fxapk doctor` **会动手修**（装 frida-server / CA） |
 | 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据；已安装 `rea`/`ebpf` 默认启用，可用 `--disable-rea`/`--disable-ebpf` 或 `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1` 显式关闭） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
 | 批量查目标清单（默认 `--dry-run` 只估配额；可 `--resume`） | `fxapk enrich batch -t targets.txt -o enrich_out` |
-| 报告入库 / 跨版本回归 / 反查 / 共享构建环境 | `fxapk corpus add out/app.json` / `regress` / `seen <值>` / `shared-build-env`（均需 `--corpus <库>`） |
+| 报告入库 / 跨版本回归 / 反查 / 共享构建环境 | `fxapk corpus add out/app.json` / `regress` / `seen <值>`（可加 `--by sign_sha256\|so_sha256` 等字段） / `shared-build-env`（均需 `--corpus <库>`） |
 | 串案候选（原值输出；分数不是概率） | `fxapk corpus link-candidates --corpus <库> [--model <模型.json>]` |
 | 标签校验 / 离线评测 / 重复锚发现（聚合输出；discover 默认不出原值） | `fxapk corpus link-labels-validate --labels <jsonl>` / `link-evaluate` / `link-discover` |
 | 解释候选 / 匿名关系图 | `fxapk corpus link-explain <SHA> <SHA>` / `link-groups`（默认 `--evidence-values omit`） |
@@ -53,9 +53,9 @@
 | 资源与候选地址多信号源站核验；默认只出计划，显式授权执行 | `fxapk origin-check --help` |
 | 从已有探针日志生成台账（原值输出） | `fxapk probe-leads --help` |
 | 从已有 PCAP 提取台账（原值输出） | `fxapk pcap-leads --help` |
-| 离线枚举日期派生的配置通道候选 | `fxapk config-channel --help` |
+| 离线枚举日期派生的配置通道候选 | `fxapk config-channel --prefix … --domain …`（其余参数见 `--help`） |
 | 配置对象取回；执行需显式授权参数 | `fxapk config-probe --help` |
-| 配置声明端口与实测端口的归一化比对 | `fxapk port-normalize --help` |
+| 配置声明端口与实测端口的归一化比对 | `fxapk port-normalize --declared <json> --report <report.json>`（其余参数见 `--help`） |
 | 并入已验证网页观察，派生新报告 | `fxapk supplement-web --help` |
 | 兼容入口；优先使用 `fxapk case phase2` | `fxapk phase2 --help` |
 | 真机脱壳；仅已授权设备，查看参数不执行 | `fxapk unpack --help` |
@@ -101,7 +101,7 @@
 
 ## 隐私与输出
 
-`digest` 默认有限脱敏：遮蔽高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏/受保护 `CONFIG_KEY` `key=[REDACTED]`、含 `?`/`#`/`@` 的 URL）及线索自由文本中固定形态的邮箱、国内手机号、证件号和长数字串；姓名、地址、境外号码及 findings/visibility/closure/overseas_targets 等说明文字不保证移除。`--no-redact` 恢复原值。
+`digest` 默认有限脱敏：遮蔽高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏/受保护 `CONFIG_KEY` `key=[REDACTED]`、含 `?`/`#`/`@`/`;` 的 URL，矩阵参数一并遮蔽）；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影中的 URL 及固定形态的邮箱、国内手机号、证件号和长数字串同样遮蔽（`id`、`status`、哈希等标识字段的取值只含字母数字与少量符号且不含 Telegram bot token 时原样保留，取值中含手机号（可带 86/+86 前缀）、证件号、16–19 位卡号形态数字段或 OTP 键值的除外；整串为合法哈希（可带 md5/sha1/sha256/sha384/sha512 前缀）时仍原样）；姓名、地址、境外号码等无固定形态内容不保证移除。`--no-redact` 恢复原值。
 
 `digest` 和成功的 MCP `blocked_claims`、`five_layer_attribution` 响应按需附带 `offline_model_review`，仅供人工复核。
 
@@ -182,6 +182,8 @@
 ## 被动资源画像与批量富化
 
 `enrich batch` 可显式选择 `--providers fofa_profile,fofa_host,daydaymap_profile`，先 dry-run 核对服务、披露范围与预算，再加 `--no-dry-run`。搜索只取有界首屏，记录已报告总量、实际返回量与覆盖状态；未知总量、缺字段和权限失败不等于"没有资产"。产品、证书和测绘时间帮助判断服务类型，不能单独确认云实例、租户或运营者。
+
+`--retain-responses` 把原始响应正文写到输出目录的 `raw-responses/`（可能含敏感内容，未脱敏）。上限按每次“目标 × 富化器”调用计：单件 4 MiB、累计 32 MiB、256 件，超限条目只记 `bytes` 与 `sha256` 并标 `skipped`，该来源的留存记为不完整。一次 batch 最坏占用约为 目标数 × 富化器数 × 32 MiB。
 
 结果按目标追加写 `enrich.ndjson`，`enrich.csv` 是重建投影。响应哈希是核对锚点，归一化字段在节点与字节预算内保留被动目标响应头、Cookie 与完整目标 URL（同时严格剥离本机 `.env` 富化 API 密钥与错误回执敏感头），不是完整原始响应存档。权限/额度错误及连续失败熔断后本轮其余目标标跳过。`--credential-slot 2` 支持 Quake、DayDayMap 及其画像，不自动换号。
 
@@ -266,7 +268,7 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 ### 两组别混淆的字段
 
 - `visibility`（样本内容看不看得见）vs `analysis_status`（工具跑得顺不顺）：分析器全成功与 DEX 是壳、六条结论都不能下可以同时成立。`blocked_claims` 点名哪些结论不能下，`next_actions` 说怎么补。
-- `repack_identity`：`self_built` 仍须排除公共 SDK、壳与共享设施；`repack_suspected` 时继承与新增范围未定，须与官方同版本包差分。工具只说「疑似重签名」，不说「植入了什么」。
+- `repack_identity`：`self_built` 仍须排除公共 SDK、壳与共享设施；`repack_suspected` 时继承与新增范围未定，须与官方同版本包差分。`repack_suspected` 默认隔离可能继承的原厂/SDK 资产（降档为 `待核`），仅对具备明确独立植入/C2 特征的线索（如 `implant_attributed` 溯源、RD8 隔离分叉非品牌/非 SDK 包前缀、加密远控配置解密/`runtime-decrypted`、非 CDN 裸公网 IP 或明确远控路径）选择性豁免隔离；`unknown` 人工核。工具只说「疑似重签名」，不说「植入了什么」。
 
 ## 输出
 
@@ -274,6 +276,8 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 - `out/app.json` — 完整数据；`report.meta.closure` 含验收结论、五层证据、来源覆盖、缺口与下一步
 - `case-package.json` / `case-review.json` — Phase-1 包与 Phase-2 复核记录
 - `--fmt pdf` 导 PDF（需本机 Chrome 或 Edge）
+
+输出面向 agent：调证信息进 `evidence_to_obtain` / `notes` / `report.meta`，`digest` 压成低 token 摘要。
 
 `digest` 与 `letters` 仅接受顶层 JSON 对象作为报告输入；非对象 JSON 在写出任何输出前向 stderr 报错并以退出码 1 退出。离线模式（`analyze --offline`、`selfcheck --offline`/`--no-probe`）不执行第三方归属富化、`bgp_topology` 或设备探测，对应归属与运行时层保持未查询/不可用，不自动闭环。
 
@@ -316,6 +320,8 @@ git config core.hooksPath .githooks
 hook 扫 staged 新增行，默认阻断疑似真实 IP、凭据、案件人名、联系方式、二开包名、无理由及批量豁免。行内例外须写 `leak-scan:` + `allow` + 逐行理由。已有提交用 `fxapk leak-scan --base origin/master --strict` 核对整个候选 diff。测试数据优先用保留段 `192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`2001:db8::/32`、`example.com`；无法用保留值触发时用 mock 或有理由的合成夹具。真实地址推上去就收不回来。
 
 代码行为变更本地过 `python -m ruff check fxapk tests`、`python -m pyright fxapk`、`python -m pytest -q`（`dev` extra 包含 `hypothesis` 与 `z3-solver`，用于运行确定性属性测试与 Z3 形式化不变量交叉校验）。
+
+完整的开发约定与流程（CI 安装方式、JADX 固定回归、候选提交、发布证据演练、泄漏扫描细则）见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ## 合规边界
 

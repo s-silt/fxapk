@@ -33,7 +33,7 @@ import time
 from typing import Any
 
 
-from fxapk.core.enrichment import safe_error_type
+from fxapk.core.enrichment import safe_error_type, wait_interruptible
 from fxapk.enrichers import _cache, _http
 
 from fxapk.core.models import Endpoint, EnrichmentResult
@@ -72,7 +72,7 @@ def _throttle() -> None:
         now = time.monotonic()
         wait = _MIN_INTERVAL - (now - _last_request_at)
         if wait > 0:
-            time.sleep(wait)
+            wait_interruptible(wait)
             now = time.monotonic()
         _last_request_at = now
 

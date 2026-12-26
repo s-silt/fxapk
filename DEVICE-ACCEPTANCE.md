@@ -11,6 +11,10 @@ CI 只覆盖合成回归与跨平台单测，不碰设备。本流程补的是�
 - 只观察原版运行，不加 `--allow-behavior-modification`；旁路轮不在本验收范围。
 - 运行目录在工作树外，产物不提交到仓库。
 
+## 设备环境与两个易混淆点
+
+需要已 root 的 Android 真机或模拟器；纯静态不需要。`fxapk doctor`（授权后）按设备 ABI 与主机 frida 版本部署 frida-server、安装 mitmproxy CA。两个易混淆点：Frida ≥17 的 Java bridge 由宿主应答（doctor 已检测，验收看 capture 报告 `frida_bridges`）；frida-server 能被 `frida-ps` 列出不等于以 root 运行（doctor 按 `/proc/<pid>/status` 判真实 UID）。mitmproxy 安装见 `tools/TOOLCHAIN.md`。
+
 ## 固定步骤
 
 在已安装待验版本的环境中执行（`<serial>`、`<apk>`、`<pkg>` 为本次授权的设备和样本）：

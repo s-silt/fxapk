@@ -532,4 +532,4 @@ def test_e2e_first_nonempty_reanalysis_requests(
     ]
     receipt = _json.loads((tmp_path / "requests.jsonl.receipt.json").read_text("utf-8"))
     assert receipt["emitted"] == {"count": 1, "by_type": {"jadx_callpath": 1}}
-    assert receipt["mapping_version"] == "p3-mapping-v2"
+    assert receipt["mapping_version"] == "p3-mapping-v3"

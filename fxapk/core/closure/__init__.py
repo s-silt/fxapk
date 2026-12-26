@@ -437,10 +437,13 @@ def _refresh_derived_views(report: Report, *, online: bool) -> None:
     _populate_network_attribution(report)
     # ③ control_chains（远程配置对象→配方→解码→后端→五层归因；仅非空才覆盖，空不清既有）。
     try:
-        from fxapk.config.chain import build_control_chains
+        from fxapk.config.chain import build_control_chains, control_chain_extra_gaps
 
         chains = build_control_chains(
-            report.meta.get("remote_config_artifacts"), report.meta.get("crypto_recipe"), report.endpoints
+            report.meta.get("remote_config_artifacts"),
+            report.meta.get("crypto_recipe"),
+            report.endpoints,
+            extra_gaps=control_chain_extra_gaps(report.meta),
         )
         if chains:
             report.meta["control_chains"] = chains

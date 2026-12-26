@@ -12,7 +12,9 @@
 read_file 正确性保证：预读与惰性读取同用逐分析器预算；未命中（罕见二进制读）按模式惰性读取。遗留模式在
 分析器 worker 内重开 APK；隔离模式则启动受同一策略约束的 parser child。APK 句柄不 pickle。
 
-仅 **android（APK）** 走并行快照；无 apk_path 由 pipeline 回退串行。
+仅 **android（APK）** 走并行快照；无 apk_path 由 pipeline 回退串行。iOS ``.ipa`` 与 Windows ``.zip``
+的 SnapshotContext 由 ``ios_loader`` / ``windows_loader`` 构造；超出 24 MiB 预取预算而被省略的成员，
+只在 ``parser_worker`` 隔离会话里按需有界回读，默认模式下登记读取失败。
 """
 
 from __future__ import annotations

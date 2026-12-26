@@ -47,7 +47,7 @@ FOFA 多个 API 视图归同一来源族，Shodan/InternetDB 亦然；不同来�
 ## 阶段二边界
 
 - 可选 RunRecord JSONL 至少含 `case_id`、`run_id`、`run_type`；父链缺失/环/重复 ID 拒绝。原始运行附件未核验时 `artifact_provenance_verified=false`。
-- 动态质量复用"同一目标端点双向载荷"门：单向流量、他人双向流量、modified-runtime、APK 身份不确定不会被提升为完整。
+- 动态质量复用"同一目标端点双向载荷"门：单向流量、他人双向流量、APK 身份不确定不会被提升为完整；`modified-runtime` 始终保留审计标签且不入 `OBSERVED_CONTACT_SOURCES`，`prepare-materials` 固定用默认（非严格）判定，同一目标端点的归因与双向业务载荷计数满足门槛时可计为完整；`--strict-unmodified-closure`（`case close`、`auto` 提供）下封顶 `partial`。
 - 全案目标最多 200（超限标 `truncated`）；默认每案最多建议 32 次新查询，其余 `deferred_query_budget`（不是金额额度，清单不自行发请求）。家族自动复核限 2–100 个包，更大案件标 `deferred_resource_budget`。历史声明冲突只标为待核对，不据此指认矛盾或运营者。
 
 ## Survey 输入完整性契约

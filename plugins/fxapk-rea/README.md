@@ -2,7 +2,7 @@
 
 可选 REA 网页观察与 Native 地址恢复插件，版本 0.2.0。要求 Python 3.11+、fxapk 2.0.0+。
 
-**默认启用（按命令懒加载）**：安装后核心命令（`analyze` / `digest` / `--version` / `selfcheck`）冷启动仍保持零插件运行时导入；执行 `fxapk rea ...` 或 `--web-supplement` 时按需加载。如需显式禁用，可为当前进程设置 `FXAPK_DISABLE_REA=1`、`FXAPK_ENABLE_REA=0` 或传入根参数 `--disable-rea`。启用不等于授权浏览器、设备或联网操作，仍须遵守各命令授权边界。
+**默认启用（按命令懒加载）**：安装后核心命令（`analyze` / `digest` / `--version` / `selfcheck`）冷启动仍保持零插件运行时导入；执行 `fxapk rea ...` 或 `--web-supplement` 时按需加载。如需显式禁用，可为当前进程设置 `FXAPK_DISABLE_REA=1`、`FXAPK_ENABLE_REA=0` 或传入根参数 `--disable-rea`；显式禁用时不导入其运行时，且 `selfcheck` 报 `disabled`/`rea_disabled`。启用不等于授权浏览器、设备或联网操作，仍须遵守各命令授权边界。
 
 提供 `fxapk rea capabilities | inspect | import | trace | attach | native ...`。没有 auto / capture / case close 钩子；核心收到 `--web-supplement` 时按入口白名单调用本插件的 `run_supplement`。
 
@@ -111,7 +111,7 @@ Chrome 明确报告脚本 length 超限时不取源码、记 `source_unavailable
 
 ## Native 地址恢复
 
-只读，不跑样本，不闭环。只识别 PE 与 ELF（无 Mach-O，不抽 IPA）。Windows 上 Ghidra 只收 x86/x64 原生 PE，不要拿 Android `.so` 去 inspect；Linux/macOS 上 `fxapk rea native extract` 抽出单个 `lib/<abi>/<name>.so` 再 inspect（Linux 实跑未验收）。IDA / Hopper 未支持。`--toolchain` 文件只读取 `ghidra` / `java`（写入该次子进程的 `GHIDRA_INSTALL_DIR` / `JAVA_HOME`），`node` 键不用，node 用 `--node`。
+只读，不跑样本，不闭环。`digest.native_recovery` 只给固定命令。只识别 PE 与 ELF（无 Mach-O，不抽 IPA）。Windows 上 Ghidra 只收 x86/x64 原生 PE，不要拿 Android `.so` 去 inspect；Linux/macOS 上 `fxapk rea native extract <apk> --member lib/<abi>/<name>.so --out <新目录>` 抽出单个 `.so` 再 inspect（Linux 实跑未验收）。IDA / Hopper 未支持。`--toolchain` 文件只读取 `ghidra` / `java`（写入该次子进程的 `GHIDRA_INSTALL_DIR` / `JAVA_HOME`），`node` 键不用，node 用 `--node`。
 
 ```powershell
 fxapk rea native capabilities --provider ghidra --rea <rea.mjs> --node <node> --toolchain <local-toolchain.json>
@@ -120,7 +120,7 @@ fxapk rea native recover out/native-inspect-01 --recipe recipe.json --out out/na
 fxapk rea native attach out/native-recovery-01 --report out/app.json --out out/app-native-01
 ```
 
-`address-to-file-offset` 返回文件偏移（不是虚拟地址）；`read-bytes --length` 只是有界观察；两者都不自动进入 recover。配方必须显式文件偏移和期望字节，只重算声明过的变换，终止转换是最后一步；当 Ghidra 函数档案以结构化交叉引用与同语句/结构化变换元数据完整佐证配方时，确定性置 `relation_verified=true`（`verified_static_recovery`、`source=native`）并走四步 Lead 链，否则保持 `relation_verified=false`（`analyst_reconstruction`、`derived-native` / `LOW` / `待核`）。attach 搬运 `native_recovery_input`、native recovery 文件与网页观察附件；PCAP 等未搬运类型仍只指向 `source_artifact_base`。
+`address-to-file-offset` 返回文件偏移（不是虚拟地址）；`read-bytes --length` 只是有界观察；两者都不自动进入 recover。配方必须显式文件偏移和期望字节，只重算声明过的变换，终止转换是最后一步；当 Ghidra 函数档案以结构化交叉引用与同语句/结构化变换元数据完整佐证配方时，确定性置 `relation_verified=true`（`verified_static_recovery`、`source=native`）、按 `infra` 分级并走四步 Lead 链，否则保持 `relation_verified=false`（`analyst_reconstruction`、`derived-native` / `LOW` / `待核`）。attach 搬运 `native_recovery_input`、native recovery 文件与网页观察附件；PCAP 等未搬运类型仍只指向 `source_artifact_base`。
 
 ## REA 6.4.0 / 6.7.0 导航兼容修复
 

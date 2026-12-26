@@ -99,7 +99,8 @@ The revision preserves valid source analysis health and writes `null` for missin
 invalid values: `report_from_dict` and `source_health` keep explicit `null`
 `analysis_status`/`completeness` (never coercing to `0.0` or `complete`). A standalone
 report derives health from executed `ok`/`partial`/`failed` tasks as the denominator and
-only `ok` as the numerator, while `not_run`/`unsupported` remain in receipts; when there
+only `ok` as the numerator, while `not_run`/`unsupported` stay out of the denominator but
+remain in `state`, `analyzer_status`, `skipped_analyzers` and the task receipts; when there
 are no eligible attempts, the standalone summary is `failed`/`0.0` while the review receipt
 remains `partial`. Closing a case does not turn an explicit `null` into a measured result.
 A review exit code does not certify

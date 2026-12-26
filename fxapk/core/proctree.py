@@ -121,13 +121,17 @@ class OwnedSessionError(RuntimeError):
 
 def _resolve_child_executable(cmd: list[str]) -> str | None:
     """On Windows venvs, bypass the trampoline stub by passing base python as ``executable``."""
-    if sys.platform != "win32" or not cmd or cmd[0] != sys.executable:
+    if sys.platform != "win32" or not cmd:
+        return None
+    # Windows 路径不分大小写、正反斜杠等价：同一个解释器的不同写法都要认出来。
+    launcher = os.path.normcase(sys.executable)
+    if os.path.normcase(cmd[0]) != launcher:
         return None
     base_exe = getattr(sys, "_base_executable", None)
     if (
         isinstance(base_exe, str)
         and base_exe
-        and base_exe != sys.executable
+        and os.path.normcase(base_exe) != launcher
         and os.path.isfile(base_exe)
     ):
         return base_exe

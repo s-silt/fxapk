@@ -979,3 +979,25 @@ def test_posix_scan_logs_only_first_decisive_probe(
     assert record.exc_info is None and record.stack_info is None
     for raw in (error_payload, error_path, env_token, str(pgid), *(str(proc.pid) for proc in process_table)):
         assert raw not in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 路径不分大小写与正反斜杠")
+def test_resolve_child_executable_matches_launcher_regardless_of_case_and_separators(tmp_path, monkeypatch):
+    """Windows 上同一个解释器路径的不同写法（大小写、正反斜杠）都要识别成 venv 启动器，从而改用 base 解释器。"""
+    base = tmp_path / "Base" / "python.exe"
+    base.parent.mkdir()
+    base.write_bytes(b"")
+    launcher_path = tmp_path / "Venv" / "Scripts" / "python.exe"
+    launcher_path.parent.mkdir(parents=True)
+    launcher_path.write_bytes(b"")
+    launcher = str(launcher_path)
+    monkeypatch.setattr(sys, "executable", launcher)
+    monkeypatch.setattr(sys, "_base_executable", str(base), raising=False)
+
+    for spelling in (launcher, launcher.upper(), launcher.lower(), launcher.replace("\\", "/")):
+        assert proctree._resolve_child_executable([spelling, "-c", "pass"]) == str(base)
+    assert proctree._resolve_child_executable([str(tmp_path / "Other" / "python.exe"), "-c", "pass"]) is None
+
+    # base 与启动器只是写法不同（同一个文件）时不需要改写。
+    monkeypatch.setattr(sys, "_base_executable", launcher.upper(), raising=False)
+    assert proctree._resolve_child_executable([launcher, "-c", "pass"]) is None

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -59,9 +60,12 @@ def account_balance(payload: Any) -> tuple[str, int, int]:
         raise HunterQuotaError("hunter_account_balance_unknown")
     personal = data.get("personal_info")
     phone = personal.get("phone") if isinstance(personal, dict) else None
-    if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{7,15}", phone.strip()):
+    identity = phone.strip() if isinstance(phone, str) else ""
+    # 平台可能只返回打码后的手机号（如 138****0000）。同一账号的打码结果固定，可以作账号标识；
+    # 可见数字不足 4 位时视为身份未知。完整手机号得到的指纹与此前相同。
+    if not re.fullmatch(r"\+?[0-9*]{7,15}", identity) or sum(ch.isdigit() for ch in identity) < 4:
         raise HunterQuotaError("hunter_account_identity_unknown")
-    account = hashlib.sha256(("hunter-personal:" + phone.strip()).encode()).hexdigest()
+    account = hashlib.sha256(("hunter-personal:" + identity).encode()).hexdigest()
     return account, remaining, limit
 
 
@@ -75,6 +79,34 @@ def consumed_points(payload: Any) -> int | None:
         if match:
             return int(match[1])
     return None
+
+
+def _owner_only_mode(mode: int) -> int:
+    """权限位里只留属主读写（最多 0600），不增加任何位。"""
+    return stat.S_IMODE(mode) & 0o600
+
+
+def _create_owner_only(path: Path) -> bool:
+    """以 0600 独占创建文件；已存在时不动它并返回 False。"""
+    try:
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return False
+    return True
+
+
+def _restrict_to_owner(path: Path, *, create: bool = False) -> None:
+    """POSIX 上把配额库文件收紧到仅属主可读写；Windows 沿用目录继承的 ACL。"""
+    if os.name != "posix":
+        return
+    if create and _create_owner_only(path):
+        return
+    st_mode = os.stat(path).st_mode
+    if not stat.S_ISREG(st_mode):
+        raise OSError("quota store path is not a regular file")
+    mode = stat.S_IMODE(st_mode)
+    if mode != _owner_only_mode(mode):
+        os.chmod(path, _owner_only_mode(mode))
 
 
 def _inproc_lock_key(path: Path) -> str:
@@ -148,6 +180,9 @@ def _lock(path: Path) -> Iterator[None]:
         open_deadline = min(deadline, time.monotonic() + 0.5)
         while True:
             try:
+                if path.is_dir():
+                    raise IsADirectoryError(errno.EISDIR, "quota lock path is a directory", str(path))
+                _restrict_to_owner(path, create=True)
                 handle = path.open("a+b")
                 break
             except PermissionError:
@@ -250,6 +285,7 @@ def quota_store() -> Iterator[QuotaStore]:
         path = quota_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with _lock(path.with_suffix(".lock")):
+            _restrict_to_owner(path, create=True)
             db = sqlite3.connect(path, timeout=5)
             try:
                 db.execute("PRAGMA busy_timeout=5000")

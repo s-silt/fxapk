@@ -444,58 +444,129 @@ def test_select_target_serial_multiple_real_devices_warns(monkeypatch: Any, capl
 
 
 # ---------------------------------------------------------------------------
-# ★复审 codex BUG1 补丁 #3/#4：_adb_root_command 的 adb-root 回退 + su -c 单引号包裹
+# _adb_root_command：root 形态的探测与执行统一走 adb_root_shell
 # ---------------------------------------------------------------------------
 def _ns(returncode: int, stdout: str = "", stderr: str = "") -> Any:
     return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _fake_adb(monkeypatch: Any, root_form: str | None, command_reply: Any) -> list[list[str]]:
+    """替身 adb：``id`` 探针只在 ``root_form`` 这种形态下答 uid=0；其余命令交给 ``command_reply``。
+
+    ``root_form`` 取 ``"adbd"``（直接 adb shell 即 root）、``"su 0 sh -c"`` 等 su 写法，或 None（设备没有 root）。
+    """
+    seen: list[list[str]] = []
+
+    def fake_run(args: list[str], timeout: float = 5.0) -> Any:
+        seen.append(args)
+        remote = args[-1]
+        if remote == "id" or remote.endswith(" 'id'"):
+            form = "adbd" if remote == "id" else remote[: -len(" 'id'")]
+            if form == root_form:
+                return _ns(0, "uid=0(root) gid=0(root)")
+            return _ns(0, "uid=2000(shell) gid=2000(shell)") if form == "adbd" else _ns(127, "", "su: not found")
+        return command_reply(remote)
+
+    monkeypatch.setattr(device, "_run", fake_run)
+    return seen
+
+
 def test_adb_root_command_su_quoted_and_no_fallback_on_success(monkeypatch: Any) -> None:
-    """★#4：su -c 用单引号包裹整条命令（防 -l/glob/2>/dev/null 外泄给 su）；su 成功不回退。"""
-    seen: list[list[str]] = []
+    """★su 形态下整条命令用单引号包裹（防 -l/glob/2>/dev/null 外泄给 su）；成功后不再换形态。
 
-    def fake_run(args: list[str], timeout: float = 5.0) -> Any:
-        seen.append(args)
-        return _ns(0, "ok")
-
-    monkeypatch.setattr(device, "_run", fake_run)
-    proc = device._adb_root_command("ls -l /proc/[0-9]*/exe 2>/dev/null")
+    root 形态取自统一探测：adbd 不是 root、``su 0 sh -c`` 可用时，命令只按这一种形态执行一次。
+    """
+    command = "ls -l /proc/[0-9]*/exe 2>/dev/null"
+    seen = _fake_adb(monkeypatch, "su 0 sh -c", lambda remote: _ns(0, "ok"))
+    proc = device._adb_root_command(command)
     assert proc is not None and proc.stdout == "ok"
-    assert len(seen) == 1  # su 成功 → 不回退
-    su_args = seen[0]
-    assert su_args[-3:-1] == ["su", "-c"]
-    assert su_args[-1].startswith("'") and su_args[-1].endswith("'")  # 整条单引号包裹
-    assert "ls -l /proc" in su_args[-1] and "2>/dev/null" in su_args[-1]
+    assert [args[-1] for args in seen] == ["id", "su 0 sh -c 'id'", f"su 0 sh -c '{command}'"]
 
 
-def test_adb_root_command_falls_back_to_adb_root_when_su_absent(monkeypatch: Any) -> None:
-    """★#3：su 二进制缺失（adb-root 设备：AOSP rootful/AVD，adbd uid0 无 su）→ 回退直接 adb shell（root）。"""
-    seen: list[list[str]] = []
-
-    def fake_run(args: list[str], timeout: float = 5.0) -> Any:
-        seen.append(args)
-        if "su" in args:
-            return _ns(127, "", "/system/bin/sh: su: not found")
-        return _ns(0, "root-out")
-
-    monkeypatch.setattr(device, "_run", fake_run)
-    proc = device._adb_root_command("cat /proc/1/status")
-    assert proc is not None and proc.stdout == "root-out"  # 直执兜底结果
-    assert len(seen) == 2 and "su" not in seen[1]  # su 试过 + 直执兜底（第二次无 su）
+def test_adb_root_command_runs_directly_on_adbd_root_device(monkeypatch: Any) -> None:
+    """★adbd 本身是 root 的设备（AOSP rootful/AVD，无 su 二进制）：直接 adb shell 执行，不尝试任何 su。"""
+    seen = _fake_adb(monkeypatch, "adbd", lambda remote: _ns(0, "root-out"))
+    proc = device._adb_root_command("cat /proc/1/status", "SERIAL1")
+    assert proc is not None and proc.stdout == "root-out"
+    assert seen == [
+        ["adb", "-s", "SERIAL1", "shell", "id"],
+        ["adb", "-s", "SERIAL1", "shell", "cat /proc/1/status"],
+    ]
 
 
-def test_adb_root_command_keeps_su_result_on_nonzero_with_output(monkeypatch: Any) -> None:
-    """su 存在但命令本身 rc!=0 且有有效输出（toybox ls 枚举 /proc 期间 PID 退出返回 1）→ 用 su 结果、不误回退。"""
-    seen: list[list[str]] = []
-
-    def fake_run(args: list[str], timeout: float = 5.0) -> Any:
-        seen.append(args)
-        return _ns(1, "/proc/123/exe -> /data/local/tmp/frida-server\n")
-
-    monkeypatch.setattr(device, "_run", fake_run)
+def test_adb_root_command_keeps_root_result_on_nonzero_with_output(monkeypatch: Any) -> None:
+    """root 下命令本身 rc!=0 但有有效输出（toybox ls 枚举 /proc 期间 PID 退出返回 1）→ 原样返回，不换形态重试。"""
+    seen = _fake_adb(
+        monkeypatch, "su -c", lambda remote: _ns(1, "/proc/123/exe -> /data/local/tmp/frida-server\n")
+    )
     proc = device._adb_root_command("ls -l /proc/[0-9]*/exe")
     assert proc is not None and proc.returncode == 1 and "frida-server" in proc.stdout
-    assert len(seen) == 1  # su 存在（非 su-not-found）→ 不回退
+    assert [args[-1] for args in seen] == [
+        "id", "su 0 sh -c 'id'", "su -c 'id'", "su -c 'ls -l /proc/[0-9]*/exe'",
+    ]
+
+
+def test_adb_root_command_never_retries_as_non_root_when_root_exists(monkeypatch: Any) -> None:
+    """★设备有 root 时，命令失败或超时（None）都原样返回：不换别的 su 形态，也不降成非 root 再跑一遍。"""
+    for reply in (_ns(1, "", "permission denied"), None):
+        seen = _fake_adb(monkeypatch, "su 0 sh -c", lambda remote, _reply=reply: _reply)
+        proc = device._adb_root_command("kill -9 4321")
+        assert proc is reply
+        assert [args[-1] for args in seen] == ["id", "su 0 sh -c 'id'", "su 0 sh -c 'kill -9 4321'"]
+
+
+def test_adb_root_command_runs_directly_when_device_has_no_root(monkeypatch: Any) -> None:
+    """★设备没有任何可用 root 形态：只读诊断类命令仍直接经 adb shell 执行一次并返回结果。"""
+    seen = _fake_adb(monkeypatch, None, lambda remote: _ns(0, "default via 192.0.2.1 dev wlan0"))
+    proc = device._adb_root_command("ip route show table all")
+    assert proc is not None and "default via" in proc.stdout
+    assert [args[-1] for args in seen] == [
+        "id", "su 0 sh -c 'id'", "su -c 'id'", "su 0 -c 'id'", "su root sh -c 'id'",
+        "ip route show table all",
+    ]
+
+
+def test_root_helper_kill_runs_only_as_root(monkeypatch: Any) -> None:
+    """★会改动设备状态的命令（结束 root helper）只按 root 执行：有 root 时按探测到的形态跑一次；设备没有 root 时不执行，也不降成非 root。"""
+    seen = _fake_adb(monkeypatch, "su 0 sh -c", lambda remote: _ns(0))
+    device._stop_root_attach_helper(object(), 4321, "SERIAL1")
+    assert [args[-1] for args in seen] == [
+        "id", "su 0 sh -c 'id'", "su 0 sh -c 'kill -9 4321 2>/dev/null || true'",
+    ]
+    assert all(args[:4] == ["adb", "-s", "SERIAL1", "shell"] for args in seen)
+
+    def _forbidden(remote: str) -> Any:
+        raise AssertionError(f"device without root must not run: {remote}")
+
+    seen = _fake_adb(monkeypatch, None, _forbidden)
+    device._stop_root_attach_helper(object(), 4321, "SERIAL1")
+    assert [args[-1] for args in seen] == [
+        "id", "su 0 sh -c 'id'", "su -c 'id'", "su 0 -c 'id'", "su root sh -c 'id'",
+    ]
+
+
+def test_leaked_root_helper_cleanup_runs_only_as_root(monkeypatch: Any) -> None:
+    """★helper 未就绪时清理期间新增的 root sleep：同样只按 root 执行；设备没有 root 时不发任何 kill。"""
+
+    class _Popen:
+        def poll(self) -> int | None:
+            return 1
+
+        def terminate(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(device.tools, "adb_path", lambda: "adb")
+    monkeypatch.setattr(device.subprocess, "Popen", lambda args, **_kwargs: _Popen())
+    kill = "kill -9 9001 2>/dev/null || true"
+    for root_form, expected in (("su 0 sh -c", [f"su 0 sh -c '{kill}'"] * 2), (None, [])):
+        pids = iter([set(), set(), {9001}, set(), {9001}])
+        monkeypatch.setattr(device, "_root_sleep_pids", lambda serial=None, _pids=pids: next(_pids))
+        seen = _fake_adb(monkeypatch, root_form, lambda remote: _ns(0))
+        assert device._start_root_attach_helper("SERIAL1") == (None, 0)
+        assert [args[-1] for args in seen if "kill" in args[-1]] == expected
 
 
 def test_probe_root_su_mode_and_adb_root_shell_fallback_order(monkeypatch: Any) -> None:

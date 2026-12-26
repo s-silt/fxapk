@@ -1165,3 +1165,33 @@ def test_socket_fallback_supports_ipv6_only_domain(
     assert res.ok is True
     assert res.data["ips"] == ["2001:db8::77"]
     assert res.data["hosting"][0]["org"] == "Cloud6"
+
+
+@pytest.mark.parametrize("cancel_at", ["before", "during_v4"])
+def test_cancel_stops_system_resolver_fallback(monkeypatch: pytest.MonkeyPatch, cancel_at: str) -> None:
+    from fxapk.core import enrichment
+
+    calls: list[str] = []
+
+    def _v4(name: str) -> tuple[str, list[str], list[str]]:
+        calls.append("v4")
+        if cancel_at == "during_v4":
+            enrichment._request_cancel()
+        return name, [], ["192.0.2.10"]
+
+    def _v6(*args: object, **kwargs: object) -> list[object]:
+        del args, kwargs
+        calls.append("v6")
+        return []
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _v4)
+    monkeypatch.setattr(dns_mod.socket, "getaddrinfo", _v6)
+    with enrichment._interruptible_sleep():
+        if cancel_at == "before":
+            enrichment._request_cancel()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                dns_mod._resolve_socket("node.example.test")
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert calls == ([] if cancel_at == "before" else ["v4"])
