@@ -638,7 +638,11 @@ def test_simultaneous_gaps_reach_structured_report_and_html(tmp_path: Path, monk
 
 
 def test_simultaneous_gaps_are_identical_on_the_default_parallel_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The default process-pool path yields the same gaps, counts, priority, advice, leads and HTML as serial."""
+    """The default process-pool path yields the same gaps, counts, priority, advice, leads and HTML as serial.
+
+    ``FXAPK_MAX_WORKERS=2`` fixes the worker count, so a busy or memory-tight host cannot route the
+    "parallel" run through the serial fallback; the pool spy checks that the process pool really ran.
+    """
     pools: list[int] = []
     real_run_pool = parallel._run_pool
 
@@ -648,6 +652,7 @@ def test_simultaneous_gaps_are_identical_on_the_default_parallel_path(tmp_path: 
 
     monkeypatch.setattr(parallel, "_worker_init", _worker_init_with_admin_cap)
     monkeypatch.setattr(parallel, "_run_pool", run_pool_spy)
+    monkeypatch.setenv("FXAPK_MAX_WORKERS", "2")
     ctx, strings, decoded = _load_multi_gap_apk(tmp_path, monkeypatch)
     cfg = AnalysisConfig(online=False)
     try:
@@ -659,7 +664,7 @@ def test_simultaneous_gaps_are_identical_on_the_default_parallel_path(tmp_path: 
         pooled = run_pipeline(snapshot, cfg)
     finally:
         ctx.release_heavy_state()
-    assert len(pools) == 1 and pools[0] >= 2, pools
+    assert pools == [2]
     for report in (serial, pooled):
         _assert_multi_gap_report(report, strings, decoded)
     serial_dict, pooled_dict = report_to_dict(serial), report_to_dict(pooled)
