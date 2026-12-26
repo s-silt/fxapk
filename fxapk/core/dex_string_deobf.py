@@ -59,8 +59,8 @@ class DeobfBudget:
             bucket[reason] = bucket.get(reason, 0) + count
             self.budget_exhausted = True
 
-#: Per-call method outcome counters; ``attempted == completed + skipped + interrupted + not_reached``.
-METHOD_COUNT_KEYS = ("methods_attempted", "methods_completed", "methods_skipped", "methods_interrupted", "methods_not_reached")
+#: Per-call method outcome counters; ``attempted == completed + skipped + interrupted + truncated + not_reached``.
+METHOD_COUNT_KEYS = ("methods_attempted", "methods_completed", "methods_skipped", "methods_interrupted", "methods_truncated", "methods_not_reached")
 
 class _DeadlineHit(Exception):
     """The wall-clock deadline expired while one method was being analysed."""
@@ -531,11 +531,17 @@ def _loop_ok(cand: _LoopCand, env: _LoopEnv) -> bool:
             return True
     return False
 
-def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True, clinit_fids: set[int] | None = None) -> bool:
-    """Scan one method; ``False`` when the wall-clock deadline cut the scan short."""
+def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True, clinit_fids: set[int] | None = None, noted: set[str] | None = None) -> str:
+    """Scan one method and return its outcome.
+
+    ``"interrupted"`` when the wall-clock deadline cut the scan short, ``"truncated"`` when a resource
+    cap dropped part of its results, else ``"completed"``. ``noted`` holds the method's gap reasons
+    across both passes, so a cap hit in pass 1 keeps the method truncated and is counted only once.
+    """
+    noted = set() if noted is None else noted
     if (cfg := _cfg_info(words, dl)) is None:
         b.budget_exhausted = True
-        return False
+        return "interrupted"
     cls_desc, m_name, proto_str, mid_self, dex_name, mkey, prov_base, fwd, hdr_w, loop_ends, m_starts, merged, cf, cfp, rdefs, inc1 = *m_id, *pctx, *cfg
     tries_sz = struct.unpack_from("<H", v.data, ioff - 10)[0] if clinit else 0
     clinit_lin_end = (0 if tries_sz else min([len(words), *cfp, *fwd, *m_starts])) if clinit else 0
@@ -555,7 +561,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
     unk_mut: list[int] = []
     lcands: list[tuple[_LoopCand, ...]] = []
     confirmed, pending, pc, n, cap, ticks, next_chk, tracked, cut = [], None, 0, len(words), b.max_string_bytes, 0, 64, 0, False
-    noted: set[str] = set()
+    emits_inline = inline and not clinit
 
     def _note_once(reason: str) -> None:
         if reason not in noted:
@@ -710,7 +716,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         return ba
 
     def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int) -> None:
-        if len(snap) >= 4:
+        if emits_inline and len(snap) >= 4:
             _note_once("inline_candidate_cap") if len(confirmed) >= _MAX_INLINE_CONFIRMED else confirmed.append((snap, ks, wd, coff))
 
     def _emit(raw: bytes, kind: str, coff: int) -> None:
@@ -944,7 +950,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             _flush_sf(dirty)
         pending, pc = nxt, pc + step
 
-    if inline and not clinit:
+    if emits_inline:
         env = _LoopEnv(sorted(fwd), cf, cfp, rdefs, inc1, pz, cmps, aw, unk_mut, alloc, merged, m_starts)
         for grp in lcands:
             if _over(b, dl):
@@ -961,7 +967,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 break
             if raw := (_cxor(data_arr, key_spec if isinstance(key_spec, bytes) else bytes([key_spec & 0xFF]), cap) if (width == 1 and isinstance(data_arr, (bytes, bytearray))) else ("".join(chr((c ^ key_spec) & 0xFFFF) for c in data_arr).encode("utf-8") if (width == 2 and isinstance(data_arr, (list, tuple)) and len(data_arr) <= cap and type(key_spec) is int and not any(0xD800 <= ((c ^ key_spec) & 0xFFFF) <= 0xDFFF for c in data_arr)) else b"")):
                 _emit(raw, "inline_xor", coff)
-    return not cut
+    return "interrupted" if cut else ("truncated" if noted else "completed")
 
 def _target_words(v: _DexView, ioff: int, cnt: int, helper_ids: frozenset[int], inline: bool, dl: float) -> tuple[int, ...] | None:
     """Code units of a method that can still emit a record; ``()`` when it cannot, ``None`` on deadline.
@@ -1023,7 +1029,9 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
     Stats carry the :data:`METHOD_COUNT_KEYS` outcome counters, ``coverage_gaps`` and
     ``largest_skipped_code_units`` for this call; every method, class or DEX left unprocessed is
     counted in ``coverage_gaps`` under its reason. A method counts as completed only once both passes
-    finished on it; one cut by the deadline mid-analysis is ``interrupted``.
+    finished on it and no resource cap dropped any of its results; one cut by the deadline
+    mid-analysis is ``interrupted``, one that hit the inline-candidate, recovered-record or
+    tracked-array cap is ``truncated``.
     """
     t0, b = _now(), (budget if budget is not None else DeobfBudget())
     before, largest, mc = {s: dict(r) for s, r in b.gaps.items()}, 0, dict.fromkeys(METHOD_COUNT_KEYS, 0)
@@ -1043,6 +1051,7 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
             b.note_gap("dex", "unsupported_format")
         else:
             sfields, helpers, targets, seen, n_cls = {}, {}, [], set(), v.hdr[10]
+            pass1_noted: dict[int, set[str]] = {}
             for ci in range(n_cls):
                 if _over(b, dl, b.methods_attempted >= b.max_methods):
                     b.note_gap("classes", "method_cap" if b.methods_attempted >= b.max_methods else "wall_clock", n_cls - ci)
@@ -1084,7 +1093,7 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                     try:
                         if is_clinit or is_helper_sig:
                             words = struct.unpack_from(f"<{cnt}H", v.data, ioff)
-                            if is_clinit and not _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)}):
+                            if is_clinit and _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)}, noted=pass1_noted.setdefault(mid, set())) == "interrupted":
                                 raise _DeadlineHit
                             if is_helper_sig:
                                 regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
@@ -1121,12 +1130,14 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                     mc["methods_not_reached"] += left
                     break
                 words = _target_words(v, ioff, cnt, helper_ids, mid not in resolved, dl)
-                if words is None or (words and not _scan_method(v, ioff, words, (cdesc, m_name, proto, mid), pctx, sfields, resolved, b, dl, seen, records, clinit=False, inline=(mid not in resolved))):
+                noted = pass1_noted.get(mid, set())
+                outcome = "interrupted" if words is None else (_scan_method(v, ioff, words, (cdesc, m_name, proto, mid), pctx, sfields, resolved, b, dl, seen, records, clinit=False, inline=(mid not in resolved), noted=noted) if words else ("truncated" if noted else "completed"))
+                if outcome == "interrupted":
                     b.note_gap("methods", "wall_clock", left)
                     mc["methods_interrupted"] += 1
                     mc["methods_not_reached"] += left - 1
                     break
-                mc["methods_completed"] += 1
+                mc["methods_truncated" if outcome == "truncated" else "methods_completed"] += 1
     finally:
         now = _now()
         if now >= dl:

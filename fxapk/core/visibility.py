@@ -435,6 +435,7 @@ _DEOBF_METHOD_COUNTS = (
     ("deobf_methods_completed", "完成"),
     ("deobf_methods_skipped", "跳过"),
     ("deobf_methods_interrupted", "中途中断"),
+    ("deobf_methods_truncated", "资源截断"),
     ("deobf_methods_not_reached", "未到达"),
 )
 

@@ -853,7 +853,7 @@ def test_max_methods_cap_in_pass1_still_executes_pass2_targets() -> None:
     assert budget.methods_attempted == 6
     assert stats["methods_attempted"] == 6
     assert stats["methods_completed"] + stats["methods_skipped"] == 6
-    assert stats["methods_interrupted"] == stats["methods_not_reached"] == 0
+    assert stats["methods_interrupted"] == stats["methods_truncated"] == stats["methods_not_reached"] == 0
     assert stats["budget_exhausted"] is True
     values = {r.value for r in recs}
     # The first 6 methods (sorted by DEX method_id) include StringFog (5) + AppConfig.inlineDecode (1).

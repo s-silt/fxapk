@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -33,6 +35,21 @@ from fxapk.core.models import (
     Component,
     ComponentSet,
 )
+
+
+@contextlib.contextmanager
+def gc_isolated_from_prior_heap() -> Iterator[None]:
+    """Run a timed block whose collections skip objects that existed before it.
+
+    Uses ``gc.freeze`` (https://docs.python.org/3/library/gc.html#gc.freeze): garbage collection stays
+    enabled and collections triggered by the block still count against it, but they no longer scan
+    the long-lived heap earlier tests left in the same worker process.
+    """
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @pytest.fixture(autouse=True)
