@@ -153,7 +153,7 @@ def _normalized_public_ip(value: object) -> str | None:
 
 
 def _is_known_intercept_ip(value: str) -> bool:
-    from fxapk.dynamic.pcap_ingest import is_known_intercept_ip
+    from fxapk.network.fingerprints import is_known_intercept_ip
 
     return is_known_intercept_ip(value)
 
