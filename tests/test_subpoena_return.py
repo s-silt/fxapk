@@ -1707,8 +1707,13 @@ def test_redteam_subpoena_chain_integrity_root_target_zero_hash_actionability_cr
     fh2_out = tmp_path / "full_h2.json"
     fsum2 = ingest_subpoena_return(fh1_out, fm2, fh2_out)
     assert fsum2["chain_complete"] is True
-    assert fsum2["closure_promoted"] is True
+    # Newly admitted hop-2 backend IP without direct runtime contact caps aggregate closure at partial.
+    assert fsum2["closure_promoted"] is False
     fh2_rep = json.loads(fh2_out.read_text(encoding="utf-8"))
-    assert fh2_rep["meta"]["closure"]["status"] == "complete"
-    edge_target_cl = next(t for t in fh2_rep["meta"]["closure"]["targets"] if t["value"] == "edge.example.test")
+    assert fh2_rep["meta"]["closure"]["status"] == "partial"
+    targets_by_val = {t["value"]: t for t in fh2_rep["meta"]["closure"]["targets"]}
+    edge_target_cl = targets_by_val["edge.example.test"]
+    assert edge_target_cl["status"] == "complete"
+    assert edge_target_cl["gaps"] == []
     assert edge_target_cl["origin"]["status"] == "complete"
+    assert targets_by_val["198.51.100.42"]["status"] == "partial"

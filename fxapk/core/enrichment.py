@@ -731,10 +731,11 @@ def _run_enrichers_on_endpoint(
             with stats_lock:
                 _note_fail(_stat(stats, provider), "invalid_result_payload")
             continue
+        explicit_non_hit = "_source_status" in data or bool(result.error or data.get("error"))
         if result.error:
             data.setdefault("error", result.error)
         status, error_type = _source_status_from_payload(data)
-        if not result.ok and status != "failed":
+        if not result.ok and (status == "hit" or not explicit_non_hit):
             status = "failed"
             error_type = error_type or "provider_reported_failure"
         with _admission_lock:
@@ -950,12 +951,39 @@ def has_configured_deep_enrich_keys(
     return False
 
 
-def _provider_configured(enricher: BaseEnricher) -> bool:
+_SLOTTED_CREDENTIAL_PROVIDERS: frozenset[str] = frozenset(
+    {"quake", "daydaymap", "daydaymap_profile"}
+)
+
+
+def provider_is_configured(
+    enricher: object,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """统一判定富化源凭据与显式启用条件是否满足。"""
+    if getattr(enricher, "requires_product_check", False) and not getattr(
+        enricher, "explicitly_selected", False
+    ):
+        return False
     raw_required = getattr(enricher, "required_env", ())
-    if not isinstance(raw_required, (list, tuple)):
-        return True
-    required = tuple(str(name) for name in raw_required if str(name))
-    return not required or any((os.environ.get(name) or "").strip() for name in required)
+    required = (
+        tuple(str(name) for name in raw_required if str(name))
+        if isinstance(raw_required, (list, tuple))
+        else ()
+    )
+    source = os.environ if env is None else env
+    slot = getattr(enricher, "credential_slot", 0)
+    provider = str(getattr(enricher, "name", "") or type(enricher).__name__)
+    if provider in _SLOTTED_CREDENTIAL_PROVIDERS:
+        if isinstance(slot, bool) or not isinstance(slot, int):
+            return False
+        if slot != 0:
+            return 0 < slot <= len(required) and bool((source.get(required[slot - 1]) or "").strip())
+    return not required or any((source.get(name) or "").strip() for name in required)
+
+
+def _provider_configured(enricher: BaseEnricher) -> bool:
+    return provider_is_configured(enricher)
 
 
 def _source_status_from_payload(payload: object) -> tuple[str, str | None]:
@@ -982,7 +1010,7 @@ def _source_status_from_payload(payload: object) -> tuple[str, str | None]:
     note = str(payload.get("note") or "")
     folded = f"{error} {note}".lower()
     if error:
-        if any(token in folded for token in ("无记录", "无结果", "not found", "no record", "404")):
+        if any(token in folded for token in ("无记录", "无结果", "not found", "no record", "no_record", "404")):
             return "no_record", None
         return "failed", error.split(":", 1)[0][:80] or "provider_error"
     # ``_run_enrichers_on_endpoint`` adds a human-facing note to a successful
@@ -1143,10 +1171,10 @@ def mark_enrichment_unexecuted(
             if endpoint.kind not in (getattr(enricher, "applies_to", []) or []):
                 continue
             provider = _provider_name(enricher)
-            source_status.setdefault(
-                provider,
-                {"status": status, "reason": reason},
-            )
+            if provider not in source_status:
+                if reason == "provider_budget_exhausted":
+                    _retire_provider_observation(endpoint, provider, reason=reason)
+                source_status[provider] = {"status": status, "reason": reason}
 
 
 def enrich_selected_targets(
@@ -1245,7 +1273,7 @@ def enrich_selected_targets(
                 return False
             allowed = allowed_endpoint_ids.get(provider)
             if allowed is not None and id(endpoint) not in allowed:
-                # 单源名额未启动：沿用原缓存。状态改为 skipped，旧载荷仍在，但不算当前 hit。
+                _retire_provider_observation(endpoint, provider, reason="provider_budget_exhausted")
                 _record_source_status(endpoint, provider, "skipped")
                 endpoint.enrichment["source_status"][provider]["reason"] = "provider_budget_exhausted"
                 return False
@@ -1281,7 +1309,7 @@ def enrich_selected_targets(
             return False
         allowed = allowed_endpoint_ids.get(provider)
         if allowed is not None and id(endpoint) not in allowed:
-            # 单源名额未启动：沿用原缓存。状态改为 skipped，旧载荷仍在，但不算当前 hit。
+            _retire_provider_observation(endpoint, provider, reason="provider_budget_exhausted")
             source_status[provider] = {"status": "skipped", "reason": "provider_budget_exhausted"}
             return False
         decision = _authorize_provider_call(budget, provider)

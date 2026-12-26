@@ -777,23 +777,211 @@ def _clean_netloc(parts: Any) -> str:
     return f"{host}:{port}" if port is not None else host
 
 
+_ATTACHMENT_REDACTED_MARKER = "[REDACTED]"
+_ATTACHMENT_RESOURCE_ATTRIBUTION_KEYS: frozenset[str] = frozenset(
+    {
+        "mch_id",
+        "sub_mch_id",
+        "merchant_no",
+        "partner_id",
+        "appid",
+        "appkey",
+        "accesskeyid",
+        "ossaccesskeyid",
+        "x-amz-credential",
+        "invite_code",
+        "channel",
+        "agent_id",
+    }
+)
+_ATTACHMENT_AUTH_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "token",
+        "access_token",
+        "accesstoken",
+        "access-token",
+        "refresh_token",
+        "refreshtoken",
+        "refresh-token",
+        "id_token",
+        "x-token",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-id",
+        "auth",
+        "auth_token",
+        "jwt",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "client_secret",
+        "app_secret",
+        "appsecret",
+        "session",
+        "sessionid",
+        "session_id",
+        "jsessionid",
+        "phpsessid",
+        "sid",
+        "ticket",
+        "otp",
+        "sms_code",
+        "smscode",
+        "verify_code",
+        "verifycode",
+        "vcode",
+        "passcode",
+        "pin",
+        "captcha",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "signature",
+        "security-token",
+        "security_token",
+    }
+)
+_ATTACHMENT_AUTH_SECRET_SUFFIXES: tuple[str, ...] = (
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_secret",
+    "_token",
+    "_jwt",
+    "_otp",
+    "_session",
+    "_cookie",
+)
+_ATTACHMENT_BENIGN_NUMERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "login_status",
+        "is_login",
+        "islogin",
+        "logined",
+        "status",
+        "port",
+        "version",
+        "ver",
+        "page",
+        "pagesize",
+        "size",
+        "limit",
+        "offset",
+        "count",
+        "total",
+        "width",
+        "height",
+        "ts",
+        "timestamp",
+        "time",
+        "type",
+        "ret",
+        "errno",
+        "errcode",
+        "platform",
+        "os",
+        "uid",
+        "userid",
+        "lang",
+    }
+)
+_ATTACHMENT_OTP_KEY_TOKENS: tuple[str, ...] = (
+    "otp",
+    "sms_code",
+    "smscode",
+    "verify",
+    "vcode",
+    "passcode",
+    "pin",
+)
+_ATTACHMENT_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
+)
+_ATTACHMENT_OTP_DIGITS_RE = re.compile(r"^\d{4,8}$")
+_ATTACHMENT_MATRIX_SESSION_RE = re.compile(
+    r"(?i);(?:jsessionid|phpsessid|sid|sessionid)=[^/?#;\s\"'<>]*"
+)
+_ATTACHMENT_FALLBACK_USERINFO_RE = re.compile(r"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#@\s]+@")
+_ATTACHMENT_FALLBACK_USER_PATH_RE = re.compile(
+    r"(?i)(?:[A-Z]:[\\/]Users[\\/][^\s\"'<>|;,]+|(?<![A-Za-z0-9_])/(?:Users|home)/[^\s\"'<>|;,]+)"
+)
+
+
+def _is_attachment_auth_secret_key(low_key: str) -> bool:
+    if not low_key or low_key in _ATTACHMENT_RESOURCE_ATTRIBUTION_KEYS:
+        return False
+    return low_key in _ATTACHMENT_AUTH_SECRET_KEYS or low_key.endswith(
+        _ATTACHMENT_AUTH_SECRET_SUFFIXES
+    )
+
+
+def _is_attachment_otp_kv(low_key: str, raw_val: str) -> bool:
+    v = raw_val.strip()
+    if not _ATTACHMENT_OTP_DIGITS_RE.fullmatch(v):
+        return False
+    if low_key in _ATTACHMENT_RESOURCE_ATTRIBUTION_KEYS or low_key in _ATTACHMENT_BENIGN_NUMERIC_KEYS:
+        return False
+    if any(tok in low_key for tok in _ATTACHMENT_OTP_KEY_TOKENS):
+        return True
+    return 0 < len(low_key) <= 12
+
+
+def _redact_attachment_user_paths(text: str) -> str:
+    """Delegate host user-path redaction to fxapk.report.digest, with fallback for older fxapk>=2.0.0."""
+    try:
+        from fxapk.report.digest import _redact_user_paths
+    except ImportError as exc:
+        logger.debug("digest._redact_user_paths unavailable (%s); using local fallback", type(exc).__name__)
+        return _ATTACHMENT_FALLBACK_USER_PATH_RE.sub("[REDACTED_PATH]", text)
+    return _redact_user_paths(text)
+
+
+def _is_attachment_secret_config_value(key: str, val: str) -> bool:
+    """Delegate config-secret detection to fxapk.core.secrets, with fallback for older fxapk>=2.0.0."""
+    try:
+        from fxapk.core.secrets import is_secret_config_value
+    except ImportError as exc:
+        logger.debug("secrets.is_secret_config_value unavailable (%s); using local rules only", type(exc).__name__)
+        return False
+    return bool(is_secret_config_value(key, val))
+
+
 def _strip_url_query(url: str) -> str:
     try:
         from urllib.parse import urlsplit, urlunsplit
 
         parts = urlsplit(url)
         if parts.netloc:
-            return urlunsplit((parts.scheme, _clean_netloc(parts), parts.path, "", ""))
-    except ValueError:
-        pass
-    return url.split("?", 1)[0].split("#", 1)[0]
+            clean_path = _ATTACHMENT_MATRIX_SESSION_RE.sub("", parts.path)
+            rendered = urlunsplit((parts.scheme, _clean_netloc(parts), clean_path, "", ""))
+            if "eyJ" in rendered:
+                rendered = _ATTACHMENT_JWT_RE.sub(_ATTACHMENT_REDACTED_MARKER, rendered)
+            return _redact_attachment_user_paths(rendered)
+    except ValueError as exc:
+        logger.debug("urlsplit failed during attachment scrub: %s", type(exc).__name__)
+    fallback = _ATTACHMENT_MATRIX_SESSION_RE.sub("", url.split("?", 1)[0].split("#", 1)[0])
+    fallback = _ATTACHMENT_FALLBACK_USERINFO_RE.sub(r"\1", fallback)
+    if "eyJ" in fallback:
+        fallback = _ATTACHMENT_JWT_RE.sub(_ATTACHMENT_REDACTED_MARKER, fallback)
+    return _redact_attachment_user_paths(fallback)
 
 
 def _scrub_text_urls(text: str | None) -> str:
     if not text:
         return ""
     scrubbed = _PROMOTED_URL_RE.sub(lambda match: _strip_url_query(match.group(0)), text)
-    return _RELATIVE_QUERY_PATH_RE.sub(r"\1", scrubbed)
+    scrubbed = _RELATIVE_QUERY_PATH_RE.sub(r"\1", scrubbed)
+    scrubbed = _ATTACHMENT_MATRIX_SESSION_RE.sub("", scrubbed)
+    if "eyJ" in scrubbed:
+        scrubbed = _ATTACHMENT_JWT_RE.sub(_ATTACHMENT_REDACTED_MARKER, scrubbed)
+    return _redact_attachment_user_paths(scrubbed)
 
 
 def _scrub_opt_urls(text: str | None) -> str | None:
@@ -801,6 +989,24 @@ def _scrub_opt_urls(text: str | None) -> str | None:
 
 
 def _scrub_config_value(text: str) -> str:
+    if "=" in text:
+        cfg_key, _, cfg_val = text.partition("=")
+        low_k = cfg_key.strip().lower()
+        if (
+            low_k in _ATTACHMENT_RESOURCE_ATTRIBUTION_KEYS
+            and "://" not in cfg_val
+            and "?" not in cfg_val
+            and "#" not in cfg_val
+            and _ATTACHMENT_JWT_RE.search(cfg_val) is None
+        ):
+            return f"{cfg_key}={_redact_attachment_user_paths(_ATTACHMENT_MATRIX_SESSION_RE.sub('', cfg_val))}"
+        if (
+            _is_attachment_auth_secret_key(low_k)
+            or _is_attachment_secret_config_value(cfg_key, cfg_val)
+            or _ATTACHMENT_JWT_RE.search(cfg_val) is not None
+            or _is_attachment_otp_kv(low_k, cfg_val)
+        ):
+            return f"{cfg_key}={_ATTACHMENT_REDACTED_MARKER}"
     scrubbed = _scrub_text_urls(text)
     return _ANY_QUERY_OR_FRAGMENT_RE.sub("", scrubbed)
 
@@ -950,18 +1156,23 @@ def _promote_verified_observation(
     for lead in parsed.get("leads") or []:
         if not isinstance(lead, Lead) or not lead.value:
             continue
-        cleaned_val = (
-            _scrub_config_value(lead.value)
-            if lead.category.value.upper() == "CONFIG_KEY"
-            else _scrub_text_urls(lead.value)
-        )
-        lkey = (lead.category.value.upper(), cleaned_val)
+        cat_upper = lead.category.value.upper()
+        if cat_upper == "CONFIG_KEY":
+            cleaned_val = _scrub_config_value(lead.value)
+            snippet_val = "[REDACTED]"
+        elif cat_upper == "BACKEND_CREDENTIAL":
+            cleaned_val = _redact_attachment_user_paths(lead.value)
+            snippet_val = "[REDACTED]"
+        else:
+            cleaned_val = _scrub_text_urls(lead.value)
+            snippet_val = cleaned_val
+        lkey = (cat_upper, cleaned_val)
         if lkey in existing_lead_keys:
             continue
         existing_lead_keys.add(lkey)
         cleaned_refs = [
-            _clean_ev(ev, cleaned_val)
-            for ev in (lead.source_refs or [Evidence(source=ev_source, location=f"external_observations/{raw_sha}", snippet=cleaned_val, scope=ev_scope)])
+            _clean_ev(ev, snippet_val)
+            for ev in (lead.source_refs or [Evidence(source=ev_source, location=f"external_observations/{raw_sha}", snippet=snippet_val, scope=ev_scope)])
         ]
         lead_copy = Lead(
             category=lead.category,

@@ -247,7 +247,7 @@ def _signal_families(signals: Any) -> set[str]:
         return families
     for raw in signals:
         sig = str(raw or "")
-        if sig.startswith("body_"):
+        if sig.startswith("body_") or sig in {"header_etag_match", "header_last_modified_match"}:
             families.add("body")
         elif sig.startswith(("tls_", "quic_")):
             families.add("tls")
@@ -282,7 +282,10 @@ def _confirmed_origin_peers(rows: list[dict[str, Any]]) -> list[str | None]:
         if r.get("origin_status") == "confirmed":
             _add(_row_candidate_peer_ip(r))
     matched_resource_rows = [
-        r for r in resource_rows if r.get("origin_status") == "candidate_matched"
+        r
+        for r in resource_rows
+        if r.get("origin_status") == "candidate_matched"
+        and r.get("outcome") == "resource_bytes_match"
     ]
     for peer in list(dict.fromkeys(_row_candidate_peer_ip(r) for r in matched_resource_rows)):
         combined_families: set[str] = set()
@@ -309,7 +312,7 @@ def _confirmed_origin_peers(rows: list[dict[str, Any]]) -> list[str | None]:
             elif not fams and r.get("check") == "host-compare":
                 fams.add("header_or_host")
             combined_families.update(fams)
-        if other_positive and len(combined_families) >= 2:
+        if other_positive and "body" in combined_families and len(combined_families) >= 2:
             _add(peer)
     return confirmed
 

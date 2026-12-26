@@ -260,6 +260,51 @@ def _normalize_headers(raw_headers: Any) -> dict[str, str]:
     return header_map
 
 
+def _iter_header_pairs(raw_headers: Any) -> list[tuple[str, str]]:
+    if isinstance(raw_headers, Mapping):
+        items = list(raw_headers.items())
+    elif isinstance(raw_headers, (list, tuple)):
+        items = [pair for pair in raw_headers if isinstance(pair, (list, tuple)) and len(pair) == 2]
+    else:
+        return []
+    return [(str(key).strip().lower(), str(value)) for key, value in items if str(key).strip()]
+
+
+def parse_content_length_headers(raw_headers: Any) -> tuple[int | None, bool]:
+    """Parse Content-Length header(s) safely; accept identical duplicates, reject conflicts or non-digits."""
+    values = [value for key, value in _iter_header_pairs(raw_headers) if key == "content-length"]
+    if not values:
+        return None, True
+    parsed: set[int] = set()
+    for raw_val in values:
+        if not raw_val.strip():
+            return None, False
+        for part in raw_val.split(","):
+            tok = part.strip()
+            if not tok or not tok.isascii() or not tok.isdigit():
+                return None, False
+            significant = tok.lstrip("0") or "0"
+            if len(significant) > 32:
+                return None, False
+            parsed.add(int(significant))
+    if len(parsed) != 1:
+        return None, False
+    return next(iter(parsed)), True
+
+
+def is_identity_content_encoding(raw_headers: Any) -> bool:
+    """Return True iff Content-Encoding is absent, empty, or strictly identity."""
+    values = [value for key, value in _iter_header_pairs(raw_headers) if key == "content-encoding"]
+    for raw_val in values:
+        text = raw_val.strip()
+        if not text:
+            continue
+        tokens = [part.strip().lower() for part in text.split(",")]
+        if any(tok != "identity" for tok in tokens):
+            return False
+    return True
+
+
 def _characteristic_headers(header_map: Mapping[str, str]) -> dict[str, str]:
     return {
         key: value
@@ -423,8 +468,21 @@ def fetch_resource(
             if len(body) > MAX_BYTES:
                 del body[MAX_BYTES:]
                 result["body_complete"] = False
-            declared = response.getheader("Content-Length")
-            if declared is not None and int(declared) != len(body):
+            raw_header_names = {key for key, _value in _iter_header_pairs(raw_headers)}
+            declared_len, cl_valid = parse_content_length_headers(raw_headers)
+            if declared_len is None and cl_valid and "content-length" not in raw_header_names:
+                fallback_cl = response.getheader("Content-Length")
+                if fallback_cl is not None:
+                    declared_len, cl_valid = parse_content_length_headers([("content-length", fallback_cl)])
+            if not cl_valid or (declared_len is not None and declared_len != len(body)):
+                result["body_complete"] = False
+            encoding_ok = is_identity_content_encoding(raw_headers)
+            if encoding_ok and "content-encoding" not in raw_header_names:
+                fallback_ce = response.getheader("Content-Encoding")
+                if fallback_ce is not None and not is_identity_content_encoding([("content-encoding", fallback_ce)]):
+                    encoding_ok = False
+            result["representation_complete"] = bool(result["body_complete"] and encoding_ok)
+            if not encoding_ok:
                 result["body_complete"] = False
             result["status"] = "observed"
         finally:
@@ -630,7 +688,8 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
     return strong_signals, stack_signals
 
 
-def _header_or_host_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
+def _representation_header_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
+    """Representation metadata headers folded into the body_match family (no independent confirmation vote)."""
     signals: list[str] = []
     ref_hdrs = _characteristic_headers(_normalize_headers(
         reference.get("characteristic_headers") or reference.get("response_headers")
@@ -646,6 +705,18 @@ def _header_or_host_signals(reference: Mapping[str, Any], candidate: Mapping[str
     cand_lm = cand_hdrs.get("last-modified", "").strip()
     if ref_lm and ref_lm == cand_lm:
         signals.append("header_last_modified_match")
+    return signals
+
+
+def _header_or_host_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
+    """Origin/routing signals independent of representation bytes (excludes ETag/Last-Modified)."""
+    signals: list[str] = []
+    ref_hdrs = _characteristic_headers(_normalize_headers(
+        reference.get("characteristic_headers") or reference.get("response_headers")
+    ))
+    cand_hdrs = _characteristic_headers(_normalize_headers(
+        candidate.get("characteristic_headers") or candidate.get("response_headers")
+    ))
     for key in sorted(set(ref_hdrs) & set(cand_hdrs)):
         if key.startswith(_OBJSTORE_HEADER_PREFIXES) and key not in _OBJSTORE_PER_REQ_HEADERS:
             if ref_hdrs[key] and ref_hdrs[key] == cand_hdrs[key]:
@@ -669,12 +740,20 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
     for label, row in (("reference", reference), ("candidate", candidate)):
         if row.get("status") != "observed" or not row.get("body_complete"):
             result["reasons"].append(f"{label}:failed_or_incomplete")
+        if (
+            row.get("representation_complete") is False
+            or not is_identity_content_encoding(row.get("response_headers"))
+            or not is_identity_content_encoding(row.get("characteristic_headers"))
+        ):
+            result["reasons"].append(f"{label}:unexpected_content_encoding")
         http_status = row.get("http_status")
+        body_bytes = row.get("body_bytes")
         if (
             type(http_status) is not int
             or not (200 <= http_status < 300)
             or http_status == 206
-            or not row.get("body_bytes")
+            or type(body_bytes) is not int
+            or body_bytes <= 0
         ):
             result["reasons"].append(f"{label}:requires_nonempty_200_response")
         if not re.fullmatch(r"[0-9a-f]{64}", str(row.get("body_sha256", ""))):
@@ -698,12 +777,16 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
     )
     strong_tls_signals, tls_stack_signals = _cert_signals(reference, candidate)
     tls_match = bool(strong_tls_signals)
+    repr_header_signals = _representation_header_signals(reference, candidate)
     header_signals = _header_or_host_signals(reference, candidate)
     header_or_host_match = bool(header_signals)
 
     matched_signals: list[str] = []
     if body_match:
         matched_signals.append("body_sha256_match")
+        # ETag and Last-Modified belong to the body_match representation family
+        # and cannot cast an independent second confirmation vote.
+        matched_signals.extend(repr_header_signals)
     matched_signals.extend(strong_tls_signals)
     if tls_match:
         # Stack fingerprints (JA4S/JA4X/ALPN/QUIC) stay within the single tls family
@@ -720,18 +803,22 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
         "tls_match": tls_match,
         "header_or_host_match": header_or_host_match,
     }
-    if signal_count >= 2:
+    if body_match and signal_count >= 2:
         result.update(
-            status="resource_match" if body_match else "origin_confirmed",
+            status="resource_match",
             origin_status="confirmed",
             reasons=["independent_multi_signal_origin_corroborated", *matched_signals],
         )
-    elif signal_count == 1:
+    elif signal_count >= 1:
         status = "resource_match" if body_match else ("tls_match" if tls_match else "content_differs")
         reasons = (
             ["same_complete_body_sha256", "single_signal_requires_corroboration"]
             if body_match
-            else ["single_signal_requires_corroboration", *matched_signals]
+            else (
+                ["resource_body_differs_cannot_confirm", *matched_signals]
+                if signal_count >= 2
+                else ["single_signal_requires_corroboration", *matched_signals]
+            )
         )
         result.update(status=status, origin_status="candidate_matched", reasons=reasons)
     else:

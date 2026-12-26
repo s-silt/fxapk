@@ -7,6 +7,7 @@ decoy neither contaminates a real observation nor borrows its qualification.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -23,7 +24,21 @@ DOWNGRADE_ADMISSION = "evidence_admission"
 ADMISSION_NOTE = "该用途仅有存疑、未核或非当前案件观察支撑；材料保留待核，不能借同值弱来源升级"
 _WEAK_STRUCTURE = frozenset({"invalid", "malformed", "failed", "unsupported", "name-only"})
 _WEAK_REFERENCE = frozenset({"name-only", "name_only", "comment-only", "comment_only"})
+_DOWNSTREAM_CLOSURE_SOURCES = frozenset({"origin-check", "subpoena-return"})
+_SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _T = TypeVar("_T")
+
+
+def _has_verified_downstream_anchor(source: object, provenance: object) -> bool:
+    if not isinstance(provenance, Mapping) or provenance.get("verified") is not True:
+        return False
+    if source == "origin-check":
+        check_id = provenance.get("check_id")
+        return isinstance(check_id, str) and bool(_SHA256_LOWER_RE.fullmatch(check_id))
+    if source == "subpoena-return":
+        claims_sha = provenance.get("claims_sha256")
+        return isinstance(claims_sha, str) and bool(_SHA256_LOWER_RE.fullmatch(claims_sha))
+    return False
 
 
 def _field(evidence: object, name: str, default: Any = None) -> Any:
@@ -91,8 +106,9 @@ def evaluate_evidence(evidence: object, purpose: str) -> Verdict:
         reasons.add("not_reachable")
     if source == "static-dex-xref" and purpose not in {"dex_query", "model_summary"}:
         reasons.add("static_xref_not_runtime")
-    if source in {"origin-check", "subpoena-return"} and purpose == "closure_candidate":
-        reasons.add("downstream_evidence_not_app_contact")
+    if source in _DOWNSTREAM_CLOSURE_SOURCES and purpose == "closure_candidate":
+        if not _has_verified_downstream_anchor(source, _field(evidence, "provenance")):
+            reasons.add("downstream_evidence_not_app_contact")
     if reasons:
         return Verdict("review", tuple(sorted(reasons)))
     runtime = isinstance(source, str) and source in OBSERVED_CONTACT_SOURCES

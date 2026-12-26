@@ -192,13 +192,9 @@ def _required_env(enricher: object) -> tuple[str, ...]:
 
 
 def _is_configured(enricher: object, env: Mapping[str, str]) -> bool:
-    if getattr(enricher, "requires_product_check", False) and not getattr(enricher, "explicitly_selected", False):
-        return False
-    required = _required_env(enricher)
-    slot = getattr(enricher, "credential_slot", 0)
-    if slot and _provider_name(enricher) in {"quake", "daydaymap", "daydaymap_profile"}:
-        return slot <= len(required) and bool(env.get(required[slot - 1], "").strip())
-    return not required or any((env.get(name) or "").strip() for name in required)
+    from fxapk.core.enrichment import provider_is_configured
+
+    return provider_is_configured(enricher, env)
 
 
 def estimate_budget(

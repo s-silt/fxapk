@@ -79,13 +79,9 @@ def _enrichers_to_run(
 
 
 def _source_is_configured(enricher: object) -> bool:
-    raw_required = getattr(enricher, "required_env", ())
-    required = (
-        [str(name) for name in raw_required]
-        if isinstance(raw_required, (list, tuple))
-        else []
-    )
-    return not required or any((os.environ.get(name) or "").strip() for name in required)
+    from fxapk.core.enrichment import provider_is_configured
+
+    return provider_is_configured(enricher, os.environ)
 
 
 def _ensure_source_status_coverage(

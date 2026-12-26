@@ -38,7 +38,7 @@ PREVIOUS_LINK: dict[str, str | None] = {
 
 # 与现有产物的 schema_version 字面量对齐。改版本必须同时改产出方，不能只改这里。
 SCHEMA_VERSIONS: dict[str, str] = {
-    "report": "1.2",
+    "report": "1.3",
     "package": "1.0",
     "inventory": "1.0",
     "triage": "phase2-triage/1.0",

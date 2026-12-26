@@ -43,6 +43,7 @@ def test_basic_auth_decoded() -> None:
     lead = leads[0]
     assert lead.category is LeadCategory.BACKEND_CREDENTIAL
     assert lead.value == "Basic admin:s3cretP@ss"
+    assert lead.source_refs[0].snippet == "[REDACTED]"
     assert lead.confidence is Confidence.HIGH
     assert lead.advice == "建议调证"
     assert "严禁未授权使用" in (lead.notes or "")

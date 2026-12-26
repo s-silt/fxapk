@@ -790,3 +790,49 @@ def test_duplicate_observation_entries_read_tree_once(
     bad = {"meta": {"web_observations": [dict(entry), {**entry, "manifest_sha256": "cd" * 32}]}}
     with pytest.raises(wsr.SupplementRefusal):
         wsr._verify_attachment_claims(bad, tmp_path / "case")
+
+
+def test_b1_4_supplement_report_rolls_back_empty_out_dir_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fxapk.core.web_supplement_report as wsr
+
+    report = _report(tmp_path / "in" / "report.json")
+    cfg = _config(tmp_path / "cfg.json", {
+        "schema_version": "fxapk.web_supplement.v1",
+        "mode": "off",
+        "source": "bundle",
+        "path": str(tmp_path / "unused"),
+    })
+    out_empty = tmp_path / "out-empty"
+
+    def _boom_empty(_state: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wsr, "apply_static", _boom_empty)
+    with pytest.raises(wsr.SupplementRefusal) as exc_info:
+        wsr.supplement_report(report, cfg, out_empty)
+    assert exc_info.value.reason == "parse_failed"
+    assert not out_empty.exists()
+
+    out_nonempty = tmp_path / "out-nonempty"
+
+    def _boom_nonempty(state: Any) -> None:
+        (Path(state.config.out_dir) / "partial.txt").write_text("keep", encoding="utf-8")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wsr, "apply_static", _boom_nonempty)
+    with pytest.raises(wsr.SupplementRefusal):
+        wsr.supplement_report(report, cfg, out_nonempty)
+    assert (out_nonempty / "partial.txt").is_file()
+
+    out_refused = tmp_path / "out-refused-reason"
+
+    def _refuse_direct(_state: Any) -> None:
+        raise wsr.SupplementRefusal("custom_refusal")
+
+    monkeypatch.setattr(wsr, "apply_static", _refuse_direct)
+    with pytest.raises(wsr.SupplementRefusal) as direct_exc:
+        wsr.supplement_report(report, cfg, out_refused)
+    assert direct_exc.value.reason == "custom_refusal"
+    assert not out_refused.exists()

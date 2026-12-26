@@ -89,9 +89,8 @@ def test_normalize_credential_truncates_authorization_token() -> None:
     auth = ev["headers"]["Authorization"]
     # 不留全文：长度远小于原始 200+ 字符
     assert len(auth) < 60
-    # 但保留可比对的前后片段
-    assert auth.startswith("Bearer A")
-    assert "…" in auth or "*" in auth
+    # 保留方案前缀，凭据主体全掩码不留首尾
+    assert auth == "Bearer [REDACTED]"
 
 
 def test_normalize_credential_tls_decrypted_source_preserved_and_desensitized() -> None:
@@ -109,9 +108,9 @@ def test_normalize_credential_tls_decrypted_source_preserved_and_desensitized() 
     assert ev["source"] == "tls-decrypted"  # 源保留（报告区分 Frida 明文 vs TLS 解密）
     assert ev["url"] == "https://api.fraud-c2.cn/zj/api/user_login"
     auth = ev["headers"]["Authorization"]
-    assert auth.startswith("Bearer S") and ("…" in auth or "*" in auth)  # 保前后、中间省略
+    assert auth == "Bearer [REDACTED]"  # 保留方案前缀，主体全掩码
     assert "S" * 120 not in auth  # ★token 全文不落
-    assert "C" * 80 not in ev["headers"]["Cookie"]  # Cookie 也脱敏
+    assert ev["headers"]["Cookie"] == "[REDACTED]"  # Cookie 全掩码
 
 
 def test_normalize_credential_url_query_token_desensitized() -> None:
@@ -127,10 +126,9 @@ def test_normalize_credential_url_query_token_desensitized() -> None:
         }
     )
     assert ev is not None
-    assert secret not in ev["url"]  # ★token 全文不落（query 值截断）
+    assert secret not in ev["url"]  # ★token 全文不落
     assert ev["url"].startswith("https://api.fraud-c2.cn/api/login?access_token=")  # base+参数名保留
-    assert ("…" in ev["url"]) or ("..." in ev["url"])  # 长值被截断
-    assert "sid=abcd" in ev["url"]  # 短参数值（非高敏）保留可读
+    assert ev["url"].endswith("access_token=[REDACTED]&sid=[REDACTED]")
 
 
 def test_normalize_credential_masks_phone_number() -> None:
@@ -430,3 +428,133 @@ def test_extract_sharedprefs_credentials_truncates_token() -> None:
 def test_extract_sharedprefs_credentials_never_raises_on_bad_xml() -> None:
     assert cryptohook.extract_sharedprefs_credentials("<not valid xml", "x.xml") == []
     assert cryptohook.extract_sharedprefs_credentials("", "x.xml") == []
+
+
+def test_b1_4_cryptohook_preserves_attribution_allowlist_and_masks_auth_otp_jwt_url_parts() -> None:
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_part_xyz123"  # leak-scan: allow 合成 JWT 夹具，非真实凭据
+    ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            url=(
+                "https://tester:Pass999@api.example.test/v1/pay;jsessionid=JSESS999"
+                "?mch_id=MCH20260001&appid=wx1234567890&AccessKeyId=LTAI_SYNTH_ANCHOR"
+                "&X-Amz-Credential=AKIA_SYNTH%2F2026&invite_code=INV888&channel=ch01&agent_id=ag77"
+                f"&code=654321&x=1234&password=SecretPW&tok={jwt}#fragSecret"
+            ),
+            headers={
+                "X-Amz-Credential": "AKIA_SYNTH/2026",
+                "mch_id": "MCH20260001",
+                "Authorization": f"Bearer {jwt}",
+                "Set-Cookie": "sid=abc; HttpOnly",
+                "X-Custom": f"hdr {jwt}",
+            },
+            body=(
+                f'{{"mch_id":"MCH20260001","sub_mch_id":"SUB99","partner_id":"P1",'
+                f'"appkey":"AK99","ossaccesskeyid":"OSS99","pwd":"pw123",'
+                f'"otp":"482910","k":778899,"jwt_note":"{jwt}","mobile":"13800138000"}}'
+            ),
+        )
+    )
+    assert ev is not None
+    assert "tester" not in ev["url"] and "Pass999" not in ev["url"]
+    assert "JSESS999" not in ev["url"] and "fragSecret" not in ev["url"]
+    assert "mch_id=MCH20260001" in ev["url"]
+    assert "appid=wx1234567890" in ev["url"]
+    assert "AccessKeyId=LTAI_SYNTH_ANCHOR" in ev["url"]
+    assert "invite_code=INV888" in ev["url"]
+    assert "channel=ch01" in ev["url"] and "agent_id=ag77" in ev["url"]
+    assert "code=[REDACTED]" in ev["url"] and "x=[REDACTED]" in ev["url"]
+    assert "password=[REDACTED]" in ev["url"] and jwt not in ev["url"]
+    assert ev["headers"]["X-Amz-Credential"] == "AKIA_SYNTH/2026"
+    assert ev["headers"]["mch_id"] == "MCH20260001"
+    assert ev["headers"]["Authorization"] == "Bearer [REDACTED]"
+    assert ev["headers"]["Set-Cookie"] == "[REDACTED]"
+    assert jwt not in ev["headers"]["X-Custom"]
+    assert "MCH20260001" in ev["body"] and "SUB99" in ev["body"]
+    assert "pw123" not in ev["body"] and "482910" not in ev["body"] and "778899" not in ev["body"]
+    assert jwt not in ev["body"] and "138****8000" in ev["body"]
+
+    creds = cryptohook.extract_sharedprefs_credentials(_PREFS_XML, "user_prefs.xml")
+    by_name = {c["name"]: c["value"] for c in creds}
+    assert by_name["merchant_no"] == "M88888888"
+    assert by_name["invite_code"] == "FX2024"
+    assert by_name["token"] == "[REDACTED]"
+
+    # Allowlisted container recurses; truncated JSON masks whole body; short JWT & bare query masked.
+    long_anchor = "A" * 600
+    short_jwt = "eyJ9.eyJ9.s"
+    nested = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            url=f"https://api.example.test/v1/x?{short_jwt}&mch_id={long_anchor}",
+            headers={"mch_id": long_anchor},
+            body='{"mch_id":{"pwd":"NestedSecret","otp":"123456","channel":"ch9"}}',
+        )
+    )
+    assert nested is not None
+    assert short_jwt not in nested["url"]
+    assert nested["headers"]["mch_id"] == long_anchor
+    assert "NestedSecret" not in nested["body"] and "123456" not in nested["body"] and "ch9" in nested["body"]
+
+    trunc = cryptohook.normalize_credential_event(_okhttp_payload(body='{"pwd":"TruncSecret'))
+    assert trunc is not None and trunc["body"] == "[REDACTED]"
+
+    sp_otp = cryptohook.normalize_credential_event(
+        {"source": "sharedprefs", "name": "login_token", "value": "1234", "file": "p.xml"}
+    )
+    assert sp_otp is not None and sp_otp["value"] == "[REDACTED]"
+    sp_long = cryptohook.normalize_credential_event(
+        {"source": "sharedprefs", "name": "x-amz-credential", "value": long_anchor, "file": "p.xml"}
+    )
+    assert sp_long is not None and sp_long["value"] == long_anchor
+
+    # Non-ey second JWT segment (.ewo), JWT in key, malformed URL userinfo, Referer/JSON URL, multiline form, numeric mobile.
+    ewo_jwt = "eyJ9.ewo1.s"
+    edge = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            url="https://baduser:BadPass@[invalid/p?x=1#f",
+            headers={
+                "Referer": "https://ref.example.test/p?code=998877",
+                "mch_id": ewo_jwt,
+                ewo_jwt: "v",
+            },
+            body=f'{{"{ewo_jwt}":"1","mobile":13800138000,"next":"https://n.example.test/a?code=112233"}}',
+        )
+    )
+    assert edge is not None
+    assert "BadPass" not in edge["url"] and "baduser" not in edge["url"]
+    assert "998877" not in edge["headers"]["Referer"]
+    assert ewo_jwt not in edge["headers"]["mch_id"]
+    assert all(ewo_jwt not in k for k in edge["headers"])
+    assert ewo_jwt not in edge["body"] and "13800138000" not in edge["body"] and "138****8000" in edge["body"]
+    assert "112233" not in edge["body"]
+    ml = cryptohook.normalize_credential_event(_okhttp_payload(body="a=1&\ncode=556677"))
+    assert ml is not None and ml["body"] == "[REDACTED]"
+
+    # Deeply nested URL (~4.5 KB) must stay bounded without RecursionError and strip inner query/userinfo.
+    deep_url = "ws://a.example.test?a=" * 220 + "https://u:SecretDeep@b.example.test/p?token=DeepTok999999"
+    assert len(deep_url) > 4000
+    deep_ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            url=deep_url,
+            headers={"Referer": deep_url},
+            body=f'{{"ref":"{deep_url}"}}',
+        )
+    )
+    assert deep_ev is not None
+    for secret in ("SecretDeep", "DeepTok999999"):
+        assert secret not in deep_ev["url"]
+        assert secret not in deep_ev["headers"]["Referer"]
+        assert secret not in deep_ev["body"]
+
+    # Allowlisted key carrying an embedded URL still gets URL-scrubbed (userinfo & auth query stripped).
+    chan_ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            url="https://api.example.test/v1/x?channel=https%3A%2F%2Fu%3AChanPass%40h.example.test%2F%3Ftoken%3DChanSecret99",
+            headers={"channel": "https://u:ChanPass@h.example.test/?token=ChanSecret99"},
+            body='{"channel":"https://u:ChanPass@h.example.test/?token=ChanSecret99"}',
+        )
+    )
+    assert chan_ev is not None
+    for secret in ("ChanPass", "ChanSecret99"):
+        assert secret not in chan_ev["url"]
+        assert secret not in chan_ev["headers"]["channel"]
+        assert secret not in chan_ev["body"]

@@ -602,7 +602,7 @@ def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordina
     assert report.endpoints == []
     assert report.leads == []
 
-    # Bidirectional exclusive eBPF events merge endpoints and update capture_quality!
+    # Bidirectional exclusive eBPF events merge endpoints without creating or elevating capture_quality.
     bidi_file = tmp_path / "bidi_ebpf.jsonl"
     bidi_raw = _jsonl([
         _socket_record(local_port=45001, remote_ip="203.0.113.99", remote_port=443, uid=TARGET_UID),
@@ -629,8 +629,10 @@ def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordina
     assert bidi_stats["review_only"] is False
     assert bidi_stats["ebpf_endpoints"] == 1
     assert bidi_stats["pcap_ebpf_used"] is True
+    assert bidi_stats["closure_status_effect"] == "none"
+    assert bidi_report.meta["runtime_ebpf_ingest"]["closure_status_effect"] == "none"
     assert any(ep.value == "203.0.113.99" for ep in bidi_report.endpoints)
-    assert bidi_report.meta["capture_quality"]["dynamic_status"] == "complete"
+    assert "capture_quality" not in bidi_report.meta
     assert base_table.entries == before_entries
 
 
@@ -777,7 +779,8 @@ def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -
         _tls_record("tls_read", local_port=45011, remote_ip="198.51.100.88", remote_port=443, ts=WIN_START + 13.0, byte_length=256),
     ])
     bidi_file.write_bytes(raw)
-    # 报告先带 original-runtime；合入 modified-runtime + wrapper 的 eBPF 必须升级为 modified-runtime + wrapper。
+    # Existing complete capture_quality is capped downward to partial when modified-runtime eBPF merges
+    # under strict_unmodified_closure=True, while failed/absent capture_quality is never elevated.
     report = Report(
         package_name=PKG,
         meta={
@@ -785,7 +788,14 @@ def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -
             "sample_sha256": SAMPLE_SHA,
             "runtime_variant": "original-runtime",
             "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
-            "capture_quality": {"runtime_variant": "original-runtime"},
+            "capture_quality": {
+                "runtime_variant": "original-runtime",
+                "dynamic_status": "complete",
+                "channel_ready": True,
+                "business_candidate_count": 1,
+                "target_attributed_count": 1,
+                "bidirectional_target_count": 1,
+            },
         },
         leads=[],
         endpoints=[],
@@ -795,12 +805,30 @@ def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -
     prov_mod = _provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper")
     stats = merge_ebpf_events(report, bidi_file, provenance=prov_mod, strict_unmodified_closure=True)
     assert stats["status"] == "attributed"
+    assert stats["closure_status_effect"] == "none"
     assert report.meta["runtime_variant"] == "modified-runtime"
     assert report.meta["capture_quality"]["runtime_variant"] == "modified-runtime"
     assert report.meta["capture_quality"]["capture_apk_identity_which"] == "wrapper"
     assert report.meta["capture_quality"]["dynamic_status"] == "partial"
 
-    # 反向：报告已有 modified-runtime，合入 original-runtime eBPF 仍须粘滞保持 modified-runtime。
+    # Existing failed capture_quality stays failed and is never elevated to partial/complete.
+    failed_report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_quality": {"runtime_variant": "original-runtime", "dynamic_status": "failed"},
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    merge_ebpf_events(failed_report, bidi_file, provenance=_provenance(raw))
+    assert failed_report.meta["capture_quality"]["dynamic_status"] == "failed"
+
+    # Report without capture_quality keeps sticky modified-runtime on runtime_variant and never gains capture_quality.
     report2 = Report(
         package_name=PKG,
         meta={
@@ -816,8 +844,88 @@ def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -
     )
     merge_ebpf_events(report2, bidi_file, provenance=_provenance(raw), strict_unmodified_closure=True)
     assert report2.meta["runtime_variant"] == "modified-runtime"
-    assert report2.meta["capture_quality"]["runtime_variant"] == "modified-runtime"
-    assert report2.meta["capture_quality"]["dynamic_status"] == "partial"
+    assert "capture_quality" not in report2.meta
+
+    # Multi-round sequence_rounds quality gate preserves sticky variant/identity and caps complete -> partial in strict mode.
+    seq_report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {
+                "dynamic_status": "complete",
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+                "sequence_rounds": [
+                    {
+                        "kind": "baseline",
+                        "status": "done",
+                        "merge_status": "done",
+                        "artifact_verified": True,
+                        "package_matches": True,
+                        "sample_sha256": SAMPLE_SHA,
+                        "original_sample_sha256": SAMPLE_SHA,
+                        "runtime_report_sha256": "b" * 64,
+                        "runtime_variant": "original-runtime",
+                        "identity_which": "original",
+                        "quality_after_merge": {
+                            "channel_ready": True,
+                            "business_candidate_count": 1,
+                            "target_attributed_count": 1,
+                            "bidirectional_target_count": 1,
+                            "runtime_variant": "original-runtime",
+                            "capture_apk_identity_which": "original",
+                        },
+                    }
+                ],
+            },
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    merge_ebpf_events(seq_report, bidi_file, provenance=prov_mod, strict_unmodified_closure=True)
+    seq_q = seq_report.meta["capture_quality"]
+    assert seq_q["runtime_variant"] == "modified-runtime"
+    assert seq_q["capture_apk_identity_which"] == "wrapper"
+    assert seq_q["dynamic_status"] == "partial"
+
+    from fxapk.core.closure import evaluate_capture_quality
+
+    re_eval = evaluate_capture_quality(seq_q, strict_unmodified_closure=True)
+    assert re_eval["dynamic_status"] == "partial"
+    assert re_eval["runtime_variant"] == "modified-runtime"
+    assert re_eval["capture_apk_identity_which"] in ("wrapper", "unknown")
+
+    # Existing capture_quality counts and channel_ready must not be inflated when re-evaluating.
+    no_inflate_report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_quality": {
+                "runtime_variant": "original-runtime",
+                "dynamic_status": "partial",
+                "channel_ready": False,
+                "mitm_channel_ok": True,
+                "business_candidate_count": 0,
+                "endpoint_total": 2,
+            },
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    merge_ebpf_events(no_inflate_report, bidi_file, provenance=_provenance(raw))
+    ni_q = no_inflate_report.meta["capture_quality"]
+    assert ni_q["channel_ready"] is False
+    assert ni_q["business_candidate_count"] == 0
+    assert ni_q["dynamic_status"] == "partial"
 
 
 def test_ebpf_blocks_nat64_private_and_6to4_remote_ips() -> None:
@@ -837,3 +945,64 @@ def test_ebpf_blocks_nat64_private_and_6to4_remote_ips() -> None:
         assert res.status == "review_only"
         assert res.eligible_for_attribution is False
         assert endpoints_from_ebpf(res) == []
+
+
+def test_ebpf_filters_public_dns_and_intercept_ips_and_uses_scoped_evidence(tmp_path: Path) -> None:
+    """B1-5: exclude public DNS 53 and known intercept IPs, keep unknown custom DNS 53, and route via scoped_evidence."""
+    from fxapk.dynamic.capture_provenance import capture_scope
+    from fxapk.network.fingerprints import KNOWN_INTERCEPT_IPS, PUBLIC_DNS_RESOLVERS
+
+    dns_ip = sorted(PUBLIC_DNS_RESOLVERS)[0]
+    intercept_ip = sorted(KNOWN_INTERCEPT_IPS)[0]
+    for proto, rip, rport in (
+        ("udp", dns_ip, 53),
+        ("udp6", f"::ffff:{dns_ip}", 53),
+        ("tcp", intercept_ip, 443),
+    ):
+        lip = "::1" if proto == "udp6" else "10.0.2.15"
+        raw = _jsonl([
+            _socket_record(proto=proto, local_ip=lip, local_port=45200, remote_ip=rip, remote_port=rport),
+            _socket_record(event_type="socket_send", proto=proto, local_ip=lip, local_port=45200, remote_ip=rip, remote_port=rport, byte_length=64),
+            _socket_record(event_type="socket_recv", proto=proto, local_ip=lip, local_port=45200, remote_ip=rip, remote_port=rport, ts=WIN_START + 13.0, byte_length=128),
+        ])
+        res = ingest_ebpf_bytes(raw, _provenance(raw))
+        assert res.status == "review_only"
+        assert res.eligible_for_attribution is False
+        assert endpoints_from_ebpf(res) == []
+        ebpf_file = tmp_path / f"excluded_{proto}_{rport}.jsonl"
+        ebpf_file.write_bytes(raw)
+        rep = Report(package_name=PKG, meta={"sample_sha256": SAMPLE_SHA}, leads=[], endpoints=[], findings=[], analyzer_status=[])
+        pcap_remotes = [{"proto": proto[:3], "ip": rip, "port": rport, "connections": [{"local_port": 45200, "first_ts": WIN_START, "last_ts": WIN_START + 20.0}]}]
+        st = merge_ebpf_events(rep, ebpf_file, provenance=_provenance(raw), pcap_remotes=pcap_remotes)
+        assert st["pcap_ebpf_used"] is False
+        assert st["closure_status_effect"] == "none"
+
+    # Unknown custom DNS server on port 53 remains attributed as a non-public-resolver endpoint.
+    custom_raw = _jsonl([
+        _socket_record(proto="udp", local_port=45201, remote_ip="198.51.100.53", remote_port=53),
+        _socket_record(event_type="socket_send", proto="udp", local_port=45201, remote_ip="198.51.100.53", remote_port=53, byte_length=64),
+        _socket_record(event_type="socket_recv", proto="udp", local_port=45201, remote_ip="198.51.100.53", remote_port=53, ts=WIN_START + 13.0, byte_length=128),
+    ])
+    custom_res = ingest_ebpf_bytes(custom_raw, _provenance(custom_raw))
+    assert custom_res.status == "attributed"
+    assert custom_res.to_receipt()["closure_status_effect"] == "none"
+    with capture_scope("round1", verified=False):
+        eps = endpoints_from_ebpf(custom_res)
+    assert len(eps) == 1
+    assert eps[0].value == "198.51.100.53"
+    ev = eps[0].evidences[0]
+    assert ev.source == EBPF_RUNTIME_SOURCE
+    assert EBPF_RUNTIME_SOURCE not in OBSERVED_CONTACT_SOURCES
+    assert ev.location.startswith("round1::")
+    assert not ev.location.startswith("round1::round1::")
+    assert ev.observed_at == pytest.approx(WIN_START + 10.0)
+    assert ev.provenance["artifact_sha256"] == hashlib.sha256(custom_raw).hexdigest()
+    assert ev.provenance["artifact_kind"] == "ebpf_events"
+    assert ev.locator == {"coordinate_system": "jsonl_line", "line_number": 1, "line_numbers": [1, 2, 3]}
+
+    ns_res = ingest_ebpf_bytes(custom_raw, _provenance(custom_raw, evidence_namespace="round1"))
+    with capture_scope("round1", verified=False):
+        ns_eps = endpoints_from_ebpf(ns_res)
+    assert len(ns_eps) == 1
+    assert ns_eps[0].evidences[0].location.startswith("round1::")
+    assert not ns_eps[0].evidences[0].location.startswith("round1::round1::")
