@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RULES_NAME = "admin_panels"
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 # 单个文本资源读取上限（避免极端大文件拖慢 / 撑内存；H5 bundle 通常远小于此）。
 _MAX_RESOURCE_BYTES = 4_000_000
 # 文本资源扫描总字节预算（dex 已覆盖代码内 URL；超出即停，防大样本拖慢）。

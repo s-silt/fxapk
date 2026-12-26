@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 # EVM 裸私钥上下文门控：候选前后此窗口内须出现钱包凭据关键词才采信。

@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 # 上限（对齐 native_obfuscation 的有界读范式）
 # ---------------------------------------------------------------------------
 
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 #: 单个 .so 读入上限：超此跳过（防超大 / zip-bomb .so 撑爆内存）。.so 可合法较大，故取 64MB。
 _MAX_LIB_BYTES = 64 * 1024 * 1024
 #: 全部 .so 累计读入预算：达此停止扫描剩余库（多库累计防线，对齐 native_obfuscation 范式）。

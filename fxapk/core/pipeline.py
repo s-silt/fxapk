@@ -23,6 +23,7 @@ from fxapk.core import appframework, config_probe_run
 from fxapk.core.appcrypto import CryptoRecipe
 from fxapk.core.attribution import build_domain_control, build_endpoint_attribution, cluster_fronting
 from fxapk.core.coverage_lattice import STEP_GAP_RANK, StageReceipt
+from fxapk.core.dex_records import DecodeLimits
 from fxapk.core.models import (
     ANALYSIS_MODE_AUTHORIZED_ACTIVE,
     ANALYSIS_MODE_PASSIVE,
@@ -360,8 +361,9 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             return
         seen_srcs: set[str] = set()
         recs: Any = rec_fn()
+        cap = DecodeLimits().records
         for idx, rec in enumerate(recs):
-            if idx >= 200_000:
+            if idx >= cap:
                 break
             r_src, r_loc = record_evidence_source(rec, default_source="native", fallback_platform="non-android")
             seen_srcs.add(r_src)

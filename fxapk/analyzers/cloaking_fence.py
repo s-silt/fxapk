@@ -14,7 +14,7 @@ from fxapk.core.registry import BaseAnalyzer, load_rules
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
 
-_MAX_DEX_STRINGS = 250_000
+_MAX_DEX_STRINGS = 1_250_000
 
 
 def _condition_rules() -> dict[str, list[frozenset[str]]]:

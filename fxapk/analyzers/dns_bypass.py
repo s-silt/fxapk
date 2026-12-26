@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 #: 单个 .so 读入上限 / 全部 .so 累计上限（有界读，防超大库或多库累计撑爆内存）。
 _MAX_SO_BYTES = 64 * 1024 * 1024

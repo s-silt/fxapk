@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 _RULES_NAME = "re_toolkit"
 
 # DEX 字符串扫描上限（与 packing 一致，避免极端样本扫描过久）。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 _SNIPPET_MAX = 200
 
 # --- 内嵌 syscall 机器码结构检测（抗 fork）的常量 -------------------------------
