@@ -37,19 +37,33 @@ from fxapk.core.models import (
 )
 
 
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Move the import/collection heap out of later full collections.
+
+    ``gc.freeze`` (https://docs.python.org/3/library/gc.html#gc.freeze) keeps these long-lived objects
+    out of every generation-2 pass for the rest of the worker; collection still runs normally.
+    """
+    gc.collect()
+    gc.freeze()
+
+
 @contextlib.contextmanager
 def gc_isolated_from_prior_heap() -> Iterator[None]:
     """Run a timed block whose collections skip objects that existed before it.
 
     Uses ``gc.freeze`` (https://docs.python.org/3/library/gc.html#gc.freeze): garbage collection stays
     enabled and collections triggered by the block still count against it, but they no longer scan
-    the long-lived heap earlier tests left in the same worker process.
+    the long-lived heap earlier tests left in the same worker process. ``gc.unfreeze`` releases every
+    frozen object, so the exit collects once and freezes the survivors again to keep the session
+    freeze from :func:`pytest_collection_finish` in place.
     """
     gc.freeze()
     try:
         yield
     finally:
         gc.unfreeze()
+        gc.collect()
+        gc.freeze()
 
 
 @pytest.fixture(autouse=True)

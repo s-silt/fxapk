@@ -180,6 +180,16 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
     steps:
+      # Microsoft Defender real-time protection scans every file the suite creates on hosted Windows
+      # runners; excluding the workspace, temp and tool-cache paths removes that per-file cost without
+      # skipping any test (https://learn.microsoft.com/powershell/module/defender/add-mppreference).
+      - name: Exclude workspace and temp from Defender real-time scan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:RUNNER_TOOL_CACHE, "$env:LOCALAPPDATA\pip")
+          Add-MpPreference -ExclusionPath $paths
+          (Get-MpPreference).ExclusionPath
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
