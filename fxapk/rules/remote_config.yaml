@@ -38,6 +38,20 @@ store_families:
   cloudflare-r2:
     - "*.r2.cloudflarestorage.com"
     - "*.r2.dev"
+  baidu-bos:
+    - "*.*.bcebos.com"
+    - "*.bcebos.com"
+  ctyun-zos:
+    - "*.*.zos.ctyun.cn"
+    - "*.zos.ctyun.cn"
+  volcengine-tos:
+    - "*.tos-*.volces.com"
+    - "tos-*.volces.com"
+  kingsoft-ks3:
+    - "*.ks3-*.ksyuncs.com"
+    - "ks3-*.ksyuncs.com"
+    - "*.ks3-*.ksyun.com"
+    - "ks3-*.ksyun.com"
 
 # 公开文本/代码托管死信箱（MITRE T1481.001）由 discover.classify_dead_drop_url 按精确路径形态识别：
 #   - raw.githubusercontent.com/<user>/<repo>/<ref>/<path>

@@ -84,6 +84,7 @@ from fxapk.core.closure.expansion import (
     signing_reference_epoch,
     tls_pair_clusters,
 )
+from fxapk.core.closure.routing import build_provider_routing
 from fxapk.core.closure.sources import (
     _MAX_RESOLVED_IPS_PER_TARGET as _MAX_RESOLVED_IPS_PER_TARGET,
     _build_historical_resolution_targets as _build_historical_resolution_targets,
@@ -359,10 +360,40 @@ def close_report(
         closure["source_budget"] = budget.snapshot()
     closure["origin_check_plan"] = build_origin_check_plan(targets, list(report.endpoints), mode=config.mode)
     closure["reverse_proxy_clusters"] = tls_pair_clusters(list(report.endpoints))
+    from fxapk.core.admission import admitted_refs
+
+    eligible_leads = [
+        lead for lead in report.leads
+        if admitted_refs(lead.source_refs, "lead_priority")
+    ]
+    closure["provider_routing"] = build_provider_routing(selected, targets, report.meta, eligible_leads)
+    from fxapk.core.closure.expansion import _named_domain_edge_ips, _parse_endpoint_ip
+
+    blocked_edge_ips = _named_domain_edge_ips(report.endpoints, include_clustered=True)
+    for row in _mapping(closure["provider_routing"]).get("targets") or []:
+        if not isinstance(row, Mapping):
+            continue
+        for tier_entry in row.get("tiers") or []:
+            if isinstance(tier_entry, dict) and tier_entry.get("tier") == 5:
+                filtered_keys = [
+                    k for k in (tier_entry.get("lookup_keys") or [])
+                    if (ip := _parse_endpoint_ip(k)) is not None and ip not in blocked_edge_ips
+                ]
+                tier_entry["lookup_keys"] = filtered_keys
+                if not filtered_keys:
+                    tier_entry["provider"] = None
+                    tier_entry["status"] = "unknown"
     report.meta["closure"] = closure
     _refresh_derived_views(report, online=config.online)
     _update_target_leads(report, targets)
-    _sync_passive_dns_evidence(report, selected)
+    selected_ids = {id(ep) for ep in selected}
+    tracked = [
+        ep for ep in report.endpoints
+        if id(ep) not in selected_ids and "historical_resolution_targets" in ep.enrichment
+    ]
+    for ep in tracked:
+        _build_historical_resolution_targets(ep, config.incident_at)
+    _sync_passive_dns_evidence(report, [*selected, *tracked])
     return closure
 
 
@@ -379,21 +410,23 @@ def _sync_passive_dns_evidence(report: Report, endpoints: Sequence[object]) -> N
     """
     from fxapk.core.leads import _passive_dns_note
 
-    by_key = {}
+    by_key: dict[tuple[str, str], str] = {}
     for endpoint in endpoints:
         kind = str(getattr(endpoint, "kind", ""))
         if kind not in ("domain", "ip"):
             continue
+        enrichment = getattr(endpoint, "enrichment", {}) or {}
         try:
-            note = _passive_dns_note(getattr(endpoint, "enrichment", {}) or {})
+            note = _passive_dns_note(enrichment)
         except Exception:  # noqa: BLE001 — 补注记失败不得让结案失败
             logger.debug("被动 DNS 注记生成失败：%s", getattr(endpoint, "value", "?"), exc_info=True)
             continue
-        if note:
-            by_key[(kind, infra.match_key(kind, str(getattr(endpoint, "value", ""))))] = note
+        by_key[(kind, infra.match_key(kind, str(getattr(endpoint, "value", ""))))] = note
 
     if not by_key:
         return
+    import re
+
     for lead in report.leads:
         kind = "domain" if lead.category.value == "DOMAIN" else "ip" if lead.category.value == "IP" else ""
         if not kind:
@@ -405,7 +438,14 @@ def _sync_passive_dns_evidence(report: Report, endpoints: Sequence[object]) -> N
         lead.evidence_to_obtain[:] = [
             line for line in lead.evidence_to_obtain if not str(line).startswith("历史解析（被动 DNS")
         ]
-        lead.evidence_to_obtain.append(note)
+        if note:
+            lead.evidence_to_obtain.append(note)
+        if isinstance(lead.notes, str) and "历史解析（被动 DNS" in lead.notes:
+            if note:
+                lead.notes = re.sub(r"历史解析（被动 DNS[^；\n]*", lambda _, _n=note: _n, lead.notes)
+            else:
+                cleaned_notes = re.sub(r"(?:^|[；\n])历史解析（被动 DNS[^；\n]*", "", lead.notes)
+                lead.notes = re.sub(r"^[；\n]+|[；\n]+$", "", cleaned_notes)
 
 
 def _populate_network_attribution(report: Report) -> None:

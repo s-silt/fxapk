@@ -68,6 +68,13 @@ BASELINE_RULE_WEIGHTS: Mapping[str, Any] = MappingProxyType(
 _NATIVE_STRUCT_BASE_WEIGHT = 25
 _NATIVE_STRUCT_STEP_WEIGHT = 2
 _NATIVE_STRUCT_MAX_WEIGHT = 29
+_PLATFORM_FAMILY_WEIGHT = 45
+_TLS_FINGERPRINT_WEIGHT = 4
+_TLS_FINGERPRINT_MAX_WEIGHT = 8
+_PLATFORM_STRONG_FAMILIES = ("build_identity", "payment", "device")
+_DEMOTABLE_PLATFORM_KINDS = frozenset(
+    {"apple_enterprise_team_id", "go_build", "ios_udid_set", "merchant_id", "pdb_guid"}
+)
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _INT64_MIN = -(2**63)
@@ -75,7 +82,9 @@ _INT64_MAX = 2**63 - 1
 _MAX_JSON_NESTING_DEPTH = 256
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
 _INVALID_GAP_STATUSES = frozenset({"observed_with_invalid_siblings", "invalid_only"})
-_BROAD_FAMILIES = frozenset({"native", "native_struct", "build"})
+_BROAD_FAMILIES = frozenset(
+    {"native", "native_struct", "build", *(f"platform:{kind}" for kind in _DEMOTABLE_PLATFORM_KINDS)}
+)
 
 _RULE_ENGINE_FIELDS = frozenset(
     {
@@ -792,6 +801,13 @@ def evaluate_calibrated_rule_state(
         _state_bool(state, "native_struct_all_broad") if native_struct_count > 0 else False
     )
     signing_match_count = _state_int(state, "signing_match_count")
+    signing_all_broad = _state_bool(state, "signing_all_broad") if signing_match_count > 0 else False
+    platform_counts = {fam: _state_int(state, f"{fam}_match_count") for fam in _PLATFORM_STRONG_FAMILIES}
+    platform_broad = {
+        fam: _state_bool(state, f"{fam}_all_broad") if platform_counts[fam] > 0 else False
+        for fam in _PLATFORM_STRONG_FAMILIES
+    }
+    tls_match_count = _state_int(state, "tls_match_count")
     build_match_count = _state_int(state, "build_match_count")
     build_all_broad = _state_bool(state, "build_all_broad") if build_match_count > 0 else False
     ioc_url_count = _state_int(state, "ioc_url_count")
@@ -852,8 +868,20 @@ def evaluate_calibrated_rule_state(
     else:
         w_ioc = 0
 
-    uncapped_score = w_rc + w_native + w_signing + w_build + w_ioc
-    strong_family_count = int(has_rc) + int(has_strong_native) + int(has_signing)
+    w_platform = {
+        fam: _PLATFORM_FAMILY_WEIGHT if platform_counts[fam] > 0 else 0 for fam in _PLATFORM_STRONG_FAMILIES
+    }
+    w_tls = min(_TLS_FINGERPRINT_MAX_WEIGHT, _TLS_FINGERPRINT_WEIGHT * tls_match_count)
+
+    uncapped_score = w_rc + w_native + w_signing + sum(w_platform.values()) + w_build + w_ioc + w_tls
+    strong_broad = [
+        *([False] if has_rc else []),
+        *([native_all_broad] if has_strong_native else []),
+        *([signing_all_broad] if has_signing else []),
+        *(platform_broad[fam] for fam in _PLATFORM_STRONG_FAMILIES if platform_counts[fam] > 0),
+    ]
+    strong_family_count = len(strong_broad)
+    all_strong_broad = bool(strong_broad) and all(strong_broad)
     support_family_count = (
         strong_family_count + int(has_weak_native) + int(has_build) + int(has_ioc)
     )
@@ -866,7 +894,7 @@ def evaluate_calibrated_rule_state(
             else int(caps["no_strong_multi"])
         )
         score_caps.append({"code": "no_strong_anchor", "cap": cap_val})
-    elif strong_family_count == 1:
+    elif strong_family_count == 1 or all_strong_broad:
         corroborating_medium = (
             (has_build and not build_all_broad)
             or has_ioc
@@ -879,12 +907,7 @@ def evaluate_calibrated_rule_state(
         )
         score_caps.append({"code": "single_strong_family", "cap": cap_val})
 
-    broad_native_only = (
-        has_strong_native
-        and not has_rc
-        and not has_signing
-        and native_all_broad
-    ) or (
+    broad_native_only = all_strong_broad or (
         strong_family_count == 0
         and has_weak_native
         and native_struct_all_broad
@@ -921,8 +944,10 @@ def evaluate_calibrated_rule_state(
             "remote_config": w_rc,
             "native": w_native,
             "signing": w_signing,
+            **w_platform,
             "build": w_build,
             "ioc": w_ioc,
+            "tls_fingerprint": w_tls,
         },
         "score_caps": score_caps,
     }
@@ -947,6 +972,7 @@ def extract_candidate_rule_state(
         raise RuleCalibrationValidationError("candidate.score_caps must be a list")
 
     declared_cap = 100
+    single_strong_cap = 100
     cap_codes: set[str] = set()
     for cap_item in raw_caps:
         if not isinstance(cap_item, Mapping):
@@ -963,6 +989,8 @@ def extract_candidate_rule_state(
         code = cap_item.get("code")
         if isinstance(code, str) and code:
             cap_codes.add(code)
+            if code == "single_strong_family":
+                single_strong_cap = min(single_strong_cap, int_cap)
 
     trusted_broad = normalize_broad_anchors(broad_anchors)
     effective_broad = (
@@ -975,7 +1003,9 @@ def extract_candidate_rule_state(
     config_url_count = 0
     native_vals: list[str] = []
     native_struct_vals: list[str] = []
-    signing_match_count = 0
+    signing_matches: list[tuple[str, str]] = []
+    platform_matches: dict[str, list[tuple[str, str]]] = {fam: [] for fam in _PLATFORM_STRONG_FAMILIES}
+    tls_match_count = 0
     build_vals: list[str] = []
     ioc_counts = {"url": 0, "domain": 0, "public_ip": 0, "other": 0}
 
@@ -1017,8 +1047,18 @@ def extract_candidate_rule_state(
                 native_struct_vals.extend(["__matched__"] * mc)
             else:
                 native_vals.extend(["__matched__"] * mc)
-        elif fam == "signing":
-            signing_match_count += len(match_list) if match_list else mc
+        elif fam == "signing" or fam in platform_matches:
+            bucket = signing_matches if fam == "signing" else platform_matches[str(fam)]
+            if match_list:
+                for m in match_list:
+                    kind = m.get("kind") if isinstance(m, Mapping) else None
+                    val = m.get("value") if isinstance(m, Mapping) else None
+                    bucket.append((
+                        kind if isinstance(kind, str) else "",
+                        val if isinstance(val, str) and val else "__matched__",
+                    ))
+            else:
+                bucket.extend([("", "__matched__")] * mc)
         elif fam == "build":
             if match_list:
                 for m in match_list:
@@ -1035,8 +1075,36 @@ def extract_candidate_rule_state(
             elif mc > 0:
                 ioc_counts["other"] += mc
 
+    raw_supplemental = candidate.get("supplemental_evidence")
+    for item in raw_supplemental if isinstance(raw_supplemental, list) else []:
+        if isinstance(item, Mapping) and item.get("family") == "tls_fingerprint":
+            matches = item.get("matches")
+            mc = item.get("match_count", 0)
+            if isinstance(mc, bool) or not isinstance(mc, int) or mc < 0:
+                raise RuleCalibrationValidationError("match_count must be a non-negative integer")
+            tls_match_count += len(matches) if isinstance(matches, list) and matches else mc
+    signing_match_count = len(signing_matches)
+    strong_present = (
+        int(config_sha_count > 0 or config_url_count > 0)
+        + int(bool(native_vals))
+        + int(signing_match_count > 0)
+        + sum(int(bool(platform_matches[fam])) for fam in _PLATFORM_STRONG_FAMILIES)
+    )
+    multi_strong_all_broad = "single_strong_family" in cap_codes and strong_present > 1
+
+    def _platform_all_broad(matches: list[tuple[str, str]]) -> bool:
+        return bool(matches) and (
+            "broad_shared_anchor_only" in cap_codes
+            or multi_strong_all_broad
+            or all(
+                kind in _DEMOTABLE_PLATFORM_KINDS and (f"platform:{kind}", value) in effective_broad
+                for kind, value in matches
+            )
+        )
+
     native_all_broad = bool(native_vals) and (
         "broad_shared_anchor_only" in cap_codes
+        or multi_strong_all_broad
         or all(("native", v) in effective_broad for v in native_vals)
     )
     native_struct_all_broad = bool(native_struct_vals) and (
@@ -1047,13 +1115,14 @@ def extract_candidate_rule_state(
         ("broad_shared_anchor_only" in cap_codes)
         or (
             "single_strong_family" in cap_codes
-            and declared_cap <= BASELINE_RULE_CAPS["single_strong"]
+            and single_strong_cap <= BASELINE_RULE_CAPS["single_strong"]
             and (
                 int(config_sha_count > 0 or config_url_count > 0)
                 + int(bool(native_vals))
                 + int(signing_match_count > 0)
+                + sum(int(bool(platform_matches[fam])) for fam in _PLATFORM_STRONG_FAMILIES)
             )
-            == 1
+            >= 1
         )
         or all(("build", v) in effective_broad for v in build_vals)
     )
@@ -1101,6 +1170,10 @@ def extract_candidate_rule_state(
         "native_struct_match_count": 0 if native_vals else len(native_struct_vals),
         "native_struct_all_broad": False if native_vals else native_struct_all_broad,
         "signing_match_count": signing_match_count,
+        "signing_all_broad": _platform_all_broad(signing_matches),
+        **{f"{fam}_match_count": len(platform_matches[fam]) for fam in _PLATFORM_STRONG_FAMILIES},
+        **{f"{fam}_all_broad": _platform_all_broad(platform_matches[fam]) for fam in _PLATFORM_STRONG_FAMILIES},
+        "tls_match_count": tls_match_count,
         "build_match_count": len(build_vals),
         "build_all_broad": build_all_broad,
         "ioc_url_count": ioc_counts["url"],

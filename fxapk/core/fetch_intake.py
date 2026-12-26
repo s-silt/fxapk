@@ -63,6 +63,9 @@ from fxapk.core.redact import redact_url
 MAX_ARCHIVE = 2 * 1024**3
 MAX_APK = 512 * 1024**2
 MAX_PACKAGES = 8
+_ANALYZABLE_PACKAGE_KINDS: dict[str, str] = {
+    "apk": ".apk", "ipa": ".ipa", "exe": ".exe", "msi": ".msi", "zip": ".zip",
+}
 MAX_CONFIG_BLOB_BYTES = HARD_MAX_BLOB_BYTES
 MAX_CONFIG_BLOBS = 16
 MAX_CONFIG_TOTAL_BYTES = 16 * 1024**2
@@ -3117,26 +3120,28 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
         )
         analyzed_reports: dict[str, dict[str, Any]] = {}
         stage_apk_reports: dict[str, dict[str, Any]] = {}
-        eligible_apk_total = min(
-            MAX_PACKAGES,
-            sum(
-                1
-                for item in packages
-                if isinstance(item, Mapping)
-                and isinstance(item.get("sha256"), str)
-                and isinstance(item.get("package_kind"), str)
-                and isinstance(item.get("path"), str)
-                and item.get("complete") is True
-                and isinstance(item.get("validation"), Mapping)
-                and item["validation"].get("status") == "passed"
-                and item.get("package_kind") == "apk"
-                and _valid_sha256(item.get("sha256")) is not None
-                and _normalize_archive_member_path(item.get("path")) is not None
-                and type(item.get("size")) is int
-                and 0 < item["size"] <= MAX_APK
-            ),
-        )
+        eligible_kinds = [
+            item["package_kind"]
+            for item in packages
+            if isinstance(item, Mapping)
+            and isinstance(item.get("sha256"), str)
+            and isinstance(item.get("package_kind"), str)
+            and isinstance(item.get("path"), str)
+            and item.get("complete") is True
+            and isinstance(item.get("validation"), Mapping)
+            and item["validation"].get("status") == "passed"
+            and item.get("package_kind") in _ANALYZABLE_PACKAGE_KINDS
+            and _valid_sha256(item.get("sha256")) is not None
+            and _normalize_archive_member_path(item.get("path")) is not None
+            and type(item.get("size")) is int
+            and 0 < item["size"] <= MAX_APK
+        ]
+        eligible_apk_total = min(MAX_PACKAGES, eligible_kinds.count("apk"))
+        other_slots = MAX_PACKAGES - eligible_apk_total
+        eligible_package_total = eligible_apk_total + min(other_slots, len(eligible_kinds) - eligible_kinds.count("apk"))
         eligible_apk_count = 0
+        eligible_other_count = 0
+        slots_used = 0
         extracted_total = 0
         pending_publish = False
         for index, package in enumerate(packages, 1):
@@ -3162,17 +3167,23 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                 pkg_size = package.get("size")
                 if package.get("complete") is not True or not isinstance(validation, Mapping) or validation.get("status") != "passed":
                     stage.update(state="not_run", reason_codes=["original_package_validation_failed"])
-                elif raw_kind != "apk":
-                    stage.update(state="unsupported", reason_codes=["ipa_analysis_not_supported"])
+                elif raw_kind not in _ANALYZABLE_PACKAGE_KINDS:
+                    stage.update(state="unsupported", reason_codes=["package_kind_not_supported"])
                 elif _valid_sha256(raw_sha) is None or _normalize_archive_member_path(raw_path) is None or type(pkg_size) is not int or pkg_size <= 0:
                     raise ValueError("package_manifest_invalid")
                 elif pkg_size > MAX_APK:
                     stage.update(state="not_run", reason_codes=["package_analysis_budget"])
                 else:
-                    eligible_apk_count += 1
-                    if eligible_apk_count > MAX_PACKAGES:
+                    if raw_kind == "apk":
+                        eligible_apk_count += 1
+                        over_budget = eligible_apk_count > MAX_PACKAGES
+                    else:
+                        eligible_other_count += 1
+                        over_budget = eligible_other_count > other_slots
+                    if over_budget:
                         stage.update(state="not_run", reason_codes=["package_analysis_budget"])
                     else:
+                        slots_used += 1
                         executed = True
                         if time.monotonic() >= deadline:
                             raise ValueError("intake_time_budget")
@@ -3183,7 +3194,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                             raise ValueError("attachment_byte_budget")
                         directory = output / stage["id"]
                         directory.mkdir()
-                        sample = directory / "original.apk"
+                        sample = directory / f"original{_ANALYZABLE_PACKAGE_KINDS[raw_kind]}"
                         digest = hashlib.sha256()
                         total = 0
                         # Extract only the explicitly verified member to our fixed filename.
@@ -3214,19 +3225,19 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                         stage.update(state="running", reason_codes=[])
                         publish()
                         analyzer = [apk_exe] if fxapk is not None else [sys.executable, "-m", "fxapk.cli"]
-                        remaining_apks = max(1, eligible_apk_total - eligible_apk_count + 1)
+                        remaining_packages = max(1, eligible_package_total - slots_used + 1)
                         now = time.monotonic()
                         post_reserve = min(15.0, max(2.0, timeout * 0.1))
                         if deadline - post_reserve > now:
-                            apk_deadline = min(
+                            package_deadline = min(
                                 deadline - post_reserve,
-                                now + max(1.0, (deadline - post_reserve - now) / remaining_apks),
+                                now + max(1.0, (deadline - post_reserve - now) / remaining_packages),
                             )
                         else:
-                            apk_deadline = deadline
+                            package_deadline = deadline
                         process = _process([*analyzer, "analyze", str(sample.resolve()), "--offline", "--no-companion",
                                             "--fmt", "html,json", "--out", str((directory / "report").resolve())],
-                                           directory / "analyze-process", apk_deadline)
+                                           directory / "analyze-process", package_deadline)
                         stage.update(state=process["state"], reason_codes=process["reason_codes"], process=process)
                         if process["state"] == "ok":
                             report_raw = read_bytes(directory / "report" / "original.json")
@@ -3253,8 +3264,9 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                             )
                             if stage["analysis_status"] != "complete":
                                 stage.update(state="partial" if stage["analysis_status"] == "partial" else "failed",
-                                             reason_codes=["apk_analysis_incomplete"])
-                            if stage["analysis_status"] in {"complete", "partial"}:
+                                             reason_codes=["apk_analysis_incomplete" if raw_kind == "apk"
+                                                           else "package_analysis_incomplete"])
+                            if stage["analysis_status"] in {"complete", "partial"} and raw_kind == "apk":
                                 analyzed_reports[raw_sha] = report
                                 stage_apk_reports[stage["id"]] = report
             except Exception as error:

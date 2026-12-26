@@ -117,7 +117,12 @@ def test_wired_into_close_report_end_to_end() -> None:
         advice=ADVICE_INVESTIGATE,  # 只有「建议核查」的才会被选成结案目标
         evidence_to_obtain=["RDAP/WHOIS 注册人"],
     )
-    endpoint = _domain_ep(value, **_HISTORY)
+    endpoint = _domain_ep(
+        value,
+        otx={"passive_dns": [
+            {"value": "8.8.8.8", "kind": "ip", "first_seen": "2026-05-01", "last_seen": "2026-06-30"},
+        ]},
+    )
     endpoint.evidences = [Evidence(source="dex", location="classes.dex")]
     report = _report(lead)
     report.endpoints = [endpoint]
@@ -125,7 +130,7 @@ def test_wired_into_close_report_end_to_end() -> None:
     close_report(report, ClosureConfig(online=False, max_targets=6))
 
     joined = " ".join(lead.evidence_to_obtain)
-    assert "198.51.100.7" in joined, "close_report 没把历史落点接到线索上（接线掉了）"
+    assert "8.8.8.8" in joined, "close_report 没把历史落点接到线索上（接线掉了）"
 
 
 def test_broken_enrichment_never_fails_case_closure() -> None:

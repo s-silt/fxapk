@@ -40,7 +40,7 @@ from fxapk.core.tld_policy import URL_HOST_TLDS as _COMMON_TLDS
 from fxapk.core.models import AnalyzerResult, Confidence, Endpoint, Evidence, Finding, Severity
 from fxapk.core.context import iter_dex_records
 from fxapk.core.registry import BaseAnalyzer, load_rules
-from fxapk.analyzers._common import EndpointCollector
+from fxapk.analyzers._common import EndpointCollector, ios_extensionless_text
 from fxapk.core.textutil import as_str_list as _as_str_list
 from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
@@ -869,7 +869,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         deduped_zip_excluded: set[str] = set()
         zip_excluded_read_ok: set[str] = set()
         for path in files:
-            if not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
+            if not ios_extensionless_text(ctx, path) and not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
                 continue
             if path in ios_hermes:
                 continue

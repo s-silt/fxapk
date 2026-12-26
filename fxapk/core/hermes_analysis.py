@@ -997,6 +997,10 @@ def run_hermes_stage(state: Any) -> None:
         else:
             _run_hermes_stage(state, staged=(staged, member_sha256))
     receipt = state.meta.get("hermes_analysis")
+    if receipt is None and unscanned:
+        gap = "split_hermes_members_not_scanned"
+        receipt = _base_metadata(status="skipped", reason=gap, coverage_gaps=[gap])
+        _record_stage_outcome(state, mode=mode, metadata=receipt)
     if isinstance(receipt, dict) and unscanned:
         # 只暂存一个分包：其余含 HBC / bundle 的分包未扫，不得报完整。
         receipt["coverage_gaps"] = sorted({*receipt.get("coverage_gaps", []), "split_hermes_members_not_scanned"})

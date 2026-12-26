@@ -155,6 +155,27 @@ def _suffix(name: str) -> str:
     return "." + base.rsplit(".", 1)[-1].lower() if "." in base else ""
 
 
+_BINARY_MAGICS: tuple[bytes, ...] = (
+    b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"MZ", b"PK\x03\x04", b"bplist",
+    b"\xc6\x1f\xbc\x03",
+)
+
+
+def is_extensionless(name: str) -> bool:
+    """``LICENSE`` / ``config`` / ``.npmrc`` 这类没有扩展名（或只有前导点）的文件名。"""
+    base = name.rsplit("/", 1)[-1]
+    return bool(base) and "." not in base[1:]
+
+
+def looks_like_text(head: bytes) -> bool:
+    """按内容判定无扩展名成员是否为文本：不以已知二进制魔数开头，且前 4 KiB 不含 NUL（UTF-16/32 BOM 除外）。"""
+    probe = head[:4096]
+    if probe.startswith(_BINARY_MAGICS):
+        return False
+    return b"\x00" not in probe or probe.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff"))
+
+
 def _matches_text_suffix(name: str, suffixes: frozenset[str]) -> bool:
     base = name.rsplit("/", 1)[-1].lower()
     return base == ".env" or base.startswith(".env.") or _suffix(name) in suffixes
@@ -351,14 +372,15 @@ def _parse_asar_stream(fh: BinaryIO, file_size: int, suffixes: frozenset[str],
                 continue
             if size:
                 slices.append((start, start + size, safe_rel))
-            if not _matches_text_suffix(name, suffixes):
+            extless = not _matches_text_suffix(name, suffixes)
+            if extless and not is_extensionless(name):
                 continue
             if size > MAX_ASAR_SINGLE_FILE_BYTES:
                 result.warnings.append(f"asar_file_too_large:{safe_rel}")
                 result.truncated = True
                 continue
             if size and (start, size) in seen_spans:
-                if not seen_spans[(start, size)]:
+                if not seen_spans[(start, size)] and not extless:
                     binary_skipped += 1
                 result.warnings.append(f"asar_duplicate_slice:{safe_rel}")
                 continue
@@ -374,6 +396,8 @@ def _parse_asar_stream(fh: BinaryIO, file_size: int, suffixes: frozenset[str],
                 result.truncated = True
                 continue
             read_bytes += len(probe)
+            if extless and not looks_like_text(probe):
+                continue
             if b"\x00" in probe and not probe.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
                 binary_skipped += 1
                 if size:

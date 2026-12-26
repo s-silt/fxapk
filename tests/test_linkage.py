@@ -147,11 +147,11 @@ def test_result_contract_names_scores_versions_and_stable_candidate_identity() -
     assert result["status"] == "complete"
     assert result["model"]["id"] == "fxapk-linkage-rules-v2"
     assert result["model"]["result_schema_version"] == "1.4"
-    assert result["model"]["feature_schema_version"] == "1.3"
+    assert result["model"]["feature_schema_version"] == "1.4"
     assert result["model"]["normalization_version"] == "1.2"
     assert result["model"]["policy_status"] == "complete"
     assert result["model"]["policy_digest"] == (
-        "c08ab9a3c742d2403e4642ca27131562ebbdf8dc704524f1be2ad75b692465f5"
+        "c00f297edd81aa0a41a51f80f342f91f6f6b900f90f92be9ccc61aba3070f6b1"
     )
     assert candidate["candidate_id"].startswith("pair-")
     assert candidate["rank"] == 1

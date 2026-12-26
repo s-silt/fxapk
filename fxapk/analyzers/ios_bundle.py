@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from fxapk.core.ios_loader import (
@@ -36,6 +37,13 @@ if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
 
 logger = logging.getLogger(__name__)
+
+#: 支付 / 社交支付 App 自己的 URL Scheme（第三方应用注册即抢注）。SDK 回调用的 ``wx<AppID>`` /
+#: ``ap<AppID>`` 等带应用号的 Scheme 不在内——那是正常接入。
+_PAYMENT_APP_SCHEMES: frozenset[str] = frozenset({
+    "alipay", "alipays", "alipayshare", "weixin", "wechat", "mqq", "mqqapi", "mqqwallet",
+    "uppaywallet", "uppaysdk", "unionpay", "cmbmobilebank", "paypal",
+})
 
 _META_KEY = "ios_bundle"
 _ASSOC_DOMAIN_PREFIXES: tuple[str, ...] = (
@@ -1004,6 +1012,25 @@ class IosBundleAnalyzer(BaseAnalyzer):
                             if isinstance(sc, str) and sc.strip() and sc.strip() not in url_schemes:
                                 url_schemes.append(sc.strip())
 
+        hijacked = sorted({sc for sc in url_schemes if sc.lower() in _PAYMENT_APP_SCHEMES})
+        if hijacked:
+            result.findings.append(
+                Finding(
+                    id="IOS-PAYMENT-SCHEME-HIJACK",
+                    title="iOS 应用注册了支付类 App 的 URL Scheme",
+                    severity=Severity.HIGH,
+                    category="behavior",
+                    description=(
+                        f"Info.plist 的 CFBundleURLSchemes 注册了 {', '.join(hijacked)}。这些 Scheme 属于支付 / 社交支付 App，"
+                        "第三方应用注册它们可截获本应回到正版 App 的支付回调或拉起请求。"
+                    ),
+                    recommendation="核对样本是否仿冒支付 App 或截获支付回调；结合签名与 Bundle ID 判断是否为正版应用。",
+                    evidences=[Evidence(source="manifest", location=f"{info_loc}#CFBundleURLTypes",
+                                        snippet=", ".join(hijacked))],
+                    confidence=Confidence.MEDIUM,
+                )
+            )
+
         assoc_domains: list[str] = []
         for dom in _extract_associated_domains(macho_dict.get("entitlements")):
             if dom not in assoc_domains:
@@ -1195,6 +1222,14 @@ class IosBundleAnalyzer(BaseAnalyzer):
         }
         if isinstance(has_mapped_segments, bool):
             bundle_summary["has_mapped_segments"] = has_mapped_segments
+        exec_sha = raw_bundle.get("main_executable_sha256")
+        exec_size = raw_bundle.get("main_executable_size")
+        exec_member = raw_bundle.get("main_executable")
+        if (
+            isinstance(exec_sha, str) and re.fullmatch(r"[0-9a-f]{64}", exec_sha)
+            and type(exec_size) is int and exec_size > 0 and isinstance(exec_member, str) and exec_member
+        ):
+            bundle_summary["main_executable"] = {"member": exec_member, "sha256": exec_sha, "size": exec_size}
         if mp_dict:
             bundle_summary["mobileprovision"] = mp_dict
         if all_profiles:

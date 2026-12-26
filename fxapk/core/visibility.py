@@ -1102,6 +1102,8 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
             "pe_section_scan_budget_reached",
             "pe_overlong_strings_skipped",
             "pe_unrecognized_overlay",
+            "pe_installer_overlay_unextracted",
+            "windows_script_scan_incomplete",
             "pyinstaller_truncated",
             "pyinstaller_parse_failed",
             "pyinstaller_entries_skipped",

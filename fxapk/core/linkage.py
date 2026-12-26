@@ -19,6 +19,8 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 from fxapk.core.corpus import (
+    _JA4_CANONICAL_RE,  # pyright: ignore[reportPrivateUsage]
+    JA4_COMMON_SAMPLE_THRESHOLD,
     RELATION_INDEX_VERSION,
     native_anchor_policy_snapshot,
     native_anchor_weakness,
@@ -29,7 +31,7 @@ POLICY_ID = "fxapk-linkage-rules-v2"
 MODEL_ID = POLICY_ID  # Backward-compatible public alias.
 RESULT_SCHEMA_VERSION = "1.4"
 SCHEMA_VERSION = RESULT_SCHEMA_VERSION  # Backward-compatible public alias.
-FEATURE_SCHEMA_VERSION = "1.3"
+FEATURE_SCHEMA_VERSION = "1.4"
 NORMALIZATION_VERSION = "1.2"
 
 NativeMeasurements = Mapping[str, Mapping[tuple[str, str | None], frozenset[str]]]
@@ -55,7 +57,37 @@ _FEATURE_FIELDS = (
     "key_iocs",
     "visibility",
 )
-_FAMILY_ORDER = {"remote_config": 0, "native": 1, "signing": 2, "build": 3, "ioc": 4}
+_FAMILY_ORDER = {
+    "remote_config": 0, "native": 1, "signing": 2, "build_identity": 3, "payment": 4, "device": 5,
+    "build": 6, "ioc": 7, "tls_fingerprint": 8,
+}
+#: manifest ``platform_anchors`` 的 kind → 证据家族与取值形状（见 _corpus_manifest.platform_anchors）。
+_PLATFORM_ANCHOR_FAMILIES = {
+    "authenticode_signer": "signing",
+    "apple_team_id": "signing",
+    "apple_enterprise_team_id": "signing",
+    "pdb_guid": "build_identity",
+    "go_build": "build_identity",
+    "merchant_id": "payment",
+    "ios_udid_set": "device",
+}
+_PLATFORM_VALUE_RES = {
+    "authenticode_signer": re.compile(r"[0-9a-f]{64}\Z"),
+    "apple_team_id": re.compile(r"[A-Z0-9]{10}\Z"),
+    "apple_enterprise_team_id": re.compile(r"[A-Z0-9]{10}\Z"),
+    "pdb_guid": re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"),
+    "go_build": re.compile(r"[0-9a-f]{64}\Z"),
+    "merchant_id": re.compile(r"(?:mch_id|sub_mch_id|alipay_pid)=[0-9]{8,16}\Z"),
+    "ios_udid_set": re.compile(r"[0-9a-f]{64}\Z"),
+}
+_PLATFORM_WEAK_REASONS = frozenset({"authenticode_unverified", "rd11_public_scaffold", "sideload_host"})
+#: 可被签名平台 / 支付聚合方 / 公开发布件复用、须过广域降档的 kind；其余 signing kind 与
+#: Android 证书同口径，作主体关联判据（relatedness），不降档。
+_DEMOTABLE_PLATFORM_KINDS = frozenset(
+    {"apple_enterprise_team_id", "pdb_guid", "go_build", "merchant_id", "ios_udid_set"}
+)
+_MAX_PLATFORM_ANCHORS = 64
+_MAX_PASSIVE_JA4 = 16
 #: ★单个锚允许展开成两两候选的最大共享样本数：一个锚被 k 个样本共享要物化 C(k,2) 对
 #: （k=200 → 19,900 对；k=1000 → 约 50 万对），而「几百个样本共享同一个值」的锚本身
 #: 对「哪两个样本该优先并案」几乎没有区分力。超限的锚不展开，但按 weak-anchor 的
@@ -96,6 +128,11 @@ _BUILD_STEP_WEIGHT = 5
 _BUILD_MAX_WEIGHT = 35
 _IOC_WEIGHTS = {"url": 12, "domain": 8, "public_ip": 5, "other": 4}
 _IOC_MAX_WEIGHT = 20
+_BUILD_IDENTITY_WEIGHT = 45
+_PAYMENT_WEIGHT = 45
+_DEVICE_WEIGHT = 45
+_TLS_FINGERPRINT_WEIGHT = 4
+_TLS_FINGERPRINT_MAX_WEIGHT = 8
 _NO_STRONG_SINGLE_CAP = 39
 _NO_STRONG_MULTI_CAP = 59
 _SINGLE_STRONG_CAP = 69
@@ -151,6 +188,22 @@ _POLICY_DESCRIPTOR = {
         "build_max": _BUILD_MAX_WEIGHT,
         "ioc": _IOC_WEIGHTS,
         "ioc_max": _IOC_MAX_WEIGHT,
+        "build_identity": _BUILD_IDENTITY_WEIGHT,
+        "payment": _PAYMENT_WEIGHT,
+        "device": _DEVICE_WEIGHT,
+        "tls_fingerprint": _TLS_FINGERPRINT_WEIGHT,
+        "tls_fingerprint_max": _TLS_FINGERPRINT_MAX_WEIGHT,
+    },
+    "platform_anchors": {
+        "families": _PLATFORM_ANCHOR_FAMILIES,
+        "weak_reasons": tuple(sorted(_PLATFORM_WEAK_REASONS)),
+        "signing_weak_reasons": (_DEBUG_CERT_FINDING, "rd11_public_scaffold", "authenticode_unverified"),
+        "ioc_echo_of_platform_anchor_excluded": True,
+        "all_broad_strong_families_count_as_one": True,
+        "platform_anchor_from_shared_native_excluded": True,
+        "demotable_kinds": tuple(sorted(_DEMOTABLE_PLATFORM_KINDS)),
+        "tls_fingerprint_common_sample_threshold": JA4_COMMON_SAMPLE_THRESHOLD,
+        "tls_fingerprint_unlocks_caps": False,
     },
     "caps": {
         "no_strong_single": _NO_STRONG_SINGLE_CAP,
@@ -167,7 +220,7 @@ _POLICY_DESCRIPTOR = {
         "min_unrelated_groups": _BROAD_ANCHOR_MIN_UNRELATED_GROUPS,
         "min_case_span": _BROAD_ANCHOR_MIN_CASE_SPAN,
         "relatedness_anchor_families": ("signing", "remote_config"),
-        "demotable_anchor_families": ("native", "build"),
+        "demotable_anchor_families": ("native", "build", "build_identity", "payment", "device"),
     },
     "contracts": {
         "coverage_states": (
@@ -259,6 +312,15 @@ class SampleFeatures:
     native_structure_invalid: bool = False
     native_original_contradictions: tuple[tuple[str, RevisionProvenance], ...] = ()
     native_exact_inventory_truncated: bool = False
+    #: 跨平台主体锚 ``(kind, value)``（见 :data:`_PLATFORM_ANCHOR_FAMILIES`）。
+    platform_anchors: tuple[tuple[str, str], ...] = ()
+    #: ``weak_sign`` 里非调试证书的降档原因 ``(sha256, reason)``（RD11 公共脚手架）。
+    weak_sign_reasons: tuple[tuple[str, str], ...] = ()
+    #: 只作排除证据的跨平台锚 ``(kind, value, reason)``：未验签、RD11 公共脚手架、白加黑宿主。
+    weak_platform: tuple[tuple[str, str, str], ...] = ()
+    passive_ja4: tuple[str, ...] = ()
+    #: 派生出平台锚的原生库字节 ``(kind, value, native_sha256)``：同一份共享 ``.so`` 不得既计 native 又计 build_identity。
+    platform_sources: tuple[tuple[str, str, str], ...] = ()
 
 
     def coverage_dict(self) -> dict[str, str]:
@@ -1122,6 +1184,9 @@ def collapse_manifest_entries(
         surfaces: set[str] = set()
         signs: set[str] = set()
         debug_signs: set[str] = set()
+        scaffold_signs: set[str] = set()
+        unverified_signs: set[str] = set()
+        authenticode_signs: set[str] = set()
         native_names: dict[str, set[str]] = {}
         reported_unpacked_native: set[str] = set()
         original_contradictions: set[tuple[str, RevisionProvenance]] = set()
@@ -1151,6 +1216,10 @@ def collapse_manifest_entries(
         config_urls: set[str] = set()
         builds: set[str] = set()
         iocs: set[tuple[str, str]] = set()
+        platform: set[tuple[str, str]] = set()
+        platform_sources: set[tuple[str, str, str]] = set()
+        weak_platform: dict[tuple[str, str], str] = {}
+        ja4: set[str] = set()
         anchor_sources: dict[
             tuple[str, str, str], set[RevisionProvenance]
         ] = {}
@@ -1216,6 +1285,10 @@ def collapse_manifest_entries(
                         ).add(revision)
                         if debug_cert_flagged:
                             debug_signs.add(normalized_sign)
+                        elif row.get("sign_authenticode_unverified") is True:
+                            unverified_signs.add(normalized_sign)
+                        elif row.get("sign_public_scaffold") is True:
+                            scaffold_signs.add(normalized_sign)
                         states["sign_sha256"]["observed"] = True
                     elif _clean_text(raw_sign) is not None:
                         states["sign_sha256"]["invalid"] = True
@@ -1323,6 +1396,33 @@ def collapse_manifest_entries(
                         states["build_environments"]["invalid"] = True
             elif raw_builds is not None:
                 states["build_environments"]["invalid"] = True
+
+            raw_platform = row.get("platform_anchors")
+            for item in raw_platform[:_MAX_PLATFORM_ANCHORS] if isinstance(raw_platform, list) else ():
+                if not isinstance(item, dict):
+                    continue
+                kind, value = item.get("kind"), item.get("value")
+                if not isinstance(kind, str) or not isinstance(value, str):
+                    continue
+                pattern = _PLATFORM_VALUE_RES.get(kind)
+                if pattern is None or not pattern.fullmatch(value):
+                    continue
+                if kind == "authenticode_signer":
+                    authenticode_signs.add(value)
+                source = item.get("source_sha256")
+                if isinstance(source, str) and _REAL_SAMPLE_RE.fullmatch(source):
+                    platform_sources.add((kind, value, source))
+                reason = item.get("weak_reason")
+                if reason is None:
+                    platform.add((kind, value))
+                    anchor_sources.setdefault((_PLATFORM_ANCHOR_FAMILIES[kind], kind, value), set()).add(revision)
+                elif reason in _PLATFORM_WEAK_REASONS:
+                    weak_platform.setdefault((kind, value), str(reason))
+            raw_ja4 = row.get("passive_ja4")
+            for fp in raw_ja4[:_MAX_PASSIVE_JA4] if isinstance(raw_ja4, list) else ():
+                if isinstance(fp, str) and _JA4_CANONICAL_RE.fullmatch(fp):
+                    ja4.add(fp)
+                    anchor_sources.setdefault(("tls_fingerprint", "passive_ja4", fp), set()).add(revision)
 
             scope_indexed = row.get("case_ioc_scope_indexed") is True
             raw_configs = row.get("remote_config_objects")
@@ -1493,6 +1593,10 @@ def collapse_manifest_entries(
             )
             for (family, kind, value), source_revisions in sorted(anchor_sources.items())
         )
+        sign_reasons = {
+            **{sha: "rd11_public_scaffold" for sha in scaffold_signs},
+            **{sha: "authenticode_unverified" for sha in unverified_signs},
+        }
         collapsed.append(
             SampleFeatures(
                 sample_sha256=sample,
@@ -1502,14 +1606,22 @@ def collapse_manifest_entries(
                 evidence_surfaces=tuple(sorted(surfaces)),
                 ownership_unresolved=ownership_unresolved,
                 non_authoritative_input=non_authoritative_input,
-                sign_sha256=tuple(sorted(signs - debug_signs)),
-                weak_sign=tuple(sorted(debug_signs)),
+                sign_sha256=tuple(sorted(signs - debug_signs - scaffold_signs - unverified_signs - authenticode_signs)),
+                weak_sign=tuple(sorted((debug_signs | scaffold_signs | unverified_signs) - authenticode_signs)),
+                weak_sign_reasons=tuple(sorted(
+                    (sha, reason) for sha, reason in sign_reasons.items()
+                    if sha not in debug_signs and sha not in authenticode_signs
+                )),
                 native_sha256=tuple(sorted(strong_native)),
                 weak_native=tuple(sorted(weak_native.items())),
                 config_sha256=tuple(sorted(config_shas)),
                 config_urls=tuple(sorted(config_urls)),
                 build_environments=tuple(sorted(builds)),
                 key_iocs=tuple(sorted(iocs)),
+                platform_anchors=tuple(sorted(platform - weak_platform.keys())),
+                weak_platform=tuple(sorted((kind, value, reason) for (kind, value), reason in weak_platform.items())),
+                passive_ja4=tuple(sorted(ja4)),
+                platform_sources=tuple(sorted(platform_sources)),
                 coverage=coverage,
                 invalid_fields=invalid,
                 anchor_provenance=provenance,
@@ -1582,6 +1694,7 @@ def _candidate_pairs(
             *(("native_struct_sha256", value) for value in sample.native_struct_sha256
               if not disable_native_structure),
             *(("sign_sha256", value) for value in sample.sign_sha256),
+            *((f"platform:{kind}", value) for kind, value in sample.platform_anchors),
             *(("build_environment", value) for value in sample.build_environments),
         )
         for anchor in anchors:
@@ -1707,6 +1820,9 @@ def _broad_shared_anchors(
             index.setdefault(("native_struct", value), set()).add(sample.sample_sha256)
         for value in sample.build_environments:
             index.setdefault(("build", value), set()).add(sample.sample_sha256)
+        for kind, value in sample.platform_anchors:
+            if kind in _DEMOTABLE_PLATFORM_KINDS:
+                index.setdefault((f"platform:{kind}", value), set()).add(sample.sample_sha256)
 
     by_id = {sample.sample_sha256: sample for sample in samples}
     subject_keys: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
@@ -1715,7 +1831,10 @@ def _broad_shared_anchors(
             if sample_id not in subject_keys:
                 sample = by_id[sample_id]
                 subject_keys[sample_id] = (
-                    frozenset(sample.sign_sha256),
+                    frozenset(sample.sign_sha256).union(
+                        value for kind, value in sample.platform_anchors
+                        if _PLATFORM_ANCHOR_FAMILIES[kind] == "signing" and kind not in _DEMOTABLE_PLATFORM_KINDS
+                    ),
                     frozenset(sample.config_sha256).union(sample.config_urls),
                 )
 
@@ -1849,6 +1968,7 @@ def _score_pair(
     hold_out_exact_weight: bool = False,
     review_only_pair: bool = False,
     disputed_exact_digests: frozenset[str] = frozenset(),
+    common_ja4: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     # broad_anchors 缺省为空映射＝没有任何锚被判广域（单测直调时的中性行为）；
     # 真入口 rank_link_candidates 恒传语料级 _broad_shared_anchors 结果。
@@ -1964,12 +2084,29 @@ def _score_pair(
         raw_score += weight
 
     signs = _intersection(left.sign_sha256, right.sign_sha256)
-    if signs:
+    platform_matches: dict[str, list[tuple[str, str]]] = {}
+    def _native_source_digests(sample: SampleFeatures) -> set[str]:
+        return (
+            set(sample.native_sha256)
+            | set(dict(sample.weak_native))
+            | {src for _kind, _val, src in sample.platform_sources}
+        )
+
+    shared_native_bytes = _native_source_digests(left) & _native_source_digests(right)
+    source_echo: list[tuple[str, str]] = []
+    for kind, value in sorted(set(left.platform_anchors).intersection(right.platform_anchors)):
+        sources = {src for k, v, src in (*left.platform_sources, *right.platform_sources) if (k, v) == (kind, value)}
+        if sources & shared_native_bytes:
+            source_echo.append((kind, value))
+            continue
+        platform_matches.setdefault(_PLATFORM_ANCHOR_FAMILIES[kind], []).append((kind, value))
+    signing_matches = [("certificate_sha256", value) for value in signs] + platform_matches.get("signing", [])
+    if signing_matches:
         supports.append(
             _support(
                 family="signing",
                 strength="strong",
-                matches=[("certificate_sha256", value) for value in signs],
+                matches=signing_matches,
                 weight=_SIGNING_WEIGHT,
                 left=left,
                 right=right,
@@ -1978,6 +2115,23 @@ def _score_pair(
         strong_families.add("signing")
         support_families.add("signing")
         raw_score += _SIGNING_WEIGHT
+    for family, weight in (
+        ("build_identity", _BUILD_IDENTITY_WEIGHT), ("payment", _PAYMENT_WEIGHT), ("device", _DEVICE_WEIGHT),
+    ):
+        if platform_matches.get(family):
+            supports.append(
+                _support(
+                    family=family,
+                    strength="strong",
+                    matches=platform_matches[family],
+                    weight=weight,
+                    left=left,
+                    right=right,
+                )
+            )
+            strong_families.add(family)
+            support_families.add(family)
+            raw_score += weight
 
     builds = _intersection(left.build_environments, right.build_environments)
     if builds:
@@ -2003,7 +2157,9 @@ def _score_pair(
     #   （既 +12 又把 single_strong_family 封顶 69→89 解锁）。只剔除本对已计分的值：
     #   未被 config 家族命中的 IOC 照常参与（fail-closed 不吞正证据），剔除的登记进
     #   excluded_evidence（标注而非删除）。
-    config_credited = set(config_sha).union(config_url)
+    config_credited = set(config_sha).union(config_url).union(
+        value for matches in platform_matches.values() for _kind, value in matches
+    )
     left_iocs = set(left.key_iocs)
     shared_iocs_all = sorted(left_iocs.intersection(right.key_iocs))
     echoed_iocs = [(kind, value) for kind, value in shared_iocs_all if value in config_credited]
@@ -2023,6 +2179,22 @@ def _score_pair(
         support_families.add("ioc")
         raw_score += weight
 
+    shared_ja4 = sorted(set(left.passive_ja4).intersection(right.passive_ja4))
+    rare_ja4 = [value for value in shared_ja4 if value not in common_ja4]
+    if rare_ja4:
+        weight = min(_TLS_FINGERPRINT_MAX_WEIGHT, _TLS_FINGERPRINT_WEIGHT * len(rare_ja4))
+        supplemental_supports.append(
+            _support(
+                family="tls_fingerprint",
+                strength="weak",
+                matches=[("passive_ja4", value) for value in rare_ja4],
+                weight=weight,
+                left=left,
+                right=right,
+            )
+        )
+        raw_score += weight
+
     # ★广域共享锚判定（复核优先级层）：本对匹配的 native/build 锚是否全为
     #   「跨案在互不相关样本群间流转」的广域件（见 _broad_shared_anchors）。
     native_all_broad = bool(native) and all(
@@ -2035,6 +2207,17 @@ def _score_pair(
         ("build", value) in broad_anchors for value in builds
     )
 
+    family_all_broad = {
+        "native": native_all_broad,
+        **{
+            family: not (family == "signing" and signs) and all(
+                kind in _DEMOTABLE_PLATFORM_KINDS and (f"platform:{kind}", value) in broad_anchors
+                for kind, value in matches
+            )
+            for family, matches in platform_matches.items()
+        },
+    }
+    all_strong_broad = bool(strong_families) and all(family_all_broad.get(family, False) for family in strong_families)
     caps: list[dict[str, Any]] = []
     medium_families = support_families - strong_families
     if not strong_families:
@@ -2046,7 +2229,7 @@ def _score_pair(
                 "reason": "缺少配置内容、非公共 native 或签名等强锚",
             }
         )
-    elif len(strong_families) == 1:
+    elif len(strong_families) == 1 or all_strong_broad:
         # ★佐证必须自身不是广域件：build/struct_sha256 匹配全为广域共享件时，
         #   不构成独立佐证，不解锁 69→89。
         corroborating_medium = set(medium_families)
@@ -2067,9 +2250,7 @@ def _score_pair(
     #      弱结构哈希（native_struct）不得单独抬起既有 49 封顶。
     #   2. 无强家族、仅靠结构哈希（及可选广域 build）支撑且结构哈希全为广域件时，同样 49 封顶。
     #   证据与权重不动（标注而非删除），分布事实随 cap 输出供复核者反驳。
-    broad_native_only = (
-        strong_families == {"native"} and native_all_broad
-    ) or (
+    broad_native_only = all_strong_broad or (
         not strong_families and bool(native_struct) and native_struct_all_broad
     )
     if (
@@ -2104,6 +2285,11 @@ def _score_pair(
                 **broad_anchors[("build", value)],
             }
             for value in builds
+        )
+        broad_details.extend(
+            {"family": family, "kind": kind, "value": value, **broad_anchors[(f"platform:{kind}", value)]}
+            for family, matches in sorted(platform_matches.items())
+            for kind, value in matches
         )
         caps.append(
             {
@@ -2214,13 +2400,14 @@ def _score_pair(
     #   dynamic/correlate 拒用 debug 证书归一匹配一致。
     left_all_signs = set(left.sign_sha256).union(left.weak_sign)
     right_all_signs = set(right.sign_sha256).union(right.weak_sign)
+    sign_reasons = {**dict(left.weak_sign_reasons), **dict(right.weak_sign_reasons)}
     excluded.extend(
         {
             "family": "signing",
             "kind": "certificate_sha256",
             "value": value,
             "weight": 0,
-            "reason": _DEBUG_CERT_FINDING,
+            "reason": sign_reasons.get(value, _DEBUG_CERT_FINDING),
         }
         for value in sorted(left_all_signs.intersection(right_all_signs) - set(signs))
     )
@@ -2230,9 +2417,34 @@ def _score_pair(
             "kind": kind,
             "value": value,
             "weight": 0,
-            "reason": "remote-config-echo",
+            "reason": "remote-config-echo" if value in set(config_sha).union(config_url) else "platform-anchor-echo",
         }
         for kind, value in echoed_iocs
+    )
+    excluded.extend(
+        {"family": _PLATFORM_ANCHOR_FAMILIES[kind], "kind": kind, "value": value, "weight": 0,
+         "reason": "shared-native-component"}
+        for kind, value in source_echo
+    )
+    weak_platform_left = {(kind, value): reason for kind, value, reason in left.weak_platform}
+    weak_platform_right = {(kind, value): reason for kind, value, reason in right.weak_platform}
+    shared_platform = set(left.platform_anchors).intersection(right.platform_anchors) | set(source_echo)
+    for kind, value in sorted(
+        (set(left.platform_anchors) | weak_platform_left.keys())
+        & (set(right.platform_anchors) | weak_platform_right.keys())
+        - shared_platform
+    ):
+        excluded.append({
+            "family": _PLATFORM_ANCHOR_FAMILIES[kind],
+            "kind": kind,
+            "value": value,
+            "weight": 0,
+            "reason": weak_platform_left.get((kind, value)) or weak_platform_right[(kind, value)],
+        })
+    excluded.extend(
+        {"family": "tls_fingerprint", "kind": "passive_ja4", "value": value, "weight": 0,
+         "reason": "common-tls-stack"}
+        for value in shared_ja4 if value in common_ja4
     )
     excluded.sort(key=lambda row: (_FAMILY_ORDER[row["family"]], row["kind"], row["value"]))
 
@@ -2367,6 +2579,10 @@ def rank_link_candidates(
         corpus_veto=corpus_veto,
     )
     broad_anchors = _broad_shared_anchors(samples, native_measurements)
+    ja4_prevalence = Counter(
+        value for sample in samples if not sample.synthetic_identity for value in sample.passive_ja4
+    )
+    common_ja4 = frozenset(value for value, count in ja4_prevalence.items() if count > JA4_COMMON_SAMPLE_THRESHOLD)
     candidates: list[dict[str, Any]] = []
     scoring_work_remaining = _MAX_STRUCTURAL_SCORE_WORK
     exact_scoring_remaining = _MAX_EXACT_NATIVE_SCORE_WORK
@@ -2426,6 +2642,7 @@ def rank_link_candidates(
             hold_out_exact_weight=envelopes_truncated or exact_prevalence_incomplete,
             review_only_pair=review_only,
             disputed_exact_digests=(disputes_left | disputes_right) if within_exact_budget else frozenset(),
+            common_ja4=common_ja4,
         )
         if ((not requires_structure and (assess_exact or (within_exact_budget and candidate["excluded_evidence"])))
                 or candidate["supporting_evidence"]):

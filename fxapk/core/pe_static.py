@@ -23,7 +23,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Callable
 
-from fxapk.core import cms_pkcs7
+from fxapk.core import authenticode, cms_pkcs7, gobuildinfo
 from fxapk.core.models import CertInfo
 
 logger = logging.getLogger(__name__)
@@ -178,6 +178,11 @@ class PeParseResult:
     manifest_xml: str = ""
     is_signed: bool = False
     authenticode_status: str = "unsigned"
+    #: ``verified`` only when the leaf key's signature over this image checks out (see
+    #: :mod:`fxapk.core.authenticode`); otherwise ``unverified:<reason>``; empty when unsigned.
+    authenticode_verification: str = ""
+    #: Leaf certificate SHA-256 whose signature was verified (empty unless ``verified``).
+    authenticode_verified_signer_sha256: str = ""
     certificates: list[CertInfo] = field(default_factory=list[CertInfo])
     cert_details: list[cms_pkcs7.ParsedCertDetail] = field(
         default_factory=list[cms_pkcs7.ParsedCertDetail]
@@ -192,6 +197,8 @@ class PeParseResult:
     dotnet_user_strings_count: int = 0
     is_go: bool = False
     go_version: str = ""
+    #: :func:`fxapk.core.gobuildinfo.build_identity_sha256` of the embedded buildinfo (Go only).
+    go_build_sha256: str = ""
     is_rust: bool = False
     strings: list[PeString] = field(default_factory=list[PeString])
     warnings: list[str] = field(default_factory=list[str])
@@ -238,6 +245,8 @@ class _Pe:
         self.header_end = 0
         self.max_sec_end = 0
         self.security: tuple[int, int] | None = None
+        self.checksum_offset = 0
+        self.cert_dir_offset = 0
         self.security_overlaps_section = False
         self.valid_cert_spans: list[tuple[int, int]] = []
         self.excluded_string_spans: list[tuple[int, int]] = []
@@ -392,6 +401,7 @@ def _parse_headers(pe: _Pe) -> bool:
     )[0]
     (result.size_of_image, pe.size_of_headers, result.checksum, result.subsystem,
      result.dll_characteristics) = struct.unpack_from("<IIIHH", buf, opt + 56)
+    pe.checksum_offset = opt + 64
     result.subsystem_name = _SUBSYSTEMS.get(result.subsystem, f"0x{result.subsystem:x}")
     nrva = struct.unpack_from("<I", buf, opt + dd_off - 4)[0]
     if nrva > 16:
@@ -404,6 +414,8 @@ def _parse_headers(pe: _Pe) -> bool:
     pe.dirs = [
         struct.unpack_from("<II", buf, opt + dd_off + 8 * i) for i in range(nrva)
     ] + [(0, 0)] * (16 - nrva)
+    if nrva > _DIR_SECURITY:
+        pe.cert_dir_offset = opt + dd_off + 8 * _DIR_SECURITY
     sec_tab = opt + size_opt
     header_end = sec_tab + 40 * nsec
     if header_end > n:
@@ -961,6 +973,19 @@ def _valid_spc_indirect_data(encap: bytes | None) -> bool:
         return False
 
 
+def _verify_authenticode(pe: _Pe, cms: cms_pkcs7.CmsParseResult) -> str:
+    if pe.security is None or not pe.cert_dir_offset or pe.security_overlaps_section:
+        return "unverified:layout_unsupported"
+    layout = authenticode.ImageLayout(
+        checksum_offset=pe.checksum_offset,
+        cert_dir_offset=pe.cert_dir_offset,
+        size_of_headers=pe.size_of_headers,
+        sections=[(s.raw_offset, s.raw_size) for s in pe.sections],
+        security=pe.security,
+    )
+    return authenticode.verify(pe.buf, layout, cms)
+
+
 def _parse_authenticode(pe: _Pe) -> None:
     if pe.security is None:
         return
@@ -968,6 +993,7 @@ def _parse_authenticode(pe: _Pe) -> None:
     lo, hi = pe.security
     pos, count = lo, 0
     saw_pkcs7 = valid = invalid = missing_signer_cert = unexamined = False
+    verifications: list[tuple[str, str]] = []
     seen = {d.sha256 for d in result.cert_details}
     seen_chain = {d.sha256 for d in result.cert_chain_details}
     while pos + 8 <= hi:
@@ -1014,6 +1040,10 @@ def _parse_authenticode(pe: _Pe) -> None:
                 if cms.signer_count > 0 and oid == SPC_INDIRECT_DATA_OID:
                     if cms.signer_certificates:
                         valid = True
+                        verifications.append((
+                            _verify_authenticode(pe, cms),
+                            cms.signer_cert_details[0].sha256 if len(cms.signer_cert_details) == 1 else "",
+                        ))
                         aligned_end = min(hi, pos + ((dw_len + 7) & ~7))
                         pe.valid_cert_spans.append((pos, aligned_end))
                     else:
@@ -1047,6 +1077,14 @@ def _parse_authenticode(pe: _Pe) -> None:
         result.authenticode_status = "cms_signer_cert_missing"
     elif saw_pkcs7:
         result.authenticode_status = "cms_signerless"
+    if valid:
+        if invalid or unexamined or count != 1 or len(verifications) != 1 or pos < hi:
+            result.authenticode_verification = "unverified:multiple_or_invalid_entries"
+        else:
+            status, signer = verifications[0]
+            result.authenticode_verification = status
+            if status == authenticode.VERIFIED and signer:
+                result.authenticode_verified_signer_sha256 = signer
 
 
 # --- strings sink -------------------------------------------------------------------------------
@@ -1350,6 +1388,9 @@ def _detect_toolchains(pe: _Pe) -> None:
                 result.is_go = True
         if not result.is_rust and any(pe.buf.find(m, lo, hi) >= 0 for m in _RUST_MARKERS):
             result.is_rust = True
+    if result.is_go:
+        info = gobuildinfo.parse_go_buildinfo(pe.buf)
+        result.go_build_sha256 = (gobuildinfo.build_identity_sha256(info) or "") if info is not None else ""
 
 
 # --- section strings ----------------------------------------------------------------------------
