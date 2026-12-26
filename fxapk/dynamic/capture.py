@@ -28,6 +28,7 @@ from __future__ import annotations
 import copy
 import inspect
 import hashlib
+import functools
 import ipaddress
 import json
 import uuid
@@ -3339,8 +3340,11 @@ def _as_nonneg_int(value: object) -> int:
 
 def _canon_local_ip(raw: object) -> str:
     """规范化本地 IP（剥除 %zone、将 IPv4-mapped IPv6 还原为 IPv4）；无效返回空串。"""
-    if not isinstance(raw, str):
-        return ""
+    return _canon_local_ip_text(raw) if isinstance(raw, str) else ""
+
+
+@functools.lru_cache(maxsize=4096)
+def _canon_local_ip_text(raw: str) -> str:
     text = raw.split("%", 1)[0].strip()
     if not text:
         return ""

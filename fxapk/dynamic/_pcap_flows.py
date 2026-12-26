@@ -111,9 +111,18 @@ def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
         if last_ts > w[1]:
             w[1] = last_ts
 
+    ip_public = _facade()._ip_public
+    public: dict[str, bool] = {}
+
+    def _pub(ip: str) -> bool:
+        hit = public.get(ip)
+        if hit is None:
+            hit = public[ip] = ip_public(ip)
+        return hit
+
     for f in summary.flows:
-        dst_pub = _facade()._ip_public(f.dst_ip)
-        src_pub = _facade()._ip_public(f.src_ip)
+        dst_pub = _pub(f.dst_ip)
+        src_pub = _pub(f.src_ip)
         if dst_pub and not src_pub:
             remote_is_dst = True  # 本机(私)→远端(公)：出站
         elif src_pub and not dst_pub:

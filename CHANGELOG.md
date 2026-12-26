@@ -7,7 +7,7 @@
 
 ### DEX 静态字符串反混淆覆盖
 - 单方法扫描改为线性开销（回边处寄存器引用检查不再随已污染数组数增长），内联 XOR 默认路径可在 250ms 预算内完整还原 64 组候选；单方法默认上限由 512 提到 65536 代码单元，不含可还原指令形态的方法先行跳过。
-- 超长方法、墙钟截断、方法数/条数/候选上限、不可读或格式不支持的 DEX 与反混淆内部异常均按原因计数写入 `meta.dex_decode_visibility.deobf_coverage_gaps`（另含 `deobf_largest_skipped_code_units` 与按尝试/完成/跳过/中途中断/未到达分列的方法数），DEX 可见性降为 `partial` 并逐项列出；多种 DEX 覆盖缺口同时存在时按优先级定档、判定依据与报告逐项列出全部缺口；此前超长方法会被静默跳过且不置预算标记。
+- 超长方法、墙钟截断、方法数/条数/候选上限、不可读或格式不支持的 DEX 与反混淆内部异常均按原因计数写入 `meta.dex_decode_visibility.deobf_coverage_gaps`（另含 `deobf_largest_skipped_code_units` 与按尝试/完成/跳过/中途中断/资源截断/未到达分列的方法数；因候选数、还原条数或数组跟踪上限丢弃部分结果的方法计为资源截断，不计为完成），DEX 可见性降为 `partial` 并逐项列出；多种 DEX 覆盖缺口同时存在时按优先级定档、判定依据与报告逐项列出全部缺口；此前超长方法会被静默跳过且不置预算标记。
 
 ### 三端同源强锚聚类（C4e）
 - Authenticode 本地验签（`pe_static.authenticode_verification`）：叶子证书签名、`messageDigest` 与 PE 映像摘要逐项核对；嫁接证书判 `unverified:image_digest_mismatch`。

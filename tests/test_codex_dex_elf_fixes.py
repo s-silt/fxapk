@@ -974,29 +974,81 @@ def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pyt
     assert dex_string_deobf._cfg_info(tuple(w), 10.5) is None
     assert cfg_calls["n"] == 2
 
-    # Full call chain: the clock expires only once deobfuscate_dex_bytes has really entered _cfg_info
-    # for the dense method, so the deadline fires inside the CFG analysis, not before it.
-    expired = {"on": False}
-    cfg_results: list[object] = []
-    real_cfg_info = dex_string_deobf._cfg_info
+    # Full call chain: method "a" recovers a string first; the dense method's CFG analysis then
+    # processes 64 of its instructions before the clock, read again inside _cfg_info, has expired.
+    secret = "https://dense.example.test/kept"
+    plain = secret.encode("utf-8")
+    key = bytes((i * 13 + 7) & 0xFF for i in range(len(plain)))
+    enc = _xor_bytes(plain, key)
+    b2 = _MiniDexBuilder()
+    cls2 = "Lcom/example/obf/DenseAfter;"
+    spec2 = _ClassSpec(desc=cls2, methods=[_MethodSpec(cls2, name, (), "V", 0x0009, 8, 0, 0) for name in ("a", "m")])
+    b2.add_type("[B")
+    b2.add_class(spec2)
+    _s2, t_idx2, _p2, _f2, _m2 = b2.finalize_indices()
+    bt = t_idx2["[B"]
+    wa = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+    fp0 = len(wa)
+    wa.extend([*_op_fill_array_data(0, 0), *_op_new_array(4, 1, bt)])
+    fp1 = len(wa)
+    wa.extend([*_op_fill_array_data(4, 0), *_op_new_array(6, 1, bt), _op_const4(2, 0)])
+    lpc = len(wa)
+    wa.extend([*_op_aget_byte(3, 0, 2), *_op_aget_byte(5, 4, 2), *_op_xor_int(3, 5, 3), *_op_aput_byte(3, 6, 2), *_op_add_lit8(2, 2, 1)])
+    wa.extend(_op_if_lt(2, 1, lpc - len(wa)))
+    wa.append(0x000E)
+    _append_fill_payload(wa, fp0, 0, enc)
+    _append_fill_payload(wa, fp1, 4, key)
+    spec2.methods[0].words = wa
+    spec2.methods[1].words = w
+    raw2 = b2.build()
 
-    def cfg_then_expire(words: tuple[int, ...], dl: float) -> object:
-        expired["on"] = True
-        out = real_cfg_info(words, dl)
-        cfg_results.append(out)
+    dense = tuple(w)
+    real_cfg_info, real_step_w = dex_string_deobf._cfg_info, dex_string_deobf._step_w
+    n_instr, pc = 0, 0
+    while pc < len(dense):
+        pc, n_instr = pc + real_step_w(dense, pc), n_instr + 1
+    st = {"in_dense": False, "reads": 0, "steps": 0, "expired": False}
+    cfg_results: list[object] = []
+
+    def clock() -> float:
+        if st["in_dense"]:
+            st["reads"] += 1
+            st["expired"] = st["expired"] or st["reads"] >= 2
+        return 20.0 if st["expired"] else 10.0
+
+    def step_spy(words: tuple[int, ...], at: int) -> int:
+        if st["in_dense"]:
+            st["steps"] += 1
+        return real_step_w(words, at)
+
+    def cfg_spy(words: tuple[int, ...], dl: float) -> object:
+        st["in_dense"] = words == dense
+        try:
+            out = real_cfg_info(words, dl)
+        finally:
+            st["in_dense"] = False
+        if words == dense:
+            cfg_results.append(out)
         return out
 
-    monkeypatch.setattr(dex_string_deobf.time, "monotonic", lambda: 20.0 if expired["on"] else 10.0)
-    monkeypatch.setattr(dex_string_deobf, "_cfg_info", cfg_then_expire)
+    monkeypatch.setattr(dex_string_deobf, "_now", clock)
+    monkeypatch.setattr(dex_string_deobf, "_step_w", step_spy)
+    monkeypatch.setattr(dex_string_deobf, "_cfg_info", cfg_spy)
     budget2 = DeobfBudget(max_wall_sec=0.5)
-    recs2, stats2 = deobfuscate_dex_bytes(raw, budget=budget2)
+    recs2, stats2 = deobfuscate_dex_bytes(raw2, budget=budget2)
     assert cfg_results == [None]
-    assert recs2 == ()
+    # First clock read at instruction 0 passed, the second (after 64 decoded instructions) expired.
+    assert (st["reads"], st["steps"] - 1, n_instr) == (2, 64, 254)
+    assert [r.value for r in recs2] == [secret]
+    assert stats2["recovered_count"] == 1
     assert stats2["budget_exhausted"] is True
     assert budget2.budget_exhausted is True
     assert stats2["coverage_gaps"] == {"methods": {"wall_clock": 1}, "budget": {"wall_clock": 1}}
     assert budget2.gaps == stats2["coverage_gaps"]
-    assert [stats2[k] for k in dex_string_deobf.METHOD_COUNT_KEYS] == [1, 0, 0, 1, 0]
+    assert {k: stats2[k] for k in dex_string_deobf.METHOD_COUNT_KEYS} == {
+        "methods_attempted": 2, "methods_completed": 1, "methods_skipped": 0,
+        "methods_interrupted": 1, "methods_truncated": 0, "methods_not_reached": 0,
+    }
 
 
 def test_rereview_4_deobf_budget_preserves_stronger_dex_visibility() -> None:
