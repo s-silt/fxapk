@@ -291,12 +291,28 @@ def test_extra_dex_paths_fed_to_jadx(monkeypatch, tmp_path) -> None:
     dex_paths = _dump_dex(tmp_path, ["classes.dex", "classes02.dex"])
     ctx = FakeContext(apk_path=str(apk), extra_dex_paths=dex_paths)
 
-    calls = _patch_run_owned(monkeypatch, _writes("class A {}"))
+    staged_payloads: list[tuple[str, bytes]] = []
+    writer = _writes("class A {}")
+
+    def _handler(cmd):  # noqa: ANN001
+        d_idx = cmd.index("-d")
+        for arg in cmd[d_idx + 2 :]:
+            p = Path(arg)
+            staged_payloads.append((p.name, p.read_bytes()))
+        return writer(cmd)
+
+    calls = _patch_run_owned(monkeypatch, _handler)
     JadxAnalyzer().analyze(ctx)
 
     cmd = calls[0]["cmd"]
-    for p in dex_paths:
-        assert p in cmd, "dump DEX 未作为 jadx 输入——加固样本只会反编译出壳桩"
+    d_idx = cmd.index("-d")
+    input_args = [Path(arg) for arg in cmd[d_idx + 2 :]]
+    assert [p.name for p in input_args] == ["input.apk", "extra_000.dex", "extra_001.dex"]
+    assert all(p.parent.name == "inputs" for p in input_args)
+    assert [data for _, data in staged_payloads] == [
+        apk.read_bytes(),
+        *[Path(p).read_bytes() for p in dex_paths],
+    ]
     assert "-Pdex-input.verify-checksum=no" in cmd, "未关 checksum 校验，内存 dump DEX 会被拒载"
     # 2 个额外 dex → 超时 300 + 2*30 = 360，且作为自有 deadline 传给 run_owned
     assert calls[0]["timeout"] == jadx._TIMEOUT + 2 * jadx._TIMEOUT_PER_EXTRA_DEX
@@ -314,12 +330,20 @@ def test_extra_dex_paths_fed_to_jadx_through_snapshot(monkeypatch, tmp_path) -> 
     dex_paths = _dump_dex(tmp_path, ["classes.dex", "classes02.dex"])
     snap = build_snapshot(FakeContext(apk_path=str(apk), extra_dex_paths=dex_paths))
 
-    calls = _patch_run_owned(monkeypatch, _writes("class A {}"))
+    staged_names: list[str] = []
+    writer = _writes("class A {}")
+
+    def _handler(cmd):  # noqa: ANN001
+        d_idx = cmd.index("-d")
+        staged_names.extend(Path(arg).name for arg in cmd[d_idx + 2 :])
+        assert all(Path(arg).is_file() for arg in cmd[d_idx + 2 :])
+        return writer(cmd)
+
+    calls = _patch_run_owned(monkeypatch, _handler)
     JadxAnalyzer().analyze(snap)
 
     cmd = calls[0]["cmd"]
-    for p in dex_paths:
-        assert p in cmd, "dump DEX 未穿过快照边界喂给 jadx——并行（默认）路径静默失效"
+    assert staged_names == ["input.apk", "extra_000.dex", "extra_001.dex"]
     assert "-Pdex-input.verify-checksum=no" in cmd
 
 
@@ -336,8 +360,9 @@ def test_no_extra_dex_keeps_base_invocation(monkeypatch, tmp_path) -> None:
     assert calls[0]["timeout"] == jadx._TIMEOUT
     command = calls[0]["cmd"]
     assert command[command.index("--threads-count") + 1] == "1"
-    # 仅原 APK 一个输入（末位是 apk 路径）
-    assert calls[0]["cmd"][-1].endswith("app.apk")
+    # 仅原 APK 一个安全暂存输入（末位是 inputs/input.apk）
+    last_input = Path(calls[0]["cmd"][-1])
+    assert last_input.name == "input.apk" and last_input.parent.name == "inputs"
 
 
 def test_nonexistent_extra_dex_paths_filtered(monkeypatch, tmp_path) -> None:
@@ -384,10 +409,15 @@ def test_wipeout_with_bad_dex_triggers_filtered_retry(monkeypatch, tmp_path) -> 
 
     java = 'class A { String u = "https://rescued.example.com/x"; }'
     seen: list[list[str]] = []
+    seen_dex_bytes: list[list[bytes]] = []
+    good_bytes = Path(good).read_bytes()
+    bad_bytes = Path(bad).read_bytes()
 
     def _handler(cmd):  # noqa: ANN001
         seen.append(list(cmd))
-        out_dir = Path(cmd[cmd.index("-d") + 1])
+        d_idx = cmd.index("-d")
+        seen_dex_bytes.append([Path(arg).read_bytes() for arg in cmd[d_idx + 3 :]])
+        out_dir = Path(cmd[d_idx + 1])
         if len(seen) == 1:
             # 首跑：坏 DEX 让 jadx 载入期崩溃——非零退出、一个 .java 都没写出来。
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -398,8 +428,8 @@ def test_wipeout_with_bad_dex_triggers_filtered_retry(monkeypatch, tmp_path) -> 
     result = JadxAnalyzer().analyze(ctx)
 
     assert len(seen) == 2, "0 产出 + 坏 checksum DEX 在场必须降级重跑"
-    assert bad not in seen[1], "重跑必须剔除坏 checksum DEX——它就是拖垮首跑的元凶"
-    assert good in seen[1], "重跑必须保留好 DEX——降级是救好 DEX 的产出，不是全放弃"
+    assert seen_dex_bytes[0] == [good_bytes, bad_bytes]
+    assert seen_dex_bytes[1] == [good_bytes], "重跑必须剔除坏 checksum DEX 并仅保留好 DEX"
     # ★重跑写进全新输出目录：不复用首跑目录，杜绝首跑残留混进重跑产物的污染窗口。
     assert seen[0][seen[0].index("-d") + 1] != seen[1][seen[1].index("-d") + 1]
     # 两个目录都被受检清理收口（合并 cleanup receipt 仍 complete）。
@@ -756,7 +786,11 @@ def test_run_jadx_uses_resolved_full_path(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(jadx.tools, "resolve_jadx", lambda: ([fake_exe], {}))
     calls = _patch_run_owned(monkeypatch, lambda cmd: _owned(0))
 
-    run = JadxAnalyzer()._run_jadx("app.apk", str(tmp_path))
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    run = JadxAnalyzer()._run_jadx(str(apk), str(out_dir))
     assert run.status == "ok"
     cmd = calls[0]["cmd"]
     assert isinstance(cmd, list) and cmd[0] == fake_exe
@@ -772,7 +806,11 @@ def test_run_jadx_injects_java_home_from_addon(monkeypatch, tmp_path) -> None:
     )
     calls = _patch_run_owned(monkeypatch, lambda cmd: _owned(0))
 
-    JadxAnalyzer()._run_jadx("app.apk", str(tmp_path))
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    JadxAnalyzer()._run_jadx(str(apk), str(out_dir))
     env = calls[0]["env"]
     assert isinstance(env, dict)
     assert env.get("JAVA_HOME") == r"C:\addon\jre"
@@ -1068,3 +1106,198 @@ def test_java_scan_counts_does_not_invent_coverage(scan: object, expected: dict[
     from fxapk.core.visibility import java_scan_counts
 
     assert java_scan_counts({"jadx_receipt": {"scan": scan}}) == expected
+
+
+def test_run_jadx_stages_metachar_filename_and_cleans_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows 下含批处理元字符的样本名仅经 inputs/ 固定安全名传参，不触发命令注入。"""
+    sample = tmp_path / "sample&echo_pwn.apk"
+    sample.write_bytes(b"PK\x03\x04apk-body")
+    extra = tmp_path / "dump&echo_pwn.dex"
+    extra.write_bytes(b"dex\n035\x00dex-body")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake_bat = r"C:\tools\jadx\bin\jadx.bat"
+    monkeypatch.setattr(jadx, "_is_windows", lambda: True)
+    monkeypatch.setattr(jadx.tools, "resolve_jadx", lambda: ([fake_bat], {}))
+    observed_files: dict[str, bytes] = {}
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        d_idx = cmd.index("-d")
+        for arg in cmd[d_idx + 2 :]:
+            assert "&" not in arg and "echo_pwn" not in arg
+            p = Path(arg)
+            observed_files[p.name] = p.read_bytes()
+        return _owned(0)
+
+    calls = _patch_run_owned(monkeypatch, _handler)
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir), [str(extra)])
+    assert run.status == "ok"
+    assert len(calls) == 1
+    assert observed_files == {
+        "input.apk": b"PK\x03\x04apk-body",
+        "extra_000.dex": b"dex\n035\x00dex-body",
+    }
+    assert not (out_dir / "inputs").exists()
+
+
+@pytest.mark.parametrize("layout", ["lib_cli", "jadx_all"])
+def test_run_jadx_windows_bat_uses_direct_java_when_jar_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layout: str
+) -> None:
+    """Windows 下检测到 jadx-cli-*.jar 或 jadx-all.jar 时直调 java.exe 绕开 cmd.exe。"""
+    jadx_home = tmp_path / "jadx"
+    bat = jadx_home / "bin" / "jadx.bat"
+    bat.parent.mkdir(parents=True)
+    bat.write_text("@echo off\n", encoding="utf-8")
+    if layout == "lib_cli":
+        lib_dir = jadx_home / "lib"
+        lib_dir.mkdir()
+        cli_jar = lib_dir / "jadx-cli-1.5.0.jar"
+        dep_jar = lib_dir / "dep.jar"
+        cli_jar.write_bytes(b"PK\x03\x04")
+        dep_jar.write_bytes(b"PK\x03\x04")
+        expected_jars = {str(cli_jar), str(dep_jar)}
+    else:
+        all_jar = jadx_home / "jadx-all.jar"
+        all_jar.write_bytes(b"PK\x03\x04")
+        expected_jars = {str(all_jar)}
+    jre = tmp_path / "jre"
+    java_exe = jre / "bin" / "java.exe"
+    java_exe.parent.mkdir(parents=True)
+    java_exe.write_bytes(b"MZ")
+    sample = tmp_path / "sample&echo_pwn.apk"
+    sample.write_bytes(b"PK\x03\x04")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    monkeypatch.setattr(jadx, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        jadx.tools, "resolve_jadx", lambda: ([str(bat)], {"JAVA_HOME": str(jre)})
+    )
+    calls = _patch_run_owned(monkeypatch, lambda cmd: _owned(0))
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+    assert run.status == "ok"
+    cmd = calls[0]["cmd"]
+    assert cmd[0] == str(java_exe)
+    assert cmd[1] == "-cp"
+    assert set(cmd[2].split(";")) == expected_jars
+    assert cmd[3] == "jadx.cli.JadxCLI"
+
+
+def test_run_jadx_staging_falls_back_to_bounded_copy_without_mutating_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """硬链接跨卷失败时回退为有界流式复制，不改动源文件权限且超限时 fail-closed。"""
+    import errno
+    import stat
+
+    sample = tmp_path / "sample.apk"
+    sample.write_bytes(b"PK\x03\x04" + b"A" * 64)
+    before_mode = stat.S_IMODE(sample.stat().st_mode)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def _fail_link(_src: Any, _dst: Any) -> None:
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(jadx.os, "link", _fail_link)
+    copied_seen: list[bytes] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        copied_seen.append(Path(cmd[-1]).read_bytes())
+        return _owned(0)
+
+    _patch_run_owned(monkeypatch, _handler)
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+    assert run.status == "ok"
+    assert copied_seen == [sample.read_bytes()]
+    assert stat.S_IMODE(sample.stat().st_mode) == before_mode
+    assert not (out_dir / "inputs").exists()
+
+    monkeypatch.setattr(jadx, "_MAX_STAGED_APK_BYTES", 16)
+    called = False
+
+    def _should_not_run(cmd: list[str]) -> proctree.OwnedRun:
+        nonlocal called
+        called = True
+        return _owned(0)
+
+    _patch_run_owned(monkeypatch, _should_not_run)
+    failed = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+    assert failed.status == "failed"
+    assert called is False
+    assert not (out_dir / "inputs").exists()
+
+
+def test_run_jadx_missing_and_readonly_source_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """缺失输入应安全失败；只读源文件走独立复制，不改源属性且能干净清理。"""
+    import stat
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    invoked = False
+
+    def _run(_cmd: list[str]) -> proctree.OwnedRun:
+        nonlocal invoked
+        invoked = True
+        return _owned(0)
+
+    _patch_run_owned(monkeypatch, _run)
+    missing_run = JadxAnalyzer()._run_jadx(str(tmp_path / "missing&x.apk"), str(out_dir))
+    assert missing_run.status == "failed"
+    assert invoked is False
+    assert not (out_dir / "inputs").exists()
+
+    ro_apk = tmp_path / "readonly.apk"
+    ro_apk.write_bytes(b"PK\x03\x04readonly")
+    ro_apk.chmod(stat.S_IREAD)
+    try:
+        def _forbid_link(_src: Any, _dst: Any) -> None:
+            raise AssertionError("只读源文件不应走硬链接")
+
+        monkeypatch.setattr(jadx.os, "link", _forbid_link)
+        ro_run = JadxAnalyzer()._run_jadx(str(ro_apk), str(out_dir))
+        assert ro_run.status == "ok"
+        assert invoked is True
+        assert not (out_dir / "inputs").exists()
+        assert not (ro_apk.stat().st_mode & stat.S_IWRITE)
+    finally:
+        ro_apk.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_staging_rejection_skips_degraded_rerun_and_stale_inputs_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """暂存拒止时不得对额外 DEX 调 _dex_checksum_ok，且旧 inputs 清理失败立即中止。"""
+    import logging
+
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04")
+    big_dex = tmp_path / "big.dex"
+    big_dex.write_bytes(b"dex\n035\x00" + b"X" * 64)
+    monkeypatch.setattr(jadx, "_MAX_MATERIALIZE_DEX_BYTES", 8)
+    monkeypatch.setattr(
+        jadx,
+        "_dex_checksum_ok",
+        lambda _p: (_ for _ in ()).throw(AssertionError("暂存失败不应读取 DEX")),
+    )
+    _patch_run_owned(monkeypatch, lambda _cmd: (_ for _ in ()).throw(AssertionError("不应启动")))
+    with caplog.at_level(logging.INFO, logger=jadx.logger.name):
+        res = JadxAnalyzer().analyze(
+            FakeContext(apk_path=str(apk), extra_dex_paths=[str(big_dex), str(tmp_path / "gone.dex")])
+        )
+    assert res.meta["jadx_status"] == "failed"
+    assert any("gone.dex" in r.getMessage() for r in caplog.records)
+
+    out_dir = tmp_path / "out_stale"
+    (out_dir / "inputs").mkdir(parents=True)
+    monkeypatch.setattr(
+        jadx, "_remove_tree_checked", lambda _p: {"complete": False, "reason_codes": ["busy"]}
+    )
+    monkeypatch.setattr(jadx, "_MAX_MATERIALIZE_DEX_BYTES", 1024)
+    stale_run = JadxAnalyzer()._run_jadx(str(apk), str(out_dir))
+    assert stale_run.status == "failed"

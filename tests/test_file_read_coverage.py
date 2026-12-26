@@ -266,3 +266,161 @@ def test_merge_keeps_one_gap_and_only_allowlisted_worker_diagnostics() -> None:
         {**gap, "path": "res/b.json"},
         {**gap, "path": "res/c.json", "reason": "parser_timeout"},
     ]
+
+
+def test_parallel_analyze_eligible_merges_worker_ledger_failures_like_serial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """并行 worker 产出的 FileReadLedger 失败项须合并回父 ctx，与串行 failure_reasons 一致。"""
+    class _ProbeAnalyzer:
+        name = "ledger_merge_probe"
+
+        def analyze(self, ctx) -> AnalyzerResult:
+            ctx.read_file("assets/lazy.txt")
+            ctx.file_read_ledger.record_failure("assets/unrequested.txt", "declared_limit")
+            return AnalyzerResult(analyzer=self.name)
+
+    analyzer = _ProbeAnalyzer()
+    serial_ctx = _failing_snapshot()
+    parallel_ctx = _failing_snapshot()
+    worker_ctx = _failing_snapshot()
+
+    parallel._analyze_serial(serial_ctx, [(analyzer.name, analyzer)])
+
+    def _fake_parallel(_ctx, eligible):
+        monkeypatch.setitem(parallel._WORKER_STATE, "snapshot", worker_ctx)
+        monkeypatch.setitem(parallel._WORKER_STATE, "analyzers", dict(eligible))
+        row = parallel._worker_analyze(analyzer.name)
+        return pickle.loads(pickle.dumps([row]))
+
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_analyze_parallel", _fake_parallel)
+    par_rows, _receipts = parallel._analyze_eligible(parallel_ctx, [(analyzer.name, analyzer)])
+
+    assert parallel_ctx.file_read_ledger.failure_reasons == serial_ctx.file_read_ledger.failure_reasons
+    assert parallel_ctx.file_read_ledger.failure_reasons == {
+        "assets/failure.txt": "read_failure",
+        "assets/lazy.txt": "read_failure",
+        "assets/unrequested.txt": "declared_limit",
+    }
+    assert not hasattr(par_rows[0][1], "_worker_ledger_failures")
+
+
+def test_parallel_ledger_merge_preserves_aba_same_value_rewrite_on_reused_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ABA 回归：worker 1 复用执行 A(read_failure) 与 C(read_failure)，worker 2 执行 B(declared_limit)，
+    按顺序合并后必须保留末次写入 read_failure，与串行一致。"""
+    def _make(name: str, reason: str):
+        class _A:
+            def __init__(self) -> None:
+                self.name = name
+
+            def analyze(self, ctx) -> AnalyzerResult:
+                ctx.file_read_ledger.record_failure("assets/aba.bin", reason)
+                return AnalyzerResult(analyzer=self.name)
+
+        return _A()
+
+    analyzers = [
+        ("a", _make("a", "read_failure")),
+        ("b", _make("b", "declared_limit")),
+        ("c", _make("c", "read_failure")),
+    ]
+    serial_ctx = _failing_snapshot()
+    parallel_ctx = _failing_snapshot()
+    w1, w2 = _failing_snapshot(), _failing_snapshot()
+    parallel._analyze_serial(serial_ctx, analyzers)
+
+    def _fake_parallel(_ctx, eligible):
+        by_name = dict(eligible)
+        out = []
+        for nm, wctx in (("a", w1), ("b", w2), ("c", w1)):
+            monkeypatch.setitem(parallel._WORKER_STATE, "snapshot", wctx)
+            monkeypatch.setitem(parallel._WORKER_STATE, "analyzers", {nm: by_name[nm]})
+            out.append(pickle.loads(pickle.dumps(parallel._worker_analyze(nm))))
+        return out
+
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_analyze_parallel", _fake_parallel)
+    parallel._analyze_eligible(parallel_ctx, analyzers)
+    assert parallel_ctx.file_read_ledger.failure_reasons["assets/aba.bin"] == "read_failure"
+    assert parallel_ctx.file_read_ledger.failure_reasons == serial_ctx.file_read_ledger.failure_reasons
+
+
+def test_parallel_double_propagation_does_not_clobber_later_unrequested_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_analyze_parallel 与 _analyze_eligible 双重传播时，不得用前序 input_gaps 覆盖后序未请求写入。"""
+    class _ReqFail:
+        name = "req_fail"
+
+        def analyze(self, ctx) -> AnalyzerResult:
+            ctx.file_read_ledger.request("assets/shared.bin")
+            ctx.file_read_ledger.record_failure("assets/shared.bin", "read_failure")
+            return AnalyzerResult(analyzer=self.name)
+
+    class _UnreqOverride:
+        name = "unreq_override"
+
+        def analyze(self, ctx) -> AnalyzerResult:
+            ctx.file_read_ledger.record_failure("assets/shared.bin", "declared_limit")
+            ctx.file_read_ledger.record_failure("assets/nonstr.bin", None)
+            return AnalyzerResult(analyzer=self.name)
+
+    analyzers = [("req_fail", _ReqFail()), ("unreq_override", _UnreqOverride())]
+    serial_ctx = _failing_snapshot()
+    parallel_ctx = _failing_snapshot()
+    parallel._analyze_serial(serial_ctx, analyzers)
+
+    def _fake_parallel_with_merge(ctx, eligible):
+        out = []
+        for nm, analyzer in eligible:
+            wctx = _failing_snapshot()
+            monkeypatch.setitem(parallel._WORKER_STATE, "snapshot", wctx)
+            monkeypatch.setitem(parallel._WORKER_STATE, "analyzers", {nm: analyzer})
+            out.append(pickle.loads(pickle.dumps(parallel._worker_analyze(nm))))
+        parallel._propagate_session_cleanup_gaps(ctx, out)
+        return out
+
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_analyze_parallel", _fake_parallel_with_merge)
+    monkeypatch.setattr(
+        parallel,
+        "_analyze_serial",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected serial fallback")),
+    )
+    rows, _receipts = parallel._analyze_eligible(parallel_ctx, analyzers)
+    parallel._propagate_session_cleanup_gaps(parallel_ctx, rows)
+
+    assert parallel_ctx.file_read_ledger.failure_reasons["assets/shared.bin"] == "declared_limit"
+    assert parallel_ctx.file_read_ledger.failure_reasons["assets/nonstr.bin"] == "read_failure"
+    assert parallel_ctx.file_read_ledger.failure_reasons == serial_ctx.file_read_ledger.failure_reasons
+    assert all(not hasattr(r[1], "_worker_ledger_failures") for r in rows)
+
+
+def test_parallel_internal_serial_fallback_does_not_replay_input_gaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_analyze_parallel 内部因 workers<=1 回退串行时，外层不得重放前序 input_gaps 覆盖后序写入。"""
+    class _ReqFail:
+        name = "req_fail"
+
+        def analyze(self, ctx) -> AnalyzerResult:
+            ctx.file_read_ledger.request("assets/shared.bin")
+            ctx.file_read_ledger.record_failure("assets/shared.bin", "read_failure")
+            return AnalyzerResult(analyzer=self.name)
+
+    class _UnreqOverride:
+        name = "unreq_override"
+
+        def analyze(self, ctx) -> AnalyzerResult:
+            ctx.file_read_ledger.record_failure("assets/shared.bin", "declared_limit")
+            return AnalyzerResult(analyzer=self.name)
+
+    analyzers = [("req_fail", _ReqFail()), ("unreq_override", _UnreqOverride())]
+    fallback_ctx = _failing_snapshot()
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_parse_max_workers_env", lambda: 1)
+    parallel._analyze_eligible(fallback_ctx, analyzers)
+    assert fallback_ctx.file_read_ledger.failure_reasons["assets/shared.bin"] == "declared_limit"

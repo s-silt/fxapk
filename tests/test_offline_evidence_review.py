@@ -958,3 +958,73 @@ def test_hash_mismatch_never_retains_unverified_input(tmp_path):
     assert states["good"]["state"] == "ok"
     retained = sorted(p.name for p in (out / "inputs").iterdir())
     assert retained == ["good.bin"]
+
+
+def test_isolated_review_uses_isolated_python_and_strips_host_secrets(tmp_path, monkeypatch):
+    """isolated_review 子进程必须以 -I 启动且仅透传最小白名单环境变量，隔离 API Key 与 PYTHONPATH。"""
+    import sys
+
+    from fxapk.core import proctree
+
+    monkeypatch.setenv("SHODAN_API_KEY", "synthetic-secret-key")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "untrusted-site"))
+    captured: list[tuple[list[str], dict[str, str] | None]] = []
+    real_run_owned = proctree.run_owned
+
+    def _spy(cmd, **kwargs):
+        captured.append((list(cmd), kwargs.get("env")))
+        return real_run_owned(cmd, **kwargs)
+
+    monkeypatch.setattr(proctree, "run_owned", _spy)
+    data = encoded([event(1)])
+    detail = runner.isolated_review(data, {"id": "iso-trace", "kind": "trace", **TRACE}, tmp_path)
+    assert detail["state"] == ("unsupported" if sys.platform == "darwin" else "ok")
+    if sys.platform == "darwin":
+        assert detail["reason_codes"] == ["platform_memory_limit_unavailable"]
+    assert len(captured) == 1
+    cmd, env = captured[0]
+    assert "-I" in cmd
+    assert env is not None
+    assert "SHODAN_API_KEY" not in env
+    assert "PYTHONPATH" not in env
+    assert set(env) <= set(runner._WORKER_ENV_ALLOWLIST) | {runner._WORKER_ROOT_ENV}
+
+
+def test_dex_review_replaces_invalid_utf8_and_counts_replacements(tmp_path, monkeypatch):
+    """offline_review.dex 读取含非法 UTF-8 的 .java 不崩溃，并准确统计替换次数（排除字面 U+FFFD）。"""
+    import struct
+    import sys
+    import types
+    import zlib
+
+    from fxapk.core import proctree, tools
+    from fxapk.core.offline_review import dex as dex_mod
+
+    body = bytearray(112)
+    body[:8] = b"dex\n035\x00"
+    struct.pack_into("<III", body, 32, len(body), 112, 0x12345678)
+    body[12:32] = hashlib.sha1(body[32:]).digest()
+    struct.pack_into("<I", body, 8, zlib.adler32(body[12:]) & 0xFFFFFFFF)
+
+    fake_andro_dex = types.SimpleNamespace(DEX=lambda _d: types.SimpleNamespace(get_classes=lambda: []))
+    fake_andro_core = types.SimpleNamespace(dex=fake_andro_dex)
+    fake_andro = types.SimpleNamespace(core=fake_andro_core)
+    monkeypatch.setitem(sys.modules, "androguard", fake_andro)
+    monkeypatch.setitem(sys.modules, "androguard.core", fake_andro_core)
+    monkeypatch.setitem(sys.modules, "androguard.core.dex", fake_andro_dex)
+    monkeypatch.setattr(tools, "resolve_jadx", lambda: (["jadx-stub"], {}))
+
+    def _fake_jadx(cmd, **_kwargs):
+        out_dir = Path(cmd[cmd.index("-d") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "A.java").write_bytes(b"class A { // \xff\xfe \xef\xbf\xbd }\n")
+        return proctree.OwnedRun(0, "", "", False, True, True, False, ())
+
+    monkeypatch.setattr(proctree, "run_owned", _fake_jadx)
+    res = dex_mod.review(
+        bytes(body),
+        {"targets": ["LA;->m()V"], "jadx": True, "_artifact_dir": str(tmp_path / "art")},
+    )
+    assert res["jadx"]["utf8_replacement_count"] == 2
+    assert res["jadx"]["source_files"][0]["utf8_replacements"] == 2
+    assert "jadx_utf8_replaced" in res["jadx"]["reason_codes"]

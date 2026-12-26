@@ -1207,8 +1207,11 @@ def _run_dex_string_deobf(
             raw_bytes, dex_name=dex_name, budget=budget, base_provenance=base_provenance,
         )
     except Exception:  # noqa: BLE001 - static deobf must never fail DEX loading
-        logger.debug("[apk] DEX 静态字符串反混淆跳过：%s", dex_name, exc_info=True)
-        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": False}
+        logger.warning("[apk] DEX 静态字符串反混淆异常中止，已记覆盖缺口：%s", dex_name, exc_info=True)
+        return (), {
+            "recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True, "methods_scanned": 0,
+            "coverage_gaps": {"dex": {"internal_error": 1}}, "largest_skipped_code_units": 0,
+        }
 
 
 def _attach_deobf(
@@ -1230,10 +1233,15 @@ def _merge_deobf_records(
     deobf_records: list[DexStringRecord],
     limits: DecodeLimits,
     *,
-    elapsed_ms: float,
-    budget_exhausted: bool,
+    stats: Mapping[str, Any],
 ) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
-    """Merge statically deobfuscated DEX records with priority under DecodeLimits."""
+    """Merge statically deobfuscated DEX records with priority under DecodeLimits.
+
+    ``stats`` is the APK-level :func:`merge_deobf_stats` aggregate; its coverage gaps, scanned-method
+    count and largest skipped method are copied into the decode report next to the recovered count.
+    """
+    budget_exhausted = bool(stats.get("budget_exhausted"))
+    gaps = {scope: dict(reasons) for scope, reasons in dict(stats.get("coverage_gaps") or {}).items()}
     visited = int(decode_report.get("visited", len(records)))
     reserved = int(decode_report.get("reserved_chars", 0))
     kept: list[DexStringRecord] = []
@@ -1246,6 +1254,7 @@ def _merge_deobf_records(
             or deobf_chars + val_len > limits.total_chars
         ):
             budget_exhausted = True
+            gaps.setdefault("records", {})["decode_limit"] = len(deobf_records) - len(kept)
             break
         kept.append(rec)
         deobf_chars += val_len
@@ -1274,8 +1283,11 @@ def _merge_deobf_records(
     decode_report["visited"] = visited
     decode_report["reserved_chars"] = reserved
     decode_report["deobf_recovered_count"] = len(kept)
-    decode_report["deobf_elapsed_ms"] = round(elapsed_ms, 2)
-    decode_report["deobf_budget_exhausted"] = bool(budget_exhausted)
+    decode_report["deobf_elapsed_ms"] = round(float(stats.get("elapsed_ms", 0.0) or 0.0), 2)
+    decode_report["deobf_budget_exhausted"] = budget_exhausted
+    decode_report["deobf_methods_scanned"] = int(stats.get("methods_scanned", 0) or 0)
+    decode_report["deobf_coverage_gaps"] = gaps
+    decode_report["deobf_largest_skipped_code_units"] = int(stats.get("largest_skipped_code_units", 0) or 0)
     return merged, decode_report
 
 
@@ -2492,10 +2504,11 @@ class ApkContext:
 
     @cached_property
     def _dex_records_tuple(self) -> tuple[DexStringRecord, ...]:
+        from fxapk.core.dex_string_deobf import merge_deobf_stats
+
         sources = []
         deobf_records: list[DexStringRecord] = []
-        deobf_elapsed_ms = 0.0
-        deobf_budget_exhausted = False
+        deobf_stats: dict[str, Any] = {}
         for kind, objects in (("main", self._dex_objs), ("extra", self._extra_dex_objs)):
             for index, dex in enumerate(objects):
                 origin = getattr(dex, "_fxapk_provenance", None)
@@ -2510,9 +2523,7 @@ class ApkContext:
                     deobf_records.extend(extra_recs)
                 stats = getattr(dex, "_fxapk_deobf_stats", None)
                 if isinstance(stats, dict):
-                    deobf_elapsed_ms += float(stats.get("elapsed_ms", 0.0) or 0.0)
-                    if stats.get("budget_exhausted"):
-                        deobf_budget_exhausted = True
+                    merge_deobf_stats(deobf_stats, stats)
         limits = DecodeLimits()
         records, decode_report = collect_dex_records(sources, limits)
         records, self.dex_decode_report = _merge_deobf_records(
@@ -2520,8 +2531,7 @@ class ApkContext:
             decode_report,
             deobf_records,
             limits,
-            elapsed_ms=deobf_elapsed_ms,
-            budget_exhausted=deobf_budget_exhausted,
+            stats=deobf_stats,
         )
         return records
 
@@ -3688,12 +3698,11 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
         claimed_parents: set[str] = set()
         dex_sources: list[tuple[Any, dict[str, Any]]] = []
         failures: list[dict[str, str]] = []
-        from fxapk.core.dex_string_deobf import DeobfBudget
+        from fxapk.core.dex_string_deobf import DeobfBudget, merge_deobf_stats
 
         split_deobf_budget = DeobfBudget()
         split_deobf_records: list[DexStringRecord] = []
-        split_deobf_elapsed_ms = 0.0
-        split_deobf_exhausted = False
+        split_deobf_stats: dict[str, Any] = {}
         for split in splits:
             for name, data in split.files.items():
                 if _key(name.split("/", 1)[0]) == _key(_SPLIT_PREFIX):
@@ -3735,9 +3744,7 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
                         )
                         if d_recs:
                             split_deobf_records.extend(d_recs)
-                        split_deobf_elapsed_ms += float(d_stats.get("elapsed_ms", 0.0) or 0.0)
-                        if d_stats.get("budget_exhausted"):
-                            split_deobf_exhausted = True
+                        merge_deobf_stats(split_deobf_stats, d_stats)
         split_limits = DecodeLimits()
         records, decode_report = collect_dex_records(dex_sources, split_limits)
         records, decode_report = _merge_deobf_records(
@@ -3745,8 +3752,7 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
             decode_report,
             split_deobf_records,
             split_limits,
-            elapsed_ms=split_deobf_elapsed_ms,
-            budget_exhausted=split_deobf_exhausted,
+            stats=split_deobf_stats,
         )
         manifest, permissions, components = _split_static_manifest(splits, package)
         file_list = sorted(files)

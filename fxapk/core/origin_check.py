@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from fxapk.core.atomic import atomic_create_bytes
 from fxapk.core.case_identity import normalize_case_id
 from fxapk.core.pinned_transport import PinnedConnection as _PinnedConnection
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 MAX_BYTES = 2 * 1024 * 1024
 TIMEOUT = 15
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 _CHAR_HEADER_EXACT = frozenset({"etag", "last-modified", "content-type", "server"})
 _OBJSTORE_HEADER_PREFIXES = ("x-oss-", "x-amz-", "x-cos-", "x-bce-")
@@ -333,6 +335,8 @@ def fetch_resource(
     reference_host: str | None = None,
 ) -> dict[str, Any]:
     """One GET, no inherited proxy/auth/cookies, TLS verification enabled, bounded body."""
+    if not isinstance(label, str) or ".." in label or _SAFE_LABEL_RE.fullmatch(label) is None:
+        raise ValueError("invalid_label")
     effective_request = dict(request)
     if (
         effective_request.get("scheme") == "https"
@@ -425,9 +429,12 @@ def fetch_resource(
             result["status"] = "observed"
         finally:
             path = directory / f"{label}.body"
-            path.write_bytes(body)
+            if not atomic_create_bytes(path, bytes(body)):
+                raise FileExistsError("artifact_exists")
             result.update(body_file=path.name, body_bytes=len(body),
                           body_sha256=hashlib.sha256(body).hexdigest())
+    except FileExistsError:
+        raise
     except (OSError, ValueError, http.client.HTTPException) as exc:
         result["error_type"] = type(exc).__name__  # no credential-bearing URL/error text in console
         result["status"] = "failed"

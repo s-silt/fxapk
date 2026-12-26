@@ -3137,6 +3137,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
             ),
         )
         eligible_apk_count = 0
+        extracted_total = 0
         pending_publish = False
         for index, package in enumerate(packages, 1):
             if not isinstance(package, Mapping):
@@ -3175,21 +3176,39 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                         executed = True
                         if time.monotonic() >= deadline:
                             raise ValueError("intake_time_budget")
+                        norm_path = _normalize_archive_member_path(raw_path)
+                        if norm_path is None:
+                            raise ValueError("package_manifest_invalid")
+                        if pkg_size > MAX_ARCHIVE - extracted_total:
+                            raise ValueError("attachment_byte_budget")
                         directory = output / stage["id"]
                         directory.mkdir()
                         sample = directory / "original.apk"
                         digest = hashlib.sha256()
                         total = 0
                         # Extract only the explicitly verified member to our fixed filename.
-                        with zipfile.ZipFile(source_copy) as bundle, bundle.open(raw_path) as incoming, sample.open("xb") as outgoing:
-                            while block := incoming.read(65536):
-                                if time.monotonic() >= deadline:
+                        with zipfile.ZipFile(source_copy) as bundle:
+                            if len(bundle.filelist) > MAX_ARCHIVE_MEMBERS:
+                                raise ValueError("archive_member_budget")
+                            matches_count = 0
+                            for idx, info in enumerate(bundle.filelist):
+                                if (idx & 255) == 0 and time.monotonic() >= deadline:
                                     raise ValueError("intake_time_budget")
-                                total += len(block)
-                                if total > MAX_APK or total > pkg_size:
-                                    raise ValueError("attachment_byte_budget")
-                                outgoing.write(block)
-                                digest.update(block)
+                                info_norm = _normalize_archive_member_path(info.filename)
+                                if info.filename == raw_path or info_norm == norm_path:
+                                    matches_count += 1
+                                    if matches_count > 1:
+                                        raise ValueError("archive_member_duplicate")
+                            with bundle.open(raw_path) as incoming, sample.open("xb") as outgoing:
+                                while block := incoming.read(65536):
+                                    if time.monotonic() >= deadline:
+                                        raise ValueError("intake_time_budget")
+                                    total += len(block)
+                                    extracted_total += len(block)
+                                    if total > MAX_APK or total > pkg_size or extracted_total > MAX_ARCHIVE:
+                                        raise ValueError("attachment_byte_budget")
+                                    outgoing.write(block)
+                                    digest.update(block)
                         if total != pkg_size or digest.hexdigest() != raw_sha:
                             raise ValueError("attachment_hash_mismatch")
                         stage.update(state="running", reason_codes=[])
@@ -3266,7 +3285,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
             if has_config_activity:
                 config_dir = output / "config-decode"
                 config_dir.mkdir(exist_ok=True)
-                write_json(config_dir / "results.json", config_result, allow_nan=False)
+                write_json(config_dir / "results.json", _sanitize_json_tree(config_result), allow_nan=False)
                 receipt["stages"].append({
                     "id": "config_decode",
                     "state": config_result["state"],
@@ -3390,4 +3409,4 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                 prior = [r for r in stage.get("reason_codes", []) if r != "awaiting_verification"]
                 stage["reason_codes"] = sorted(set([*prior, code]))
     publish()
-    return receipt
+    return _sanitize_json_tree(receipt)

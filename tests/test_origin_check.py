@@ -788,3 +788,58 @@ def test_integrate_check_rejects_tampered_assessment_and_unverified_tls_der_and_
     merged_gated = integrate_check(rep_with_subpoena, check_with_der, der_path)
     assert merged_gated["meta"]["closure"]["status"] == "partial"
     assert merged_gated["meta"]["closure"]["subpoena_return_reassessment_required"] is True
+
+
+def test_fetch_resource_rejects_invalid_label_and_writes_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fetch_resource 必须在任何网络或写盘前拒绝非法 label，并用原子创建防止覆盖已有文件。"""
+    def _forbid_resolve(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("network resolution must not run for invalid label")
+
+    monkeypatch.setattr(oc, "_resolve", _forbid_resolve)
+    req = oc._url("http://origin-label.example.test/a")
+    for bad in ("", "../escape", "sub/name", "sub\\name", ".hidden", "a..b", "x" * 65, "bad label"):
+        with pytest.raises(ValueError, match="invalid_label"):
+            oc.fetch_resource(req, tmp_path, bad)
+    assert list(tmp_path.iterdir()) == []
+
+    # 已有同名 .body 时 atomic_create_bytes 返回 False -> 不覆盖且返回 failed/FileExistsError。
+    existing = tmp_path / "cand.body"
+    existing.write_bytes(b"original")
+
+    class _FakeResp:
+        status = 200
+
+        def getheaders(self):  # noqa: ANN202
+            return [("Content-Length", "3")]
+
+        def read1(self, n: int) -> bytes:
+            if not getattr(self, "_done", False):
+                self._done = True
+                return b"new"
+            return b""
+
+        def getheader(self, name: str):  # noqa: ANN202
+            return "3" if name.lower() == "content-length" else None
+
+    class _FakeConn:
+        peer_ip = "198.51.100.10"
+
+        def __init__(self, *_a, **_k) -> None:  # noqa: ANN002, ANN003
+            pass
+
+        def request(self, *_a, **_k) -> None:  # noqa: ANN002, ANN003
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(oc, "_resolve", lambda _r: ["198.51.100.10"])
+    monkeypatch.setattr(oc, "_PinnedConnection", _FakeConn)
+    with pytest.raises(FileExistsError, match="artifact_exists"):
+        oc.fetch_resource(req, tmp_path, "cand")
+    assert existing.read_bytes() == b"original"

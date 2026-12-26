@@ -10,6 +10,8 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,72 @@ SUPPORTED_IDENTITIES = {
         "99f170737a2a9fb67e4a7a681b98fbc0f56d9e53601cb33f3125b37fd6487b7c",
     ),
 }
-_SUPPORTED_MAGIC = {b"035", b"037", b"038", b"039"}
+_SUPPORTED_MAGIC = {b"035", b"037", b"038", b"039", b"040"}
+_MAX_REQUEST_BYTES = 16 * 1024 * 1024
+_MAX_DEX_BYTES = 128 * 1024 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _is_reparse_or_link(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISLNK(st.st_mode)
+        or (getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        or getattr(st, "st_reparse_tag", 0) != 0
+    )
+
+
+def _read_regular_file(path: Path, limit: int) -> bytes:
+    """校验常规文件与非链接/重解析点后，按块有界读取至多 limit 字节。"""
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise ValueError("input_rejected") from exc
+    if _is_reparse_or_link(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_size > limit:
+        raise ValueError("input_rejected")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("input_rejected") from exc
+    try:
+        handle = os.fdopen(fd, "rb", buffering=0)
+    except OSError as exc:
+        os.close(fd)
+        raise ValueError("input_rejected") from exc
+    try:
+        with handle:
+            before = os.fstat(handle.fileno())
+            if _is_reparse_or_link(before) or not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                raise ValueError("input_rejected")
+            chunks: list[bytes] = []
+            remaining = limit + 1
+            while remaining > 0:
+                part = handle.read(min(_READ_CHUNK_BYTES, remaining))
+                if not part:
+                    break
+                chunks.append(part)
+                remaining -= len(part)
+            after = os.fstat(handle.fileno())
+    except OSError as exc:
+        raise ValueError("input_rejected") from exc
+    data = b"".join(chunks)
+    if (
+        _is_reparse_or_link(after)
+        or not stat.S_ISREG(after.st_mode)
+        or after.st_size != before.st_size
+        or after.st_dev != before.st_dev
+        or after.st_ino != before.st_ino
+        or len(data) != before.st_size
+        or len(data) > limit
+    ):
+        raise ValueError("input_rejected")
+    return data
 
 
 def _findrefs_sha256() -> str:
@@ -268,7 +335,20 @@ def _query(request: dict[str, Any]) -> None:
         path = member.get("path")
         if not isinstance(path, str):
             sys.exit(2)
-        data = Path(path).read_bytes()
+        try:
+            data = _read_regular_file(Path(path), _MAX_DEX_BYTES)
+        except ValueError:
+            rows.append({
+                "name": member.get("name"),
+                "ordinal": member.get("ordinal"),
+                "sha256": None,
+                "status": "failed",
+                "reason": "input_rejected",
+                "precision": "unsupported",
+                "truncated": False,
+                "hits": [],
+            })
+            continue
         actual = hashlib.sha256(data).hexdigest()
         row: dict[str, object] = {
             "name": member.get("name"),
@@ -292,7 +372,11 @@ def _query(request: dict[str, Any]) -> None:
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit(2)
-    request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    try:
+        raw_request = _read_regular_file(Path(sys.argv[1]), _MAX_REQUEST_BYTES)
+        request = json.loads(raw_request.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        sys.exit(2)
     if not isinstance(request, dict) or request.get("schema_version") != "asc-worker-request/1":
         sys.exit(2)
     op = request.get("op")

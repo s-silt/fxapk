@@ -24,6 +24,7 @@ import pickle
 import sys
 import tempfile
 import time
+import weakref
 
 import psutil
 
@@ -257,14 +258,12 @@ def _sizeof_pickle(snapshot: object) -> int:
 
 def _worker_init(snapshot: object, session_temp_root: str | None = None) -> None:
     """进程池 worker 初始化：配置日志 + 缓存快照 + 发现分析器（每 worker 一次，不含 androguard 重导入）。"""
-    # spawn 的 worker 是全新进程，不继承主进程 cli 的 logging 配置——不配则分析器内
-    # logger.info/warning/exception 走 root 兜底 handler（无时间戳、格式不一致、INFO 被丢）。
-    # 取证工具的审计日志是关键证据，同一 APK 不能因走并行/串行而产出详尽程度不同的日志。
-    # 与 cli.basicConfig 同口径（level/format 一致），保证两路日志一致。
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    # spawn 的 worker 是全新进程，不继承主进程 cli 的 logging 配置。
+    # 复用 logsetup.setup_logging，使子进程同样挂载 LocatingFormatter 与 EvidenceOnlyFilter，
+    # 避免 logger.exception 将异常原文或 evidence_only 载荷直接写入终端。
+    from fxapk.core.logsetup import setup_logging
+
+    setup_logging(level=logging.INFO)
     if session_temp_root:
         os.environ["FXAPK_SESSION_TEMP_ROOT"] = session_temp_root
     _WORKER_STATE["snapshot"] = snapshot
@@ -301,11 +300,71 @@ def _close_worker_session_in_scope(ctx: object) -> None:
         logger.debug("Ignoring active session close error in pool worker", exc_info=True)
 
 
+_PROPAGATED_BY_LEDGER: dict[
+    int, tuple[weakref.ref[object], dict[int, weakref.ref[AnalyzerResult]]]
+] = {}
+
+
+def _propagated_store(ledger: object) -> dict[int, weakref.ref[AnalyzerResult]] | None:
+    if ledger is None:
+        return None
+    if len(_PROPAGATED_BY_LEDGER) > 64:
+        for key, (lref, _) in list(_PROPAGATED_BY_LEDGER.items()):
+            if lref() is None:
+                _PROPAGATED_BY_LEDGER.pop(key, None)
+    lid = id(ledger)
+    existing = _PROPAGATED_BY_LEDGER.get(lid)
+    if existing is not None and existing[0]() is ledger:
+        store = existing[1]
+        if len(store) > 256:
+            for rkey, rref in list(store.items()):
+                if rref() is None:
+                    store.pop(rkey, None)
+        return store
+    try:
+        lref = weakref.ref(ledger)
+    except TypeError:
+        return None
+    fresh_store: dict[int, weakref.ref[AnalyzerResult]] = {}
+    _PROPAGATED_BY_LEDGER[lid] = (lref, fresh_store)
+    return fresh_store
+
+
+def _mark_result_propagated(
+    propagated: dict[int, weakref.ref[AnalyzerResult]] | None,
+    result: AnalyzerResult,
+) -> None:
+    if propagated is None:
+        return
+    try:
+        propagated[id(result)] = weakref.ref(result)
+    except TypeError:
+        logger.debug("Result not weakrefable; skipping propagation dedup marker")
+
+
 def _propagate_session_cleanup_gaps(ctx: object, rows: list[tuple]) -> None:
-    """Mirror worker-reported unverified session cleanup failures onto parent context."""
+    """Merge worker FileReadLedger failures and unverified session cleanup gaps onto parent context."""
+    ledger = getattr(ctx, "file_read_ledger", None)
+    record_failure = getattr(ledger, "record_failure", None) if ledger is not None else None
+    propagated = _propagated_store(ledger)
     for _name, result, _error in rows:
         if not isinstance(result, AnalyzerResult):
             continue
+        extra_failures = getattr(result, "__dict__", {}).pop("_worker_ledger_failures", None)
+        rid = id(result)
+        existing_ref = propagated.get(rid) if propagated is not None else None
+        already_merged = existing_ref is not None and existing_ref() is result
+        replayed_paths: set[str] = set()
+        if not already_merged and callable(record_failure) and isinstance(extra_failures, list):
+            for entry in extra_failures:
+                if (
+                    isinstance(entry, tuple)
+                    and len(entry) == 3
+                    and isinstance(entry[0], str)
+                    and isinstance(entry[1], str)
+                ):
+                    record_failure(entry[0], entry[1], diagnostic=entry[2])
+                    replayed_paths.add(entry[0])
         for gap in result.input_gaps:
             if not isinstance(gap, dict):
                 continue
@@ -320,19 +379,25 @@ def _propagate_session_cleanup_gaps(ctx: object, rows: list[tuple]) -> None:
                 if isinstance(pe, dict):
                     pe["termination_complete"] = False
                     pe["tree_cleanup_complete"] = False
-                if is_session_gap:
-                    ledger = getattr(ctx, "file_read_ledger", None)
-                    if ledger is not None:
-                        ledger.record_failure(
-                            "<parser_session>",
-                            "parser_worker_failed",
-                            diagnostic=diag,
-                        )
                 if hasattr(ctx, "_last_session_cleanup_diagnostic"):
                     try:
                         setattr(ctx, "_last_session_cleanup_diagnostic", diag)
                     except AttributeError:
                         logger.debug("Ignoring read-only ctx session cleanup diagnostic update")
+            norm = normalize_gap(gap)
+            if (
+                not already_merged
+                and callable(record_failure)
+                and norm is not None
+                and norm["path"] not in replayed_paths
+            ):
+                record_failure(
+                    norm["path"],
+                    norm["reason"],
+                    diagnostic=norm.get("diagnostic"),
+                )
+        if callable(record_failure) and not already_merged:
+            _mark_result_propagated(propagated, result)
 
 
 def _worker_analyze(name: str) -> tuple:
@@ -359,6 +424,23 @@ def _invoke_analyzer(
     from fxapk.core.apk import _analyzer_file_read_scope
 
     ledger = getattr(ctx, "file_read_ledger", None)
+    recorded_writes: list[tuple[str, str, str | None]] = []
+    ledger_dict = getattr(ledger, "__dict__", None) if ledger is not None else None
+    had_own_record = isinstance(ledger_dict, dict) and "record_failure" in ledger_dict
+    orig_record = getattr(ledger, "record_failure", None) if (close_session_in_scope and ledger is not None) else None
+    if callable(orig_record):
+        def _capturing_record(path: str, reason: str, *, diagnostic: str | None = None) -> None:
+            orig_record(path, reason, diagnostic=diagnostic)
+            if isinstance(path, str):
+                recorded_writes.append(
+                    (
+                        path,
+                        reason if isinstance(reason, str) else "read_failure",
+                        diagnostic if isinstance(diagnostic, str) else None,
+                    )
+                )
+
+        setattr(ledger, "record_failure", _capturing_record)
     begin_scope = getattr(ledger, "begin_scope", None)
     end_scope = getattr(ledger, "end_scope", None)
     if callable(begin_scope):
@@ -370,28 +452,40 @@ def _invoke_analyzer(
         if not isinstance(raw, list):
             return []
         return [gap for item in raw if (gap := normalize_gap(item)) is not None]
+
+    def attach_ledger_delta(res: object) -> None:
+        if recorded_writes and isinstance(res, AnalyzerResult):
+            setattr(res, "_worker_ledger_failures", list(recorded_writes))
     try:
-        with _analyzer_file_read_scope():
-            result = getattr(analyzer, "analyze")(ctx)
-    except Exception as exc:  # noqa: BLE001 — 单分析器失败不炸 worker，回传错误
-        # 错误处理铁律：记完整堆栈（与串行 _analyze_serial 同口径）。worker 已在 _worker_init
-        # 配好日志，logger.exception 把 traceback 落到 worker stderr（继承主控台）；否则并行路只
-        # 回一行 "ValueError: ..." 无堆栈，崩溃分析器排障从"看堆栈"退化成"盲猜"。
-        logger.exception("分析器执行异常：%s", name)
+        try:
+            with _analyzer_file_read_scope():
+                result = getattr(analyzer, "analyze")(ctx)
+        except Exception as exc:  # noqa: BLE001 — 单分析器失败不炸 worker，回传错误
+            # 错误处理铁律：记完整堆栈（由 logsetup.LocatingFormatter 拦截终端原文）。
+            logger.exception("分析器执行异常：%s", name)
+            if close_session_in_scope:
+                _close_worker_session_in_scope(ctx)
+            gaps = read_gaps()
+            err_result = AnalyzerResult(analyzer=name, input_gaps=gaps)
+            attach_ledger_delta(err_result)
+            return (
+                name,
+                err_result,
+                type(exc).__name__,
+            )
         if close_session_in_scope:
             _close_worker_session_in_scope(ctx)
         gaps = read_gaps()
-        return (
-            name,
-            AnalyzerResult(analyzer=name, input_gaps=gaps),
-            type(exc).__name__,
-        )
-    if close_session_in_scope:
-        _close_worker_session_in_scope(ctx)
-    gaps = read_gaps()
-    if isinstance(result, AnalyzerResult):
-        result.input_gaps.extend(gaps)
-    return (name, result, None)
+        if isinstance(result, AnalyzerResult):
+            result.input_gaps.extend(gaps)
+            attach_ledger_delta(result)
+        return (name, result, None)
+    finally:
+        if callable(orig_record) and ledger is not None:
+            if had_own_record:
+                setattr(ledger, "record_failure", orig_record)
+            elif isinstance(ledger_dict, dict):
+                ledger_dict.pop("record_failure", None)
 
 
 def _should_parallelize(ctx: object, eligible: list) -> bool:
@@ -409,7 +503,14 @@ def _should_parallelize(ctx: object, eligible: list) -> bool:
 
 def _analyze_serial(ctx: object, eligible: list) -> list[tuple]:
     """串行跑（无 androguard pickle 开销；并行不适用/失败时的回退）。"""
-    return [_invoke_analyzer(ctx, name, analyzer) for name, analyzer in eligible]
+    rows = [_invoke_analyzer(ctx, name, analyzer) for name, analyzer in eligible]
+    ledger = getattr(ctx, "file_read_ledger", None)
+    if ledger is not None and callable(getattr(ledger, "record_failure", None)):
+        propagated = _propagated_store(ledger)
+        for _name, result, _error in rows:
+            if isinstance(result, AnalyzerResult):
+                _mark_result_propagated(propagated, result)
+    return rows
 
 
 #: **短任务批次**的总超时预算（秒）。防病态输入（如构造触发正则灾难性回溯的字符串）让某个
@@ -582,7 +683,9 @@ def _analyze_parallel(ctx: object, eligible: list) -> list[tuple]:
         logger.debug("内存封顶后 workers<=1 → 回退串行（avail 不足 / 容器受限）")
         return _analyze_serial(ctx, eligible)
     logger.info("分析器并行执行：%d 个（进程池，%d worker）", len(names), workers)
-    return _run_pool(snapshot, names, workers)
+    rows = _run_pool(snapshot, names, workers)
+    _propagate_session_cleanup_gaps(ctx, rows)
+    return rows
 
 
 def _analyze_eligible(ctx: object, eligible: list) -> tuple[list[tuple], dict[str, dict]]:
@@ -611,9 +714,10 @@ def _analyze_eligible(ctx: object, eligible: list) -> tuple[list[tuple], dict[st
                 #   执行任何任务，串行回退不会造成重复执行。
                 logger.exception("分析器并行执行失败（派发前），回退串行")
                 short_rows = _analyze_serial(ctx, short)
+            else:
+                _propagate_session_cleanup_gaps(ctx, short_rows)
         else:
             short_rows = _analyze_serial(ctx, short)
-        _propagate_session_cleanup_gaps(ctx, short_rows)
         rows_by_name.update({row[0]: row for row in short_rows})
     if long_:
         # Close any persistent parser read session before spawning long-lane tools (e.g. jadx)

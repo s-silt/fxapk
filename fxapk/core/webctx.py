@@ -20,13 +20,14 @@
 
 from __future__ import annotations
 
-from fxapk.core.bounded_io import read_limited
+from fxapk.core.bounded_io import is_symlink_or_reparse_stat, read_limited
 
 import logging
 import hashlib
 import os
 import posixpath
 import re
+import stat
 import threading
 import zlib
 from collections.abc import Iterable
@@ -465,8 +466,67 @@ def load_web_evidence(
             不把这些文件静默丢掉后继续出一份看起来干净的报告。
     """
     root = Path(evidence_dir)
-    if not root.is_dir():
-        raise FileNotFoundError(f"网页证据目录不存在或不是目录：{root}")
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        raise FileNotFoundError(f"网页证据目录不存在或不是目录：{root}") from exc
+    if is_symlink_or_reparse_stat(root_st):
+        def _safe_is_dir(candidate: Path) -> bool:
+            try:
+                return candidate.is_dir()
+            except OSError:
+                return False
+
+        link_budget = rea_intake.ReaIntakeBudget(rea_intake.INTAKE_READ_BUDGET_BYTES)
+        link_cache: dict[str, bool] = {}
+        abs_parent = Path(os.path.abspath(root)).parent
+        candidate_dirs: list[Path] = list(rea_intake._ancestor_directories(root))
+        try:
+            resolved_parent = abs_parent.resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved_parent = None
+        if resolved_parent is not None:
+            if _safe_is_dir(resolved_parent):
+                candidate_dirs.append(resolved_parent)
+            candidate_dirs.extend(rea_intake._ancestor_directories(resolved_parent))
+        try:
+            resolved_link = root.resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved_link = None
+        if resolved_link is not None:
+            try:
+                raw_link = Path(os.readlink(root))
+            except (OSError, ValueError):
+                raw_link = None
+            if raw_link is not None:
+                direct_bases = [abs_parent]
+                if resolved_parent is not None and resolved_parent != abs_parent:
+                    direct_bases.append(resolved_parent)
+                for base in direct_bases:
+                    direct_target = Path(
+                        os.path.abspath(raw_link if raw_link.is_absolute() else (base / raw_link))
+                    )
+                    if _safe_is_dir(direct_target):
+                        candidate_dirs.append(direct_target)
+                        candidate_dirs.extend(rea_intake._ancestor_directories(direct_target))
+                    else:
+                        try:
+                            target_ok = direct_target.exists()
+                        except OSError:
+                            target_ok = False
+                        if target_ok:
+                            candidate_dirs.extend(rea_intake._ancestor_directories(direct_target))
+                    if raw_link.is_absolute():
+                        break
+            if _safe_is_dir(resolved_link):
+                candidate_dirs.insert(0, resolved_link)
+            candidate_dirs.extend(rea_intake._ancestor_directories(resolved_link))
+        for directory in candidate_dirs:
+            refuse_unverified_rea_directory(directory, cache=link_cache, budget=link_budget)
+        raise FileNotFoundError(f"网页证据目录不存在、不是常规目录或为符号链接/重解析点：{root}")
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise FileNotFoundError(f"网页证据目录不存在、不是常规目录或为符号链接/重解析点：{root}")
+    resolved_root = root.resolve(strict=False)
 
     files: dict[str, bytes] = {}
     evidence_sources: dict[str, dict] = {}
@@ -479,10 +539,39 @@ def load_web_evidence(
     # 识别预算与正文合计上限是两套控制。这里只读识别预算，不读 MAX_TOTAL_BYTES。
     recognition_budget = rea_intake.ReaIntakeBudget(rea_intake.INTAKE_READ_BUDGET_BYTES)
     refuse_unverified_rea_directory(root, cache=provenance_cache, budget=recognition_budget)
+    def _safe_evidence_stat(candidate: Path, label: str) -> os.stat_result | None:
+        try:
+            st = os.lstat(candidate)
+        except OSError as exc:
+            errors.append(f"{label}: 取文件大小失败（{type(exc).__name__}）")
+            return None
+        if is_symlink_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+            errors.append(f"{label}: 是符号链接或非常规文件，未读入")
+            return None
+        try:
+            in_root = candidate.resolve(strict=False).is_relative_to(resolved_root)
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"{label}: 路径解析失败（{type(exc).__name__}），未读入")
+            return None
+        if not in_root:
+            errors.append(f"{label}: 路径越出证据根目录，未读入")
+            return None
+        return st
+
+    verified_files: list[Path] = []
     for real in evidence_files:
+        try:
+            rel_pre = real.relative_to(root).as_posix()
+        except ValueError:  # pragma: no cover — _iter_files 保证在 root 下
+            errors.append(f"{real.name}: 路径越出证据根目录，未读入")
+            continue
+        if _safe_evidence_stat(real, rel_pre) is None:
+            continue
         refuse_unverified_rea_direct_intake(
             real, root=root, cache=provenance_cache, budget=recognition_budget
         )
+        verified_files.append(real)
+    evidence_files = verified_files
     source_names: set[str] = set()
     for real in evidence_files:
         try:
@@ -501,11 +590,10 @@ def load_web_evidence(
         if not is_text_evidence(rel):
             continue
 
-        try:
-            size = real.stat().st_size
-        except OSError as exc:
-            errors.append(f"{rel}: 取文件大小失败（{type(exc).__name__}）")
+        st = _safe_evidence_stat(real, rel)
+        if st is None:
             continue
+        size = st.st_size
         if size > MAX_EVIDENCE_BYTES:
             errors.append(f"{rel}: 超单份上限 {MAX_EVIDENCE_BYTES} 字节，未读入")
             continue
@@ -536,7 +624,12 @@ def load_web_evidence(
         # ★UTF-16/32 BOM 证据必须在入库前规范成 UTF-8：looks_binary 有意放行这类含 NUL 的文本，
         #   若原样入库，下游按 UTF-8 解出的是 ``<�h�t�m�l�>`` 这类不可读字节，
         #   全部正则失配却与"这份证据没线索"长得一样。解不干净则明确拒收并记入 load_errors。
-        data, decode_error = normalize_text_bytes(data)
+        declared_gb = None
+        try:
+            data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            declared_gb = _explicit_gb_charset(data)
+        data, decode_error = normalize_text_bytes(data, declared_charset=declared_gb)
         if decode_error is not None:
             errors.append(f"{rel}: {decode_error}")
             continue
@@ -626,6 +719,15 @@ def _iter_files(root: Path, errors: list[str], excluded: set[Path] | None = None
     """
     out: list[Path] = []
     excluded = excluded or set()
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        errors.append(f"{root.name or '.'}: 根目录读取失败（{type(exc).__name__}）")
+        return out
+    if is_symlink_or_reparse_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        errors.append(f"{root.name or '.'}: 根目录是符号链接或重解析点，未读入")
+        return out
+    resolved_root = root.resolve(strict=False)
     file_truncated = False
     entry_truncated = False
     entries_seen = 0
@@ -665,9 +767,9 @@ def _iter_files(root: Path, errors: list[str], excluded: set[Path] | None = None
                         break
                     entries_seen += 1
                     try:
-                        # ★follow_symlinks=False：判的是链接**本身**的类型，不看目标——
-                        #   故指向目录的链接不会被当成目录递归进去（不跟随、不跳出 root）。
-                        if entry.is_symlink():
+                        # ★os.lstat + is_symlink_or_reparse_stat：同时拦截 POSIX 符号链接与
+                        #   Windows NTFS Junction/重解析点，并保留 entry 类型方法供单测替身校验。
+                        if entry.is_symlink() or is_symlink_or_reparse_stat(os.lstat(entry.path)):
                             kind = "link"
                         elif entry.is_dir(follow_symlinks=False):
                             kind = "dir"
@@ -675,6 +777,10 @@ def _iter_files(root: Path, errors: list[str], excluded: set[Path] | None = None
                             kind = "file"
                         else:
                             kind = "other"  # fifo / socket / 设备节点——不是证据
+                        if kind in ("dir", "file") and not (
+                            Path(entry.path).resolve(strict=False).is_relative_to(resolved_root)
+                        ):
+                            kind = "link"
                     except OSError as exc:
                         _record_directory(
                             f"{entry.name}: 取条目类型失败（{type(exc).__name__}），未读入"

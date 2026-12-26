@@ -463,7 +463,7 @@ def test_degraded_rerun_uses_final_run_and_prunes_lineage(
         if "--version" in cmd:
             return _owned(0, stdout="1.5.2\n")
         out_dir = Path(cmd[cmd.index("-d") + 1])
-        if any(str(a).endswith("dump0.dex") for a in cmd):
+        if any(str(a).endswith("extra_000.dex") for a in cmd):
             return _owned(1)  # 首跑带坏 dump：0 产出（模拟 jadx 被拖垮）
         pkg = out_dir / "sources" / "com" / "x"
         pkg.mkdir(parents=True, exist_ok=True)

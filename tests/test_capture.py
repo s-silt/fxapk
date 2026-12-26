@@ -3428,6 +3428,103 @@ def test_teardown_no_kill_when_session_has_no_pid(monkeypatch) -> None:  # noqa:
     assert killed == []
 
 
+def test_teardown_prefers_attached_device_handle_over_usb(monkeypatch) -> None:  # noqa: ANN001
+    """会话寄存了 _fxapk_device 时直接复用该句柄 kill，绝不调用 get_usb_device。"""
+    import sys
+    import types
+
+    killed_a: list[int] = []
+
+    class _Dev:
+        def kill(self, pid: int) -> None:
+            killed_a.append(pid)
+
+    class _Sess:
+        pid = 555
+        _fxapk_device = _Dev()
+
+        def detach(self) -> None: ...
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=lambda *_a, **_k: pytest.fail("已有会话设备句柄时不应重新查 get_device"),
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+    capture._teardown_frida_session(_Sess(), None, "emulator-5554")
+    assert killed_a == [555]
+
+
+def test_teardown_kills_only_target_serial_in_dual_device_env(monkeypatch) -> None:  # noqa: ANN001
+    """双设备并发环境下无寄存句柄时，kill(pid) 仅发往各自目标 serial，且不调用 get_usb_device。"""
+    import sys
+    import threading
+    import types
+
+    lock = threading.Lock()
+    killed: dict[str, list[int]] = {"emulator-5554": [], "emulator-5556": []}
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    class _Dev:
+        def __init__(self, serial: str) -> None:
+            self.serial = serial
+
+        def kill(self, pid: int) -> None:
+            with lock:
+                killed[self.serial].append(pid)
+
+    devices = {s: _Dev(s) for s in killed}
+
+    def _get_device(serial: str, **_k: object) -> _Dev:
+        return devices[serial]
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=_get_device,
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+
+    class _Sess:
+        def __init__(self, pid: object) -> None:
+            self.pid = pid
+
+        def detach(self) -> None: ...
+
+    def _worker(serial: str, pid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            capture._teardown_frida_session(_Sess(pid), None, serial)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_worker, args=("emulator-5554", 666)),
+        threading.Thread(target=_worker, args=("emulator-5556", 777)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not errors
+    capture._teardown_frida_session(_Sess(True), None, "emulator-5554")
+    capture._teardown_frida_session(_Sess(0), None, "emulator-5556")
+    assert killed == {"emulator-5554": [666], "emulator-5556": [777]}
+
+
+def test_kill_spawned_app_skips_without_serial(monkeypatch) -> None:  # noqa: ANN001
+    """缺失 serial 时 _kill_spawned_app 安全跳过，不回退 get_usb_device。"""
+    import sys
+    import types
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=lambda *_a, **_k: pytest.fail("无 serial 不应调用 get_device"),
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+    capture._kill_spawned_app(999)
+    capture._kill_spawned_app(999, "")
+
+
 class _FakeServerConn:
     def __init__(self, peername) -> None:  # noqa: ANN001
         self.peername = peername
@@ -3738,7 +3835,7 @@ def test_capture_run_threads_serial_to_adb_and_frida(monkeypatch, tmp_path):
 
     monkeypatch.setattr(capture, "_start_frida_session", _fake_session)
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda pkg, op, sink, serial=None: None)
-    monkeypatch.setattr(capture, "_pull_exported_databases", lambda pkg, op, ev, serial=None: None)
+    monkeypatch.setattr(capture, "_pull_exported_databases", lambda pkg, op, ev, serial=None, **_k: None)
 
     result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="emulator-5554")
     assert result["status"] == STATUS_DONE
@@ -4979,11 +5076,13 @@ def test_proxy_restore_keeps_disabled_defaults_exact(monkeypatch):
 
     def fake_adb(extra, serial=None):
         assert serial == "device"
-        if extra[1] == "settings":
+        assert extra[0] == "shell" and extra[1] == "settings"
+        if extra[2] == "delete":
             current.pop(extra[-1], None)
+        elif extra[2] == "put":
+            current[extra[4]] = extra[5].strip("'")
         else:
-            _, _, _, key, value = extra[1].split(" ")
-            current[key] = value.strip("'")
+            raise AssertionError(f"unexpected adb args: {extra!r}")
         return True
 
     monkeypatch.setattr(capture, "_adb", fake_adb)
@@ -5053,7 +5152,12 @@ def test_prior_loopback_proxy_retry_and_early_exit_warn_without_overwriting(monk
     values = {"http_proxy": "127.0.0.1:8080"}
     monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, values.copy()))
     monkeypatch.setattr(capture, "_reverse_destination", lambda serial: (True, None))
-    monkeypatch.setattr(capture, "_adb", lambda *a, **k: pytest.fail("must preserve an unknown prior proxy"))
+    def _forbid_proxy_adb(extra, serial=None):  # noqa: ANN001, ANN202
+        if len(extra) >= 4 and extra[:3] == ["shell", "rm", "-rf"] and capture._EXPORTED_DB_TMP_RE.fullmatch(extra[3]):
+            return True
+        pytest.fail("must preserve an unknown prior proxy")
+
+    monkeypatch.setattr(capture, "_adb", _forbid_proxy_adb)
 
     first = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="device")
     monkeypatch.setattr(capture, "_detect_missing", lambda *a, **k: ["mitmproxy 未安装"])
@@ -5217,3 +5321,96 @@ def test_body_text_unknown_encoding_treated_opaque() -> None:
     assert out == (b"\x00\x01binary" * 100)[: capture._MAX_BODY_BYTES].decode(
         "utf-8", errors="ignore"
     )
+
+
+def test_pull_exported_databases_rejects_untrusted_plain_paths_and_cleans_up(
+    monkeypatch, tmp_path: Path
+) -> None:  # noqa: ANN001
+    """仅允许回拉当次隔离目录直接子级的 .plain.db，越界路径拒拉并清空，且收尾清理远端目录。"""
+    remote = "/data/local/tmp/fxapk_db_0123456789abcdef"
+    pulled: list[str] = []
+    adb_calls: list[list[str]] = []
+
+    def _fake_pull(dev_path: str, dump_dir: Path, serial=None) -> Path:  # noqa: ANN001
+        pulled.append(dev_path)
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        local = dump_dir / dev_path.rsplit("/", 1)[-1]
+        local.write_bytes(b"sqlite")
+        return local
+
+    monkeypatch.setattr(capture, "_adb_pull_db", _fake_pull)
+    monkeypatch.setattr(capture, "_pull_plain_sqlite_databases", lambda *a, **k: None)
+    monkeypatch.setattr(capture, "_adb_capture", lambda *a, **k: "")
+    monkeypatch.setattr(capture, "_adb", lambda extra, serial=None: adb_calls.append(list(extra)) or True)
+
+    events = [
+        {"plain_path": "/etc/passwd.plain.db"},
+        {"plain_path": "/data/local/tmp/apkscan_db/stale.plain.db"},
+        {"plain_path": f"{remote}/../other/escape.plain.db"},
+        {"plain_path": f"{remote}/nested/sub.plain.db"},
+        {"plain_path": f"{remote}/a..b.plain.db"},
+        {"plain_path": None},
+        {"plain_path": False},
+        {"plain_path": f"{remote}/ok.plain.db"},
+    ]
+    capture._pull_exported_databases("com.example.app", tmp_path, events, "dev-1", remote_tmp_dir=remote)
+    assert pulled == [f"{remote}/ok.plain.db"]
+    for idx in range(7):
+        assert events[idx]["plain_path"] == ""
+    assert events[7]["plain_path"].endswith("ok.plain.db")
+    assert ["shell", "rm", "-rf", remote] in adb_calls
+
+
+def test_pull_exported_tmp_dir_ignores_stale_and_invalid_dirs(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """旧共享目录或非法目录不触发 ls/pull，隔离目录仅拉取安全 .plain.db 文件名。"""
+    pulled: list[str] = []
+    monkeypatch.setattr(capture, "_adb_capture", lambda extra, serial=None: "good.plain.db\n../bad.plain.db\na..b.plain.db\nnotes.txt\n")
+    monkeypatch.setattr(capture, "_adb_pull_db", lambda p, d, s=None: pulled.append(p) or (d / "x"))
+
+    for bad in (None, "", "/data/local/tmp/apkscan_db", "/data/local/tmp/fxapk_db_short", "/data/local/tmp/fxapk_db_0123456789abcdef/sub"):
+        capture._pull_exported_tmp_dir(tmp_path, "dev-1", bad)
+    assert pulled == []
+
+    remote = "/data/local/tmp/fxapk_db_fedcba9876543210"
+    capture._pull_exported_tmp_dir(tmp_path, "dev-1", remote)
+    assert pulled == [f"{remote}/good.plain.db"]
+
+
+def test_capture_cleans_isolated_exported_db_tmp_before_and_after_frida(
+    monkeypatch, tmp_path: Path
+) -> None:  # noqa: ANN001
+    """启用 Frida 时采集前后均清理同一隔离远端目录，绝不读取旧共享目录。"""
+    remote = "/data/local/tmp/fxapk_db_0011223344556677"
+    events_order: list[tuple[str, str]] = []
+    _set_capabilities(monkeypatch)
+    _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    monkeypatch.setattr(capture, "_new_exported_db_tmp", lambda: remote)
+    monkeypatch.setattr(
+        capture,
+        "_cleanup_exported_db_tmp",
+        lambda path, serial=None: (events_order.append(("cleanup", str(path))), True)[1],
+    )
+
+    def _fake_start(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        events_order.append(("start_frida", ""))
+        return None, None
+
+    monkeypatch.setattr(capture, "_start_frida_session", _fake_start)
+    monkeypatch.setattr(
+        capture,
+        "_pull_exported_databases",
+        lambda pkg, op, ev, serial=None, *, remote_tmp_dir=None: events_order.append(("pull", str(remote_tmp_dir))),
+    )
+    monkeypatch.setattr(
+        capture,
+        "_teardown_frida_session",
+        lambda *a, **k: events_order.append(("teardown_frida", "")),
+    )
+    capture.run("com.example.app", out_dir=str(tmp_path), duration=1, serial="dev-1")
+    assert ("cleanup", remote) in events_order
+    first_cleanup = events_order.index(("cleanup", remote))
+    start_idx = events_order.index(("start_frida", ""))
+    pull_idx = events_order.index(("pull", remote))
+    teardown_idx = events_order.index(("teardown_frida", ""))
+    last_cleanup = len(events_order) - 1 - events_order[::-1].index(("cleanup", remote))
+    assert first_cleanup < start_idx < pull_idx < teardown_idx < last_cleanup
