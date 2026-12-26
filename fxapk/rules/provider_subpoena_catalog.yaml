@@ -88,6 +88,20 @@ generic_templates:
       - 涉案商户号/收款账户的进件主体实名材料（含结算账户）
       - 涉案时间段的交易流水（含对手方信息、分账/清分去向）
       - 商户开通、变更记录及登录/操作日志
+  push_saas:
+    applies_to: [im]
+    evidence_to_request:
+      - 涉案应用 AppKey/AppID 对应注册主体的实名认证材料及开通时间
+      - 涉案时间段的推送下发记录（含推送内容、目标设备 RegistrationID/ClientID、下发时间与调用来源 IP）
+      - 设备注册与在线记录（RegistrationID/ClientID 对应的设备标识、上线 IP 与时间）
+      - 应用开通、配置变更记录及绑定的支付账户
+  rtc_saas:
+    applies_to: [im]
+    evidence_to_request:
+      - 涉案应用 AppID 对应注册主体的实名认证材料及开通时间
+      - 涉案时间段的频道/房间创建与加入记录（含用户 ID、接入 IP、起止时间）
+      - 云端录制、转码与存储配置及对应文件清单
+      - 应用开通、配置变更记录及绑定的支付账户
 
 providers:
   # ---- 已核验官方受理参考（references 带 reviewed_on） ----
@@ -310,7 +324,43 @@ providers:
     roles: []
     match_keywords: [agora, 声网]
     intake: {status: unverified_lead}
-    evidence_template: im_saas
+    evidence_template: rtc_saas
+
+  - provider_id: zego
+    name: 即构 ZEGO
+    market: domestic
+    categories: [im]
+    roles: []
+    match_keywords: [zego, 即构]
+    intake: {status: unverified_lead}
+    evidence_template: rtc_saas
+
+  - provider_id: jpush
+    name: 极光推送 JPush
+    market: domestic
+    categories: [im]
+    roles: []
+    match_keywords: [jpush, jiguang, 极光推送]
+    intake: {status: unverified_lead}
+    evidence_template: push_saas
+
+  - provider_id: getui
+    name: 个推 Getui
+    market: domestic
+    categories: [im]
+    roles: []
+    match_keywords: [getui, igexin, 个推]
+    intake: {status: unverified_lead}
+    evidence_template: push_saas
+
+  - provider_id: umeng_push
+    name: 友盟推送
+    market: domestic
+    categories: [im]
+    roles: []
+    match_keywords: [友盟推送, umeng push]
+    intake: {status: unverified_lead}
+    evidence_template: push_saas
 
   - provider_id: tencent_im
     name: 腾讯云 IM

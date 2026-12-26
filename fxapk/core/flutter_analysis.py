@@ -23,6 +23,20 @@ _ADMITTED_PARTIAL_OUTER_REASON = "toolchain_not_configured_aot_static_fallback"
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _IOS_APP_FRAMEWORK_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/App\.framework/App\Z")
 _IOS_FLUTTER_ENGINE_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/Flutter\.framework/Flutter\Z")
+#: Windows 桌面 Flutter：Dart AOT ``<root>/data/app.so`` 与引擎 ``<root>/flutter_windows.dll`` 同级。
+_WINDOWS_APP_SO_RE = re.compile(r"^(?:[^/]+/)*data/app\.so\Z")
+_WINDOWS_ENGINE = "flutter_windows.dll"
+_HEURISTIC_PARTIAL_REASONS = {"ios": "ios_isolate_heuristic_scan", "windows": "windows_isolate_heuristic_scan"}
+
+
+def _select_windows_flutter_app_member(ctx: Any) -> str | None:
+    """唯一一对 ``<root>/data/app.so`` + ``<root>/flutter_windows.dll``；不唯一不猜。仅 Windows ZIP 输入。"""
+    apk_path = getattr(ctx, "apk_path", "")
+    if not isinstance(apk_path, str) or not apk_path.lower().endswith(".zip"):
+        return None
+    files = {p for p in ctx.list_files() if isinstance(p, str)}
+    paired = [m for m in files if _WINDOWS_APP_SO_RE.fullmatch(m) and m[: -len("data/app.so")] + _WINDOWS_ENGINE in files]
+    return paired[0] if len(paired) == 1 else None
 
 
 def _select_ios_flutter_app_member(ctx: Any) -> str | None:
@@ -64,6 +78,8 @@ def _is_allowed_flutter_member(member: object, platform: str) -> bool:
         return False
     if platform == "ios":
         return _IOS_APP_FRAMEWORK_RE.fullmatch(member) is not None
+    if platform == "windows":
+        return _WINDOWS_APP_SO_RE.fullmatch(member) is not None
     return member == _LIBAPP_ARM64
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ASCII_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -275,7 +291,7 @@ def _validate_static_endpoints(
                     return False
                 if prov.get("runtime_observed") is not False:
                     return False
-                expected_basis = "heuristic_static" if platform == "ios" else "derived_static"
+                expected_basis = "heuristic_static" if platform in _HEURISTIC_PARTIAL_REASONS else "derived_static"
                 if prov.get("mode") != "aot_static_only" or prov.get("basis") != expected_basis:
                     return False
                 if prov.get("apk_sha256") != expected_apk_sha256:
@@ -346,7 +362,7 @@ def _validated_partial_libapp_sha256(
     if metadata.get("reason") != _ADMITTED_PARTIAL_OUTER_REASON:
         return None
     aot_static = metadata.get("aot_static")
-    expected_reason = "ios_isolate_heuristic_scan" if platform == "ios" else "canonical_isolate_only"
+    expected_reason = _HEURISTIC_PARTIAL_REASONS.get(platform, "canonical_isolate_only")
     if (
         not isinstance(aot_static, dict)
         or aot_static.get("available") is not True
@@ -370,7 +386,7 @@ def run_flutter_stage(state: Any) -> None:
     mode = state.config.flutter
     if mode not in {"auto", "off", "required"}:
         raise ValueError("invalid_flutter_mode")
-    if state.platform not in {"android", "ios"}:
+    if state.platform not in {"android", "ios", "windows"}:
         return
     ios_dir_unsupported = False
     selected_ios_member: str | None = None
@@ -384,6 +400,10 @@ def run_flutter_stage(state: Any) -> None:
         else:
             selected_ios_member = _select_ios_flutter_app_member(state.ctx)
             identified = selected_ios_member is not None
+    elif state.platform == "windows":
+        # 变量名沿用：下游对“钉死成员”的核验对 iOS 与 Windows 相同。
+        selected_ios_member = _select_windows_flutter_app_member(state.ctx)
+        identified = selected_ios_member is not None
     else:
         framework = state.meta.get("app_framework", {})
         own = framework.get("own_code_libs", []) if isinstance(framework, dict) else []
@@ -437,7 +457,7 @@ def run_flutter_stage(state: Any) -> None:
                             metadata = {"schema_version": "fxapk-flutter/1", "status": "failed",
                                         "reason": "apk_identity_mismatch", "runtime_observed": False}
                         elif (
-                            state.platform == "ios"
+                            state.platform in ("ios", "windows")
                             and selected_ios_member is not None
                             and isinstance(source.get("libapp"), dict)
                             and source["libapp"].get("member") != selected_ios_member
@@ -551,19 +571,21 @@ def run_flutter_stage(state: Any) -> None:
                                     if isinstance(raw_gaps, list)
                                     else []
                                 )
-                                partial_gap = (
-                                    "ios_isolate_heuristic_scan"
-                                    if state.platform == "ios"
-                                    else "canonical_isolate_only"
+                                partial_gap = _HEURISTIC_PARTIAL_REASONS.get(
+                                    state.platform, "canonical_isolate_only"
                                 )
                                 if is_partial and partial_gap not in gaps:
                                     gaps.append(partial_gap)
+                                trunc_gap = (
+                                    "windows_scan_budget_truncated" if state.platform == "windows"
+                                    else "ios_scan_budget_truncated"
+                                )
                                 if (
                                     aot_static is not None
                                     and aot_static.get("scan_truncated")
-                                    and "ios_scan_budget_truncated" not in gaps
+                                    and trunc_gap not in gaps
                                 ):
-                                    gaps.append("ios_scan_budget_truncated")
+                                    gaps.append(trunc_gap)
                                 if url_budget_truncated and "url_budget_truncated" not in gaps:
                                     gaps.append("url_budget_truncated")
                                 if term_budget_truncated and "business_term_budget_truncated" not in gaps:

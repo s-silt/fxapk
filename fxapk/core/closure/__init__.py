@@ -75,9 +75,18 @@ from fxapk.core.closure.layers import (
     _runtime_layer as _runtime_layer,
     _single_target_closure as _single_target_closure,
     assemble_target_closure as assemble_target_closure,
+    historical_projection,
+)
+from fxapk.core.closure.expansion import (
+    build_origin_check_plan,
+    ct_related,
+    registration_age,
+    signing_reference_epoch,
+    tls_pair_clusters,
 )
 from fxapk.core.closure.sources import (
     _MAX_RESOLVED_IPS_PER_TARGET as _MAX_RESOLVED_IPS_PER_TARGET,
+    _build_historical_resolution_targets as _build_historical_resolution_targets,
     _enrich_resolved_ips as _enrich_resolved_ips,
     _enrichers_to_run as _enrichers_to_run,
     _ensure_source_status_coverage as _ensure_source_status_coverage,
@@ -318,6 +327,7 @@ def close_report(
         _ensure_source_status_coverage(endpoint, typed_enrichers, config)
         if endpoint.kind == "domain":
             _enrich_resolved_ips(endpoint, typed_enrichers, config, budget=budget)
+            _build_historical_resolution_targets(endpoint, config.incident_at)
         # 顶层归因在逐 IP 富化之后再建，才能吸收 resolved_ip_enrichment（P1-3：否则文书/摘要读顶层恒 unknown）。
         _set_attribution(endpoint)
 
@@ -331,6 +341,13 @@ def close_report(
         assemble_target_closure(endpoint, **strict_kwargs)
         for endpoint in selected
     ]
+    signing_reference = signing_reference_epoch(report.meta)
+    known_values = frozenset(str(ep.value).strip().lower() for ep in report.endpoints)
+    for endpoint, target in zip(selected, targets):
+        if endpoint.kind == "domain":
+            target["historical_resolution_targets"] = historical_projection(endpoint.enrichment)
+            target["registration_age"] = registration_age(endpoint.enrichment, signing_reference)
+            target["ct_related"] = ct_related(endpoint, known_values)
     closure = evaluate_closure(
         report,
         targets,
@@ -340,6 +357,8 @@ def close_report(
     )
     if budget is not None:
         closure["source_budget"] = budget.snapshot()
+    closure["origin_check_plan"] = build_origin_check_plan(targets, list(report.endpoints), mode=config.mode)
+    closure["reverse_proxy_clusters"] = tls_pair_clusters(list(report.endpoints))
     report.meta["closure"] = closure
     _refresh_derived_views(report, online=config.online)
     _update_target_leads(report, targets)

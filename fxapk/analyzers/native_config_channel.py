@@ -22,6 +22,7 @@ import re
 from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import app_so_paths, iter_bounded_so_bytes
+from fxapk.config.algo_channel import bridge_native_templates
 from fxapk.core.gobuildinfo import parse_go_buildinfo
 from fxapk.core.models import AnalyzerResult, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
@@ -187,6 +188,8 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
             "missing_inputs": missing,
             "build": build,
             "url_derivable": not missing,
+            # 日期轮换桶桥接：模板 → fxapk config-channel 的基域 / 路径 / 日期桶输入（前缀不猜）。
+            "algo_channel_bridge": bridge_native_templates(templates, crypto_hits, missing),
             "next_actions": self._next_actions(missing),
         }
 

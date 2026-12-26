@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -165,11 +166,16 @@ def _letter_catalog() -> dict[str, Any]:
     """每次套打只载一次目录（含 bad-shape 容错），供 match/route/template 全链复用。"""
     return load_provider_subpoena_catalog()
 
+#: 可按 SDK 标的名匹配的服务模板（受文机关是母公司、无法区分同主体的不同服务时）。
+_TARGET_MATCHED_TEMPLATES = frozenset({"push_saas", "rtc_saas"})
+
+
 def catalog_appendix_lines(hint_text: str,
                            attribution: dict[str, Any] | None = None,
                            catalog: dict[str, Any] | None = None,
                            allow_infra: bool = True,
-                           sms_service: bool = False) -> list[str]:
+                           sms_service: bool = False,
+                           saas_target: str = "") -> list[str]:
     """按受文机关文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
 
     只引用：已核验官方出版物的**离线书目**（publisher/title/reviewed_on，不内嵌、不重构
@@ -187,6 +193,12 @@ def catalog_appendix_lines(hint_text: str,
     通道清单，既不出基础设施清单也不当作其他服务。
     """
     matches = match_catalog_providers(hint_text, catalog)
+    if saas_target and not sms_service:
+        # 只用标的名补推送/RTC 服务条目；IM 等既有路由仍只按受文机关匹配。
+        seen = {m.get("provider_id") for m in matches}
+        matches += [m for m in match_catalog_providers(saas_target, catalog)
+                    if m.get("evidence_template") in _TARGET_MATCHED_TEMPLATES
+                    and not m.get("roles") and m.get("provider_id") not in seen]
     if sms_service:
         matches = [m for m in matches if "sms" in m.get("categories", [])]
     elif not allow_infra:
@@ -1130,6 +1142,29 @@ def _build_body_md(
     return "\n".join(lines).rstrip() + "\n"
 
 
+_UTC8 = timezone(timedelta(hours=8))
+OBSERVATION_WINDOW_HEADING = "## 观测时间窗与时钟校准"
+
+
+def _observation_window_lines(lead: dict[str, Any], clock_skew_ms: object) -> list[str]:
+    """线索证据观测时刻的起止（UTC+8，整数秒）与采集设备时钟偏移。只渲染进本地文书。"""
+    stamps: dict[int, str] = {}
+    for ref in lead.get("source_refs") or []:
+        value = ref.get("observed_at") if isinstance(ref, dict) else None
+        # NaN 比较恒假被这里滤掉；inf 与越界值在下面换算时逐条丢弃。
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
+            continue
+        try:
+            stamps[int(value)] = datetime.fromtimestamp(int(value), tz=_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            # 超出平台可表示范围的时间戳（含 UTC+8 换算后越界）：逐条丢弃，不影响其余时间与整封文书。
+            logger.debug("观测时间无法换算 UTC+8，已跳过：%r", value)
+
+    window = f"{stamps[min(stamps)]} 至 {stamps[max(stamps)]}（UTC+8）" if stamps else "未记录观测时间"
+    skew = f"{clock_skew_ms} ms" if type(clock_skew_ms) is int else "未测量"
+    return [OBSERVATION_WINDOW_HEADING, "", f"- 观测时间窗：{window}", f"- 采集设备时钟偏移: {skew}"]
+
+
 def _lead_to_letter(
     lead: dict[str, Any],
     templates: dict[str, dict[str, str]],
@@ -1137,6 +1172,7 @@ def _lead_to_letter(
     restored_index: set[tuple[str, str, str]] | None = None,
     *,
     _verified_subpoena_hop: dict[str, Any] | None = None,
+    clock_skew_ms: object = None,
 ) -> dict[str, Any]:
     """把单条可办案化 Lead 套打成文书 dict（字段见模块 docstring）。
 
@@ -1209,13 +1245,15 @@ def _lead_to_letter(
     # 厂商受理目录附录：只按受文机关离线匹配（subject 多为注册人/备案主体，母品牌/人名
     # 不是基础设施证据）；非基础设施类线索（CONTACT/凭据/签名等）不展开云/CDN/DNS 附录；
     # 目录每次套打只载一次。
+    sdk_service = category.strip().upper() == "SDK_SERVICE"
     catalog_lines = catalog_appendix_lines(
         recipient,
         attribution if isinstance(attribution, dict) else None,
         catalog=_letter_catalog(),
         allow_infra=category.strip().upper() in _INFRA_LEAD_CATEGORIES,
-        sms_service=(category.strip().upper() == "SDK_SERVICE"
-                     and bool(_SMS_LABEL.search(target))),
+        sms_service=(sdk_service and bool(_SMS_LABEL.search(target))),
+        # SDK 线索的受文机关常是母公司（同一主体可能同时提供推送与统计），服务身份在标的名里。
+        saas_target=target if sdk_service else "",
     )
     if catalog_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"
@@ -1225,6 +1263,8 @@ def _lead_to_letter(
     )
     if review_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(review_lines).rstrip() + "\n"
+    # 时间窗与时钟校准放在全部附录之后（文书末尾）。
+    body_md = body_md.rstrip() + "\n\n" + "\n".join(_observation_window_lines(lead, clock_skew_ms)) + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,
@@ -1277,6 +1317,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     attr_index = _attribution_index(report)  # {端点 value: 五层归因}，按 Lead.value 关联进正文
     # 人工放行索引：文书正文要写「本条系人工放行」——最危险的消费面，必须显式。
     restored_index = restore_index(report.get("meta"))
+    meta = report.get("meta")
+    clock_skew_ms = meta.get("device_clock_skew_ms") if isinstance(meta, dict) else None
     pending_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     for hop in pending_hops:
         hop_prov = _project_subpoena_hop(hop)
@@ -1318,6 +1360,7 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 attr_index,
                 restored_index,
                 _verified_subpoena_hop=pending_by_key.get(dedup_key),
+                clock_skew_ms=clock_skew_ms,
             )
             out.append(letter)
             emitted_keys.add(dedup_key)
@@ -1348,6 +1391,7 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                     attr_index,
                     restored_index,
                     _verified_subpoena_hop=hop_provenance,
+                    clock_skew_ms=clock_skew_ms,
                 )
             )
             emitted_keys.add(dedup_key)

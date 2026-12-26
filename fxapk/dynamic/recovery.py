@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import re
+import struct
 import sys
 import tempfile
 import time
@@ -249,6 +250,130 @@ def select_memory_ranges_from_maps(
     return selected
 
 
+def locate_apk_mapped_native_libs(raw_maps: str, apk: Path, package: str, *, max_rows: int = 64) -> list[dict[str, Any]]:
+    """``extractNativeLibs="false"`` 时 ``.so`` 直接从 ``base.apk`` 映射：按 maps 的文件偏移定位成员。
+
+    只认 ``…/base.apk`` 的映射行（``apk`` 须为同一 base APK）；偏移落在某个未压缩 ``lib/<abi>/*.so`` 成员的数据区内
+    才记一行（``map_start`` 即该 ``.so`` 在进程内的基址 + ``member_offset``）。读不到 APK 或无命中返回空表。
+    """
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(apk) as archive:
+            spans = []
+            with apk.open("rb") as stream:
+                for info in archive.infolist():
+                    if not (info.filename.startswith("lib/") and info.filename.endswith(".so")) or info.compress_type != 0:
+                        continue
+                    stream.seek(info.header_offset)
+                    header = stream.read(30)
+                    if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                        continue
+                    name_len, extra_len = struct.unpack_from("<HH", header, 26)
+                    data = info.header_offset + 30 + name_len + extra_len
+                    spans.append((data, data + info.file_size, info.filename))
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in raw_maps.splitlines():
+        parts = line.split(None, 5)
+        # 只有 base.apk 的成员表可用：split_*.apk 的同偏移不属于 base.apk 的成员。
+        mapped = parts[5].strip() if len(parts) >= 6 else ""
+        # 安装目录形如 /data/app/[~~x/]<package>-<suffix>/base.apk：只认目标包的安装目录。
+        if not mapped.endswith("/base.apk") or not mapped.rsplit("/", 2)[-2].startswith(package + "-"):
+            continue
+        try:
+            start, end = (int(v, 16) for v in parts[0].split("-", 1))
+            offset = int(parts[2], 16)
+        except ValueError:
+            logger.debug("[recovery] 跳过无法解析的 maps 行：%s", parts[0])
+            continue
+        for lo, hi, member in spans:
+            if lo <= offset < hi:
+                rows.append({"member": member, "member_offset": offset - lo, "map_start": hex(start),
+                             "map_end": hex(end), "perms": parts[1], "file_offset": hex(offset),
+                             "mapped_apk": parts[5].strip()})
+                break
+        if len(rows) >= max_rows:
+            break
+    return rows
+
+
+_CDEX_MAX_STRINGS = 65536
+_CDEX_MAX_STRING_BYTES = 4096
+_CDEX_MAX_TOTAL_BYTES = 4 * 1024**2
+
+
+def _mutf8(data: bytes) -> str | None:
+    """Modified UTF-8 (``C0 80`` 表示 NUL、补充平面用代理对) → str；不合法返回 None。"""
+    try:
+        text = data.replace(b"\xc0\x80", b"\x00").decode("utf-8", errors="surrogatepass")
+        return text.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+    except UnicodeError:
+        return None
+
+
+def extract_compact_dex_strings(raw: bytes, start: int, *, budget: list[int] | None = None,
+                                count_budget: list[int] | None = None) -> tuple[list[str], dict[str, Any]]:
+    """读 ``raw[start:]`` 处 CompactDex 的字符串表（Android 12–16 vdex 内 cdex 共享数据区）。
+
+    CompactDex 的 ``string_data_off`` 相对 ``begin + data_off``（多个 cdex 共用的共享数据区）。
+    只读落在已采集字节内的条目；越界计入 ``out_of_range``，不猜测、不补读。``budget`` 为
+    跨文件共享的剩余字节数，``count_budget`` 为跨文件共享的剩余条数（均为单元素列表）。
+    """
+    stats: dict[str, Any] = {"string_ids": 0, "strings_extracted": 0, "out_of_range": 0, "invalid": 0,
+                             "truncated": False}
+    if start + 0x70 > len(raw):
+        stats["invalid"] = 1
+        return [], stats
+    ids_size, ids_off = struct.unpack_from("<II", raw, start + 0x38)
+    data_size, data_off = struct.unpack_from("<II", raw, start + 0x68)
+    stats["string_ids"] = ids_size
+    remaining = budget if budget is not None else [_CDEX_MAX_TOTAL_BYTES]
+    left = count_budget if count_budget is not None else [_CDEX_MAX_STRINGS]
+    out: list[str] = []
+    data_base = start + data_off
+    data_end = data_base + data_size
+    for i in range(ids_size):
+        if left[0] <= 0:
+            stats["truncated"] = True
+            break
+        id_pos = start + ids_off + 4 * i
+        if id_pos + 4 > len(raw):
+            stats["out_of_range"] += ids_size - i
+            break
+        pos = data_base + struct.unpack_from("<I", raw, id_pos)[0]
+        if not data_base <= pos < data_end:
+            stats["invalid"] += 1  # 指向共享数据区之外：表本身不一致
+            continue
+        if pos >= len(raw):
+            stats["out_of_range"] += 1
+            continue
+        uleb_end = pos
+        while uleb_end < len(raw) and raw[uleb_end] & 0x80 and uleb_end - pos < 4:  # uleb128 utf16_size（≤5 字节）
+            uleb_end += 1
+        if uleb_end >= len(raw) or raw[uleb_end] & 0x80:
+            stats["invalid"] += 1
+            continue
+        pos = uleb_end + 1
+        end = raw.find(b"\x00", pos, min(len(raw), data_end, pos + _CDEX_MAX_STRING_BYTES + 1))
+        if end < 0:
+            stats["out_of_range" if pos + _CDEX_MAX_STRING_BYTES >= len(raw) else "invalid"] += 1
+            continue
+        if end - pos > remaining[0]:
+            stats["truncated"] = True
+            break
+        text = _mutf8(raw[pos:end])
+        if text is None:
+            stats["invalid"] += 1
+            continue
+        remaining[0] -= end - pos
+        left[0] -= 1
+        out.append(text)
+    stats["strings_extracted"] = len(out)
+    return out, stats
+
+
 def _identity(serial: str, pid: int, process_name: str) -> dict:
     name = _adb(serial, f"cat /proc/{pid}/cmdline", 65536).split("\x00")[0].strip()
     if name != process_name:
@@ -368,6 +493,8 @@ def capture(config: dict, folder: Path) -> dict:
     events = folder / "events.jsonl"
     seen: dict[str, str] = {}
     received_bytes = 0
+    cdex_budget = [_CDEX_MAX_TOTAL_BYTES]
+    cdex_count_budget = [_CDEX_MAX_STRINGS]
 
     def save_dex(data: bytes, address: str) -> None:
         nonlocal received_bytes
@@ -411,11 +538,25 @@ def capture(config: dict, folder: Path) -> dict:
                     break
                 cstart = cmatch.start()
                 clen = int.from_bytes(raw[cstart + 32:cstart + 36], "little") if cstart + 36 <= len(raw) else 0
-                receipt["compact_dex_inventory"].append({
+                strings, cstats = extract_compact_dex_strings(raw, cstart, budget=cdex_budget,
+                                                              count_budget=cdex_count_budget)
+                row: dict[str, Any] = {
                     "address": hex(address + cstart),
                     "magic": cmatch.group(0).rstrip(b"\x00").decode("ascii", errors="replace"),
                     "file_size": clen,
-                })
+                    **cstats,
+                }
+                if strings:
+                    strings_path = folder / "cdex_strings" / f"{address + cstart:x}.json"
+                    strings_path.parent.mkdir(exist_ok=True)
+                    payload = json.dumps(strings, ensure_ascii=False).encode("utf-8")
+                    strings_path.write_bytes(payload)
+                    row.update(strings_file=str(strings_path.resolve()), strings_sha256=sha256(payload))
+                if cstats["out_of_range"]:
+                    receipt["reason_codes"].append("cdex_shared_data_outside_selected_range")
+                if cstats["truncated"]:
+                    receipt["reason_codes"].append("cdex_string_budget")
+                receipt["compact_dex_inventory"].append(row)
         events.write_text(json.dumps({"type": "end", "run_id": run_id, "seq": 1, "backend": "proc_mem"}) + "\n", encoding="utf-8")
         if config.get("jni"):
             receipt["reason_codes"].append("proc_mem_does_not_observe_jni")
@@ -525,7 +666,12 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
     if execution["state"] != "ok":
         captured.update(state=execution["state"], reason_codes=sorted(set(captured.get("reason_codes", []) + execution["reason_codes"])))
         write_json(capture_path, captured)
-    stage("capture", captured["state"], captured.get("reason_codes", []))
+    maps_path = capture_dir / "maps.txt"
+    target_package = str(plan["capture"].get("process_name") or "").split(":", 1)[0]
+    apk_native = (locate_apk_mapped_native_libs(maps_path.read_text(encoding="utf-8"), apk, target_package)
+                  if maps_path.is_file() and target_package else [])
+    stage("capture", captured["state"], captured.get("reason_codes", []),
+          **({"apk_mapped_native_libs": apk_native} if apk_native else {}))
     tasks = []
     seen = set()
     identity_changed = "runtime_identity_changed" in (captured.get("reason_codes") or [])

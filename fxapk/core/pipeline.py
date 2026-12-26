@@ -50,6 +50,7 @@ from fxapk.core.meta_contract import (
 )
 from fxapk.core.hub import StageHub, StageRegistry, StageSpec
 from fxapk.core.registry import (
+    deferred_to_case_close,
     detect_capabilities,
     discover_analyzers,
     discover_enrichers,
@@ -950,6 +951,9 @@ def _stage_enrich(state: _PipelineState) -> None:
         return
 
     all_discovered = list(discover_enrichers())
+    # case_close_strict 源只在 case close / enrich batch 运行；普通解析即便开深度富化也只留 deferred 记录。
+    strict_case_close = [e for e in all_discovered if getattr(e, "case_close_strict", False)]
+    ordinary_enrichers = [e for e in all_discovered if not getattr(e, "case_close_strict", False)]
     mode = getattr(config, "mode", ANALYSIS_MODE_PASSIVE)
     deep_enrich_cfg = getattr(config, "deep_enrich", None)
     if deep_enrich_cfg is True:
@@ -972,14 +976,14 @@ def _stage_enrich(state: _PipelineState) -> None:
 
     discovered = [
         enricher
-        for enricher in all_discovered
-        if (use_deep_enrich or not getattr(enricher, "case_close_only", False))
+        for enricher in ordinary_enrichers
+        if (use_deep_enrich or not deferred_to_case_close(enricher))
         and _phase_allowed(enricher)
     ]
-    case_close_only = (
+    case_close_only = strict_case_close + (
         []
         if use_deep_enrich
-        else [enricher for enricher in all_discovered if getattr(enricher, "case_close_only", False)]
+        else [enricher for enricher in ordinary_enrichers if deferred_to_case_close(enricher)]
     )
     excluded_endpoints = [
         endpoint
@@ -1146,9 +1150,10 @@ def _stage_enrich(state: _PipelineState) -> None:
             len(names),
             names,
         )
+    mark_enrichment_skipped(targets, strict_case_close, reason="deferred_case_close")
     state.enricher_status = enrich_selected_targets(
         targets,
-        all_discovered,
+        ordinary_enrichers,
         mode=mode,
         include_case_close=use_deep_enrich,
         provider_limits=DEFAULT_ANALYZE_PROVIDER_LIMITS,

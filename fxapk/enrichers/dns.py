@@ -349,6 +349,7 @@ class DnsEnricher(BaseEnricher):
     """对域名端点做 DNS 富化（DoH A 记录 + 每 IP 托管归属）。"""
 
     name = "dns"
+    zero_key_public = True
     applies_to = ["domain"]
 
     def __init__(self) -> None:

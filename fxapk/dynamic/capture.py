@@ -1857,6 +1857,7 @@ def _capture(
         apk_sha256=sample_sha256,
     )]
     addressing_events = addressing_sessions[-1].snapshot() if addressing_sessions else []
+    clock_skew_ms = _device_clock_skew_ms(serial)
     report_path = _write_runtime_report(
         package,
         out_path,
@@ -1879,6 +1880,7 @@ def _capture(
         runtime_variant=runtime_variant,
         ui_observations=ui_observations,
         process_observations=process_observations,
+        device_clock_skew_ms=clock_skew_ms,
         capture_context={
             "script_sha256": probe_cov.get("script_sha256"),
             "package": probe_cov.get("requested_package"),
@@ -2097,6 +2099,22 @@ def _adb(extra: list[str], serial: str | None = None) -> bool:
 
 
 
+
+
+def _device_clock_skew_ms(serial: str | None = None) -> int | None:
+    """设备时钟减宿主机时钟（整数毫秒；正值 = 设备时钟快）。
+
+    宿主机时刻取 ``adb shell date +%s%3N`` 往返的中点。设备 ``date`` 不支持毫秒（输出不是 13 位数字）
+    或 adb 取数失败 → None（不猜精度，由下游记「未测量」）。
+    """
+    before = time.time_ns() // 1_000_000
+    output = _adb_capture(["shell", "date", "+%s%3N"], serial)
+    after = time.time_ns() // 1_000_000
+    text = (output or "").strip()
+    if not re.fullmatch(r"\d{13}", text):
+        logger.debug("[capture] 设备时钟偏移未测量：date 输出 %r", text[:32])
+        return None
+    return int(text) - (before + after) // 2
 
 
 def _adb_capture(extra: list[str], serial: str | None = None) -> str | None:
@@ -5401,6 +5419,7 @@ def _write_runtime_report(
     capture_context: dict[str, Any] | None = None,
     config_body_artifacts: list[dict[str, Any]] | None = None,
     addressing_events: list[dict[str, Any]] | None = None,
+    device_clock_skew_ms: int | None = None,
 ) -> str:
     """把运行时端点写成 out/runtime_report.json（复用 report.json 的序列化）。
 
@@ -5481,6 +5500,7 @@ def _write_runtime_report(
         # P0-a：original-runtime（未注入行为修改 shim，观测＝样本自发行为）/ modified-runtime（注入了
         # 反检测 shim，观测被我方诱导）。缺省 original-runtime；始终输出（与其余字段同款）。
         "runtime_variant": runtime_variant,
+        **({"device_clock_skew_ms": device_clock_skew_ms} if type(device_clock_skew_ms) is int else {}),
         # P0-4：结构化采集信号（proxy_set/floor_started/floor_pulled/hook_ready/mitm_bytes/
         # endpoint_total/degraded），供下游/人工判这次抓包哪路成了、哪路降级，杜绝"假成功"。
         "capture_signals": dict(capture_signals or {}),

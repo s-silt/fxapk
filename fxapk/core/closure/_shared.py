@@ -39,8 +39,14 @@ class ClosureConfig:
     require_dynamic: bool | None = None
     max_source_calls: int | None = None
     strict_unmodified_closure: bool = False
+    #: 案发时点（epoch 整数秒）。历史被动 DNS 只有区间覆盖它时才可作当前案件证据；None = 未提供。
+    incident_at: int | None = None
 
     def __post_init__(self) -> None:
+        if self.incident_at is not None and (
+            type(self.incident_at) is not int or self.incident_at < 0
+        ):
+            raise ValueError("incident_at must be a non-negative integer epoch second")
         if self.max_source_calls is not None and (type(self.max_source_calls) is not int or self.max_source_calls < 0):
             raise ValueError("invalid_total_source_budget")
         if self.mode not in ANALYSIS_MODES:

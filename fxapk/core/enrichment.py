@@ -21,7 +21,7 @@ import psutil
 import requests
 from collections.abc import Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from fxapk.core import forensic, infra
 from fxapk.core.models import (
@@ -33,7 +33,7 @@ from fxapk.core.models import (
     OBSERVED_CONTACT_SOURCES,
     endpoint_value_matches_kind,
 )
-from fxapk.core.registry import BaseEnricher
+from fxapk.core.registry import BaseEnricher, deferred_to_case_close
 from fxapk.core.enrichment_budget import EnrichmentBudget
 from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.core.admission import admitted_refs, evaluate_usage
@@ -1039,7 +1039,7 @@ def _mark_case_close_deferred(
     只标**适用于该端点类型**的源（``applies_to`` 匹配），且**不覆盖**已有状态——
     本轮真跑过的结果永远优先。
     """
-    deferred = [e for e in enrichers if getattr(e, "case_close_only", False)]
+    deferred = [e for e in enrichers if deferred_to_case_close(e)]
     if not deferred:
         return
     for endpoint in endpoints:
@@ -1212,7 +1212,7 @@ def enrich_selected_targets(
     selected = [
         enricher
         for enricher in enrichers
-        if (include_case_close or not getattr(enricher, "case_close_only", False))
+        if (include_case_close or not deferred_to_case_close(enricher))
         and (phases is None or _enricher_phase(enricher) in phases)
     ]
     if not include_case_close:
@@ -1223,7 +1223,7 @@ def enrich_selected_targets(
         excluded_phase = [
             enricher
             for enricher in enrichers
-            if (include_case_close or not getattr(enricher, "case_close_only", False))
+            if (include_case_close or not deferred_to_case_close(enricher))
             and _enricher_phase(enricher) not in phases
         ]
         if excluded_phase:
@@ -1312,6 +1312,15 @@ def enrich_selected_targets(
         if not _provider_configured(enricher):
             _retire_provider_observation(endpoint, provider, reason="credential_not_configured")
             source_status[provider] = {"status": "disabled", "reason": "credential_not_configured"}
+            return False
+        # 源自身的本地前置条件（如速率策略）不满足时，在预算准入之前记状态，不占用结案预算。
+        preflight = getattr(enricher, "preflight_status", None)
+        blocked = cast("tuple[str, str] | None", preflight() if callable(preflight) else None)
+        if blocked is not None:
+            status, error_type = blocked
+            _retire_provider_observation(endpoint, provider, reason=error_type)
+            # 与富化器自身返回该状态时的记录形状一致（status + error_type）。
+            source_status[provider] = {"status": status, "error_type": error_type}
             return False
         allowed = allowed_endpoint_ids.get(provider)
         if allowed is not None and id(endpoint) not in allowed:

@@ -84,6 +84,75 @@ _coverage.perform('okhttp', function () {
         }
     });
 
+    // --- 异步路径：RealCall.enqueue(Callback)，同一 originalRequest，不改回调 ---
+    realCallNames.forEach(function (cn) {
+        try {
+            var RealCallAsync = Java.use(cn);
+            if (!RealCallAsync.enqueue) { _coverage.registrationError('okhttp', 'enqueue'); return; }
+            _coverage.attempted('okhttp', 'enqueue');
+            RealCallAsync.enqueue.implementation = function (callback) {
+                _coverage.trigger('okhttp', 'enqueue');
+                try {
+                    var req = null;
+                    try { req = this.request(); } catch (e) {}
+                    if (req === null) { try { req = this.originalRequest.value; } catch (e2) {} }
+                    dumpRequest(req, cn + '.enqueue');
+                } catch (e) {}
+                return this.enqueue(callback);
+            };
+            _coverage.installed('okhttp', 'enqueue');
+            console.log('[apkscan] OkHttp ' + cn + '.enqueue hooked');
+        } catch (e) {
+            _coverage.registrationError('okhttp', 'enqueue');
+        }
+    });
+
+    // --- RealWebSocket 只读帧观察：长连接下发的账户 / 链上地址；调用原实现、不改帧 ---
+    var _ws_count = 0;
+    var _WS_CAP = 1500;
+    function wsEmit(ws, direction, opcode, text, where) {
+        try {
+            if (_ws_count >= _WS_CAP) { _coverage.drop('okhttp', 'events'); return; }
+            if (text === null || text === undefined) return;
+            var url = null;
+            try { url = '' + ws.originalRequest.value.url().toString(); } catch (e) {}
+            if (url === null) return;
+            _ws_count += 1;
+            send({type: 'apkscan-credential', source: 'okhttp-websocket', url: url, direction: direction,
+                  opcode: opcode, body: clipStr(text, 65536), where: where, ts: Date.now()});
+        } catch (e) {}
+    }
+    function byteStringText(bs) {
+        try { return '' + bs.utf8(); } catch (e) { return null; }
+    }
+    ['okhttp3.internal.ws.RealWebSocket'].forEach(function (cn) {
+        try {
+            var Ws = Java.use(cn);
+            _coverage.attempted('okhttp', 'websocket');
+            var installed = 0;
+            [['onReadMessage', 'java.lang.String', 'in', 'text'], ['onReadMessage', 'okio.ByteString', 'in', 'binary'],
+             ['send', 'java.lang.String', 'out', 'text'], ['send', 'okio.ByteString', 'out', 'binary']].forEach(function (spec) {
+                try {
+                    var method = Ws[spec[0]].overload(spec[1]);
+                    method.implementation = function (arg) {
+                        _coverage.trigger('okhttp', 'websocket');
+                        var result = method.call(this, arg);
+                        // send() 返回 false 表示帧未入队（连接已关或缓冲满）：不记为已发送。
+                        if (!(spec[0] === 'send' && result === false)) {
+                            wsEmit(this, spec[2], spec[3], spec[3] === 'text' ? ('' + arg) : byteStringText(arg), cn + '.' + spec[0]);
+                        }
+                        return result;
+                    };
+                    installed += 1;
+                } catch (e) {}
+            });
+            if (installed) { _coverage.installed('okhttp', 'websocket'); console.log('[apkscan] OkHttp RealWebSocket hooked'); }
+            else _coverage.registrationError('okhttp', 'websocket');
+        } catch (e) {
+            _coverage.registrationError('okhttp', 'websocket');
+        }
+    });
+
     // --- 备路径：RealInterceptorChain.proceed(request) 的首个 request（app interceptor 之前）---
     // 仅在最外层（index 小）dump，避免每个 interceptor 都回传一遍同一请求。
     var chainNames = ['okhttp3.internal.http.RealInterceptorChain',

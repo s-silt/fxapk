@@ -128,6 +128,9 @@ class BgpTopologyEnricher(BaseEnricher):
     name = "bgp_topology"
     applies_to = ["ip"]
     active = False
+    #: 只在 case close / enrich batch 运行（普通解析即便开深度富化也推迟）；缺速率策略仍在请求前记 disabled。
+    case_close_only = True
+    case_close_strict = True
     #: 最坏情况请求数（批量预算按上界计，不是 1）。
     request_budget = MAX_REQUESTS
 
@@ -291,6 +294,15 @@ class BgpTopologyEnricher(BaseEnricher):
             data={"_source_status": status, "_error_type": error_type},
         )
 
+    def preflight_status(self) -> tuple[str, str] | None:
+        """本地速率策略前置检查：两个固定 origin 缺策略 → disabled；配置非法 → failed。不发请求。"""
+        try:
+            if any(controller_for(origin) is None for origin in REQUIRED_ORIGINS):
+                return ("disabled", "rate_policy_missing")
+        except RequestThrottled:
+            return ("failed", "invalid_rate_configuration")
+        return None
+
     def enrich(self, ep: Endpoint) -> EnrichmentResult:
         text = (ep.value or "").strip()
         if "%" in text:
@@ -303,11 +315,9 @@ class BgpTopologyEnricher(BaseEnricher):
                 or ip.is_unspecified):
             return self._fail("skipped", "ineligible_ip")
         # 在任何网络之前 fail-closed：两个固定 origin 都须有显式速率策略。
-        try:
-            if any(controller_for(origin) is None for origin in REQUIRED_ORIGINS):
-                return self._fail("disabled", "rate_policy_missing")
-        except RequestThrottled:
-            return self._fail("failed", "invalid_rate_configuration")
+        blocked = self.preflight_status()
+        if blocked is not None:
+            return self._fail(*blocked)
 
         used = [0]
         try:

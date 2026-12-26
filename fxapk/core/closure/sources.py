@@ -18,16 +18,22 @@ import ipaddress
 import os
 from typing import Mapping, Sequence
 
-from fxapk.core.models import ANALYSIS_MODE_PASSIVE, Endpoint
+from fxapk.core.models import ANALYSIS_MODE_PASSIVE, Endpoint, EvidenceScope
 from fxapk.core.source_status import normalize_source_status, provider_payload_if_hit
 
 from fxapk.core.closure._shared import ClosureConfig, _mapping
+from fxapk.core.closure.historical import (
+    HISTORICAL_DNS_SOURCE,
+    predates_registration,
+    to_epoch_seconds,
+    window_scope,
+)
 from fxapk.core.closure.layers import _normalize_source_status
 
 _MAX_RESOLVED_IPS_PER_TARGET = 8
 
-#: 路由拓扑是纯信息性被动富化：不进结案源调度、不消耗结案预算、不参与结案严格核算。
-#: 它在 analyze 期的普通被动富化（CappedSession 直连）里独立运行；这里只保真它已有的观测。
+#: 路由拓扑是纯信息性被动富化：只在 case close / enrich batch 调度（普通 analyze 记 deferred_case_close），
+#: 缺速率策略时在预算准入前记 disabled；它的非 hit 状态隔离到补充状态，不参与结案严格核算。
 _TOPOLOGY_PROVIDER = "bgp_topology"
 
 
@@ -61,8 +67,6 @@ def _enrichers_to_run(
         enricher
         for enricher in enrichers
         if endpoint.kind in (getattr(enricher, "applies_to", []) or [])
-        # 信息性拓扑不进结案重跑调度：它的缺失不得触发结案期请求或预算消耗。
-        and str(getattr(enricher, "name", "")) != _TOPOLOGY_PROVIDER
     ]
     if refresh:
         return applicable
@@ -99,6 +103,12 @@ def _ensure_source_status_coverage(
         topology = normalize_source_status(raw_statuses[_TOPOLOGY_PROVIDER])
         if topology.get("status") == "hit":
             raw_statuses[_TOPOLOGY_PROVIDER] = topology
+            # 本轮命中取代此前隔离的非 hit 观测，避免旧补充状态继续遮蔽拓扑投影。
+            supplemental = endpoint.enrichment.get("supplemental_source_status")
+            if isinstance(supplemental, dict):
+                supplemental.pop(_TOPOLOGY_PROVIDER, None)
+                if not supplemental:
+                    del endpoint.enrichment["supplemental_source_status"]
         else:
             del raw_statuses[_TOPOLOGY_PROVIDER]
             supplemental = endpoint.enrichment.setdefault("supplemental_source_status", {})
@@ -360,3 +370,87 @@ def _enrich_resolved_ips(
         resolved[transient.value] = transient.enrichment
     if resolved:
         endpoint.enrichment["resolved_ip_enrichment"] = resolved
+
+
+#: 带被动 DNS 历史的富化源（各自写 ``enrichment[<源>]["passive_dns"]``）。
+_HISTORICAL_DNS_PROVIDERS = ("virustotal", "otx")
+
+
+def _registration_created(enrichment: Mapping[str, object]) -> int | None:
+    """域名注册时间（rdap / whois 回退同一键 ``created``）。"""
+    return to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
+
+
+def _build_historical_resolution_targets(endpoint: Endpoint, incident_at: int | None) -> None:
+    """把域名的被动 DNS 历史解析 IP 写进独立槽位 ``historical_resolution_targets``。
+
+    只写这一个键：``dns.ips``、``resolved_ip_enrichment``、``resolved_ips`` 一律不碰，历史 IP 不参与
+    当前解析的逐 IP 富化与闭环聚合。逐源逐条判时间窗，不跨源拼区间（VT 只给 ``last_seen``，
+    与 OTX 的 ``first_seen`` 拼起来不是任何一方实际观测到的区间）。剔除注册前的前任记录、
+    非公网地址与已知拦截节点。
+    """
+    if endpoint.kind != "domain":
+        return
+    created = _registration_created(endpoint.enrichment)
+    summary = {
+        "incident_at": incident_at,
+        "created": created,
+        "records_seen": 0,
+        "excluded_not_ip_or_nonpublic": 0,
+        "excluded_intercept": 0,
+        "excluded_pre_registration": 0,
+        "case_evidence": 0,
+        "batch_reference": 0,
+    }
+    by_ip: dict[str, dict[str, object]] = {}
+    for provider in _HISTORICAL_DNS_PROVIDERS:
+        for record in provider_payload_if_hit(endpoint.enrichment, provider).get("passive_dns") or []:
+            if not isinstance(record, Mapping):
+                continue
+            summary["records_seen"] += 1
+            ip = _normalized_public_ip(record.get("value")) if record.get("kind") == "ip" else None
+            if ip is None:
+                summary["excluded_not_ip_or_nonpublic"] += 1
+                continue
+            if _is_known_intercept_ip(ip) or record.get("is_intercept_page") is True:
+                summary["excluded_intercept"] += 1
+                continue
+            first_seen = to_epoch_seconds(record.get("first_seen"))
+            last_seen = to_epoch_seconds(record.get("last_seen_utc") or record.get("last_seen"))
+            if predates_registration(last_seen, created):
+                summary["excluded_pre_registration"] += 1
+                continue
+            scope, provenance = window_scope(first_seen, last_seen, created, incident_at)
+            observation = {
+                "provider": provider,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+                "evidence": {
+                    "source": HISTORICAL_DNS_SOURCE,
+                    "scope": scope.value,
+                    "provenance": {**provenance, "provider": provider},
+                },
+            }
+            target = by_ip.setdefault(ip, {"value": ip, "observations": []})
+            target["observations"].append(observation)  # type: ignore[union-attr]
+    targets: list[dict[str, object]] = []
+    for ip in sorted(by_ip):
+        target = by_ip[ip]
+        observations = target["observations"]
+        covers = any(
+            obs["evidence"]["provenance"]["window_covers_incident"] is True  # type: ignore[index]
+            for obs in observations  # type: ignore[union-attr]
+        )
+        summary["case_evidence" if covers else "batch_reference"] += 1
+        targets.append({
+            **target,
+            "scope": (EvidenceScope.CASE_EVIDENCE if covers else EvidenceScope.BATCH_REFERENCE).value,
+            "window_covers_incident": covers,
+            # 只凭历史解析不能证明当前落点或运营主体：闭环恒封顶 partial，第 5 层不写。
+            "closure_status": "partial",
+            "gaps": ["historical_resolution_only"],
+        })
+    if targets or summary["records_seen"]:
+        endpoint.enrichment["historical_resolution_targets"] = {"targets": targets, "summary": summary}
+    else:
+        endpoint.enrichment.pop("historical_resolution_targets", None)

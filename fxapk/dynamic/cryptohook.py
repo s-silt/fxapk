@@ -454,7 +454,9 @@ def normalize_antidetect_event(payload: Any) -> dict[str, Any] | None:
 
 #: 凭据来源：okhttp=加密前明文请求（Frida JS）；sharedprefs=落地凭据 xml；
 #: tls-decrypted=P2 用 NSS keylog 解密 floor.pcap 还原的 HTTP 请求头（与 okhttp 同 schema，走同一 http 归一化）。
-_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"okhttp", "sharedprefs", "tls-decrypted"})
+_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"okhttp", "sharedprefs", "tls-decrypted", "okhttp-websocket"})
+#: OkHttp ``RealWebSocket`` 只读帧观察（长连接下发的账户 / 链上地址）；与 HTTP 请求凭据分开归一化。
+WEBSOCKET_CREDENTIAL_SOURCE = "okhttp-websocket"
 #: 走 HTTP 请求归一化（url/method/headers/body）的来源。
 _HTTP_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"okhttp", "tls-decrypted"})
 
@@ -1019,7 +1021,27 @@ def normalize_credential_event(payload: Any) -> dict[str, Any] | None:
 
     if source in _HTTP_CREDENTIAL_SOURCES:
         return _normalize_okhttp_credential(payload, source)
+    if source == WEBSOCKET_CREDENTIAL_SOURCE:
+        return _normalize_websocket_frame(payload)
     return _normalize_sharedprefs_credential(payload)
+
+
+def _normalize_websocket_frame(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """规范化 WebSocket 帧：url / direction（in|out）/ opcode（text|binary）必有；帧文本按凭据 body 同口径脱敏截断。"""
+    url = _as_clean_str(payload.get("url"))
+    direction = payload.get("direction")
+    opcode = payload.get("opcode")
+    if not url or direction not in ("in", "out") or opcode not in ("text", "binary"):
+        return None
+    body_raw = _as_clean_str(payload.get("body"), _MAX_FIELD_CHARS)
+    return {
+        "source": WEBSOCKET_CREDENTIAL_SOURCE,
+        "url": _desensitize_url(url),
+        "direction": direction,
+        "opcode": opcode,
+        "body": _desensitize_body(body_raw) if body_raw else "",
+        "ts": payload.get("ts") if isinstance(payload.get("ts"), int) else None,
+    }
 
 
 def _normalize_okhttp_credential(payload: dict[str, Any], source: str = "okhttp") -> dict[str, Any] | None:

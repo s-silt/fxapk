@@ -50,6 +50,16 @@ def _provider_payload(
     return provider_payload_if_hit(enrichment, provider)
 
 
+def historical_projection(enrichment: Mapping[str, object]) -> dict[str, object]:
+    """历史解析独立投影：不进 resolved_ips / 聚合 / 第 5 层；各目标恒 partial。"""
+    block = enrichment.get("historical_resolution_targets")
+    if not isinstance(block, Mapping):
+        return {"targets": [], "summary": {}}
+    targets = [dict(t) for t in block.get("targets") or [] if isinstance(t, Mapping)]
+    summary = block.get("summary")
+    return {"targets": targets, "summary": dict(summary) if isinstance(summary, Mapping) else {}}
+
+
 def _registration_layer(enrichment: Mapping[str, object]) -> dict[str, object]:
     rdap = _provider_payload(enrichment, "ip_rdap")
     holder = rdap.get("org") or rdap.get("netname")

@@ -70,7 +70,7 @@ def test_supported_versions(version: int, tmp_path: Path) -> None:
     sample = tmp_path / "test.apk"
     _write_apk(sample, _metadata(version))
     result = UnityIL2CPPAnalyzer().analyze(BoundFake(sample))
-    assert allowed_meta_keys(result.analyzer) == {"unity_il2cpp"}
+    assert allowed_meta_keys(result.analyzer) == {"unity_il2cpp", "unity_il2cpp_literals"}
     assert result.meta["unity_il2cpp"] == {
         "basis": "derived_static",
         "status": "parsed",
@@ -78,8 +78,11 @@ def test_supported_versions(version: int, tmp_path: Path) -> None:
         "literal_count": 1,
         "literal_data_bytes": len(b"https://fixture.test/"),
     }
-    assert not result.endpoints and not result.leads and not result.findings
-    assert build_digest({"meta": result.meta})["static_detection"] == result.meta
+    # C2 有界字面量回灌：单个合法网络 URL 字面量回灌为端点；清点回执本身仍不携带字面量。
+    assert [ep.value for ep in result.endpoints] == ["https://fixture.test/"]
+    assert not result.leads and not result.findings
+    assert result.meta["unity_il2cpp_literals"]["url_literals"] == 1
+    assert build_digest({"meta": result.meta})["static_detection"] == {"unity_il2cpp": result.meta["unity_il2cpp"]}
 
 
 @pytest.mark.parametrize(("offset", "value"), [(0, 0), (8, 24), (12, 7), (16, 256), (260, 999)])
@@ -203,7 +206,8 @@ def test_spawn_parity_and_replaced_apk(tmp_path: Path, monkeypatch: pytest.Monke
 
         def encoded(rows):
             assert all(error is None and result is not None for _, result, error in rows)
-            return json.dumps([asdict(result) for _, result, _ in rows], sort_keys=True).encode()
+            # 回灌端点的 Evidence 含枚举字段：按 str 编码，串行与 spawn 两边编码方式一致。
+            return json.dumps([asdict(result) for _, result, _ in rows], sort_keys=True, default=str).encode()
 
         assert encoded(serial) == encoded(spawned)
         assert spawned[0][1].meta["unity_il2cpp"]["version"] == version
