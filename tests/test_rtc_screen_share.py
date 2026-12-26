@@ -892,23 +892,23 @@ def test_codex_rereview_agora_regex_and_ice_context_linear_scaling() -> None:
     assert list(iter_ice_uris("{turn:cfg.url}" * 100, "web", "assets/warm.js")) == []
     assert list(iter_ice_uris("{turn:cfg.url}" * 100, "dex", "dex_strings")) == []
 
-    def _best(fn: object, runs: int = 3) -> float:
-        assert callable(fn)
-        best = float("inf")
+    def _best_pair(small: str, large: str, kind: str, path: str, runs: int = 7) -> tuple[float, float]:
+        best_small = best_large = float("inf")
         for _ in range(runs):
             s = time.perf_counter()
-            fn()
-            best = min(best, time.perf_counter() - s)
-        return best
+            list(iter_ice_uris(small, kind, path))
+            m = time.perf_counter()
+            list(iter_ice_uris(large, kind, path))
+            e = time.perf_counter()
+            best_small, best_large = min(best_small, m - s), min(best_large, e - m)
+        return best_small, best_large
 
     web_small, web_large = "{turn:cfg.url}" * 9_000, "{turn:cfg.url}" * 36_000
-    t_ws = _best(lambda: list(iter_ice_uris(web_small, "web", "assets/big.js")))
-    t_wl = _best(lambda: list(iter_ice_uris(web_large, "web", "assets/big.js")))
+    t_ws, t_wl = _best_pair(web_small, web_large, "web", "assets/big.js")
     assert t_wl < 2.0 and t_wl / max(t_ws, 1e-3) < 10
 
     dex_small, dex_large = "{turn:cfg.url}" * 4_000, "{turn:cfg.url}" * 36_000
-    t_ds = _best(lambda: list(iter_ice_uris(dex_small, "dex", "dex_strings")))
-    t_dl = _best(lambda: list(iter_ice_uris(dex_large, "dex", "dex_strings")))
+    t_ds, t_dl = _best_pair(dex_small, dex_large, "dex", "dex_strings")
     assert t_dl < 2.0 and t_dl / max(t_ds, 1e-3) < 25
 
     res = RtcScreenShareAnalyzer().analyze(FakeContext(files={"assets/big.js": web_large.encode("ascii")}))
