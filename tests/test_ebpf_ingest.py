@@ -928,6 +928,102 @@ def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -
     assert ni_q["dynamic_status"] == "partial"
 
 
+def test_merge_ebpf_sticky_round_bounds_only_touch_current_sample(tmp_path: Path) -> None:
+    """A18 回归：粘滞身份改写 sequence_rounds/capture_rounds 时，只改属于当前样本的轮次，历史轮次保持原样。"""
+    bidi_file = tmp_path / "mod_scope.jsonl"
+    raw = _jsonl([
+        _socket_record(local_port=45012, remote_ip="198.51.100.89", remote_port=443, uid=TARGET_UID),
+        _tls_record("tls_write", local_port=45012, remote_ip="198.51.100.89", remote_port=443, byte_length=128),
+        _tls_record("tls_read", local_port=45012, remote_ip="198.51.100.89", remote_port=443, ts=WIN_START + 13.0, byte_length=256),
+    ])
+    bidi_file.write_bytes(raw)
+
+    def _round_row(sample_sha: str | None, *, kind: str) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "kind": kind,
+            "status": "done",
+            "merge_status": "done",
+            "artifact_verified": True,
+            "package_matches": True,
+            "runtime_report_sha256": "b" * 64,
+            "runtime_variant": "original-runtime",
+            "identity_which": "original",
+            "quality_after_merge": {
+                "channel_ready": True,
+                "business_candidate_count": 1,
+                "target_attributed_count": 1,
+                "bidirectional_target_count": 1,
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+            },
+        }
+        if sample_sha is not None:
+            row["sample_sha256"] = sample_sha
+            row["original_sample_sha256"] = sample_sha
+        return row
+
+    other_sha = "c" * 64
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {
+                "dynamic_status": "complete",
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+                "sequence_rounds": [
+                    _round_row(SAMPLE_SHA, kind="baseline"),
+                    _round_row(other_sha, kind="historical-other-sample"),
+                    _round_row(None, kind="historical-no-sample"),
+                ],
+            },
+            "capture_rounds": [
+                _round_row(SAMPLE_SHA, kind="current"),
+                _round_row(other_sha, kind="historical-other-sample"),
+                _round_row(None, kind="historical-no-sample"),
+            ],
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    prov_mod = _provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper")
+    merge_ebpf_events(report, bidi_file, provenance=prov_mod, strict_unmodified_closure=True)
+
+    # A18：历史轮次原始记录绝不改写；粘滞约束只落在报告级字段，并由闭环重算按当前样本施加。
+    seq_rows = report.meta["capture_quality"]["sequence_rounds"]
+    round_rows = report.meta["capture_rounds"]
+    for preserved in (*seq_rows, *round_rows):
+        assert preserved["runtime_variant"] == "original-runtime"
+        assert preserved["identity_which"] == "original"
+        assert preserved["quality_after_merge"]["runtime_variant"] == "original-runtime"
+        assert preserved["quality_after_merge"]["capture_apk_identity_which"] == "original"
+
+    from fxapk.core.closure import evaluate_capture_quality
+    from fxapk.core.closure.gates import _capture_meta
+
+    q = report.meta["capture_quality"]
+    assert q["runtime_variant"] == "modified-runtime"
+    assert q["capture_apk_identity_which"] == "wrapper"
+    assert q["dynamic_status"] == "partial"
+    re_eval = evaluate_capture_quality(q, strict_unmodified_closure=True)
+    assert re_eval["dynamic_status"] == "partial"
+    assert re_eval["runtime_variant"] == "modified-runtime"
+    assert re_eval["capture_apk_identity_which"] in ("wrapper", "unknown")
+    assert re_eval["proof_round_refs"] == []
+    for meta in (q, _capture_meta(report)):
+        ev = evaluate_capture_quality(meta, strict_unmodified_closure=True)
+        assert ev["dynamic_status"] == "partial"
+        assert ev["runtime_variant"] == "modified-runtime"
+        assert ev["capture_apk_identity_which"] in ("wrapper", "unknown")
+        # 外样本/无样本绑定轮次绝不能进入证明引用。
+        assert ev["proof_round_refs"] == []
+
+
 def test_ebpf_blocks_nat64_private_and_6to4_remote_ips() -> None:
     """PR-R5 红队 #7：屏蔽 NAT64 私网包装（RFC 6052/8215）与 6to4（RFC 3056）地址。"""
     import ipaddress
@@ -1006,3 +1102,516 @@ def test_ebpf_filters_public_dns_and_intercept_ips_and_uses_scoped_evidence(tmp_
     assert len(ns_eps) == 1
     assert ns_eps[0].evidences[0].location.startswith("round1::")
     assert not ns_eps[0].evidences[0].location.startswith("round1::round1::")
+
+
+def test_merge_ebpf_capture_rounds_without_capture_quality_still_sticky_and_bound(tmp_path: Path) -> None:
+    """A18 回归：只有 capture_rounds 而无 capture_quality 时，粘滞约束仍传播且外样本轮次不被采信。"""
+    from fxapk.core.closure import evaluate_capture_quality
+    from fxapk.core.closure.gates import _capture_meta
+
+    bidi_file = tmp_path / "rounds_only.jsonl"
+    raw = _jsonl([
+        _socket_record(local_port=45013, remote_ip="198.51.100.90", remote_port=443, uid=TARGET_UID),
+        _tls_record("tls_write", local_port=45013, remote_ip="198.51.100.90", remote_port=443, byte_length=128),
+        _tls_record("tls_read", local_port=45013, remote_ip="198.51.100.90", remote_port=443, ts=WIN_START + 13.0, byte_length=256),
+    ])
+    bidi_file.write_bytes(raw)
+    foreign = "c" * 64
+
+    def _row(sample: str) -> dict[str, Any]:
+        return {
+            "kind": "baseline", "status": "done", "merge_status": "done",
+            "artifact_verified": True, "package_matches": True,
+            "runtime_report_sha256": "b" * 64, "runtime_variant": "original-runtime",
+            "identity_which": "original",
+            "sample_sha256": sample, "original_sample_sha256": sample,
+            "quality_after_merge": {
+                "channel_ready": True, "business_candidate_count": 1,
+                "target_attributed_count": 1, "bidirectional_target_count": 1,
+                "runtime_variant": "original-runtime", "capture_apk_identity_which": "original",
+            },
+        }
+
+    rows = [_row(SAMPLE_SHA), _row(foreign)]
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_rounds": rows,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    prov_mod = _provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper")
+    merge_ebpf_events(report, bidi_file, provenance=prov_mod, strict_unmodified_closure=True)
+    assert "capture_quality" not in report.meta
+    assert report.meta["runtime_variant"] == "modified-runtime"
+    quality = evaluate_capture_quality(_capture_meta(report), strict_unmodified_closure=True)
+    assert quality["dynamic_status"] == "partial"
+    assert quality["runtime_variant"] == "modified-runtime"
+    assert quality["capture_apk_identity_which"] in ("wrapper", "unknown")
+    assert quality["proof_round_refs"] == []
+
+def _bidi_round_row(sample: str) -> dict[str, Any]:
+    return {
+        "kind": "baseline", "status": "done", "merge_status": "done",
+        "artifact_verified": True, "package_matches": True,
+        "runtime_report_sha256": "b" * 64, "runtime_variant": "original-runtime",
+        "identity_which": "original",
+        "sample_sha256": sample, "original_sample_sha256": sample,
+        "quality_after_merge": {
+            "channel_ready": True, "business_candidate_count": 1,
+            "target_attributed_count": 1, "bidirectional_target_count": 1,
+            "runtime_variant": "original-runtime", "capture_apk_identity_which": "original",
+        },
+    }
+
+
+def _bidi_events(tmp_path: Path, name: str, port: int) -> tuple[Path, bytes]:
+    raw = _jsonl([
+        _socket_record(local_port=port, remote_ip="198.51.100.91", remote_port=443, uid=TARGET_UID),
+        _tls_record("tls_write", local_port=port, remote_ip="198.51.100.91", remote_port=443, byte_length=128),
+        _tls_record("tls_read", local_port=port, remote_ip="198.51.100.91", remote_port=443, ts=WIN_START + 13.0, byte_length=256),
+    ])
+    path = tmp_path / name
+    path.write_bytes(raw)
+    return path, raw
+
+
+def test_merge_ebpf_overwrites_stale_quality_sample_binding(tmp_path: Path) -> None:
+    """A18：既有 capture_quality 自带的外样本哈希不得被保留；合并后绑定当前样本，外样本轮次不出证明引用。"""
+    from fxapk.core.closure import evaluate_capture_quality
+
+    path, raw = _bidi_events(tmp_path, "stale_binding.jsonl", 45014)
+    foreign = "c" * 64
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {
+                "dynamic_status": "complete",
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+                "sample_sha256": foreign,
+                "sequence_rounds": [_bidi_round_row(foreign)],
+            },
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    merge_ebpf_events(report, path, provenance=_provenance(raw))
+    quality = report.meta["capture_quality"]
+    assert quality["sample_sha256"] == SAMPLE_SHA
+    assert evaluate_capture_quality(quality)["proof_round_refs"] == []
+
+
+def test_merge_ebpf_sticky_identity_survives_later_merges_without_capture_quality(tmp_path: Path) -> None:
+    """A18：只有 capture_rounds 时，wrapper 粘滞身份不被后续 original 合并或被拒绝的合并冲掉，原始轮次行不被改写。"""
+    from fxapk.core.closure import evaluate_capture_quality
+    from fxapk.core.closure.gates import _capture_meta
+
+    path, raw = _bidi_events(tmp_path, "sticky_chain.jsonl", 45015)
+    rows = [_bidi_round_row(SAMPLE_SHA)]
+    before = json.loads(json.dumps(rows))
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_rounds": rows,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+
+    def _check() -> None:
+        assert _capture_meta(report)["sticky_capture_apk_identity_which"] in ("wrapper", "unknown")
+        assert _capture_meta(report)["sticky_runtime_variant"] == "modified-runtime"
+        quality = evaluate_capture_quality(_capture_meta(report), strict_unmodified_closure=True)
+        assert quality["capture_apk_identity_which"] in ("wrapper", "unknown")
+        assert quality["dynamic_status"] == "partial"
+        assert quality["proof_round_refs"] == []
+        assert report.meta["capture_rounds"] == before
+
+    merge_ebpf_events(
+        report, path,
+        provenance=_provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper"),
+        strict_unmodified_closure=True,
+    )
+    _check()
+    merge_ebpf_events(report, path, provenance=_provenance(raw), strict_unmodified_closure=True)
+    _check()
+    rejected = merge_ebpf_events(
+        report, path, provenance=_provenance(raw, sample_sha256="d" * 64), strict_unmodified_closure=True
+    )
+    assert rejected["status"] == "rejected"
+    assert report.meta["runtime_ebpf_ingest"]["status"] == "rejected"
+    _check()
+
+def test_merge_ebpf_partial_quality_drops_stale_foreign_proof_refs(tmp_path: Path) -> None:
+    """A18：既有 partial 质量的证明引用指向外样本轮次时，合并后引用按当前样本重算，不再保留旧引用。"""
+    path, raw = _bidi_events(tmp_path, "stale_refs.jsonl", 45016)
+    foreign = "c" * 64
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {
+                "dynamic_status": "partial",
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+                "sample_sha256": foreign,
+                "sequence_rounds": [_bidi_round_row(foreign)],
+                "proof_round_refs": ["round-1"],
+                "incomplete_round_refs": [],
+            },
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    merge_ebpf_events(report, path, provenance=_provenance(raw))
+    quality = report.meta["capture_quality"]
+    assert quality["dynamic_status"] == "partial"
+    assert quality["proof_round_refs"] == []
+    assert quality["incomplete_round_refs"] == ["round-1"]
+
+
+def test_runtime_capture_quality_path_honours_sticky_receipt_and_strictest_values() -> None:
+    from fxapk.core.closure import evaluate_capture_quality
+    from fxapk.core.closure.gates import _capture_meta
+
+    report = Report(
+        package_name=PKG,
+        meta={
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "runtime_capture_quality": {
+                "capture_apk_identity_which": "original",
+                "runtime_variant": "original-runtime",
+                "sequence_rounds": [_bidi_round_row(SAMPLE_SHA)],
+            },
+            "runtime_ebpf_ingest": {
+                "provenance_verified": True,
+                "sticky_capture_apk_identity_which": "wrapper",
+                "sticky_runtime_variant": "modified-runtime",
+            },
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    meta = _capture_meta(report)
+    assert meta["sticky_capture_apk_identity_which"] == "wrapper"
+    assert meta["sticky_runtime_variant"] == "modified-runtime"
+    assert meta["runtime_variant"] == "original-runtime"
+    assert meta["capture_apk_identity_which"] == "original"
+    quality = evaluate_capture_quality(meta, strict_unmodified_closure=True)
+    assert quality["proof_round_refs"] == []
+
+    report.meta["runtime_ebpf_ingest"] = {
+        "provenance_verified": False,
+        "sticky_capture_apk_identity_which": "wrapper",
+        "sticky_runtime_variant": "modified-runtime",
+    }
+    plain = _capture_meta(report)
+    assert not [key for key in plain if key.startswith("sticky_")]
+    assert evaluate_capture_quality(plain, strict_unmodified_closure=True)["proof_round_refs"] == ["round-1"]
+
+def test_merge_ebpf_sticky_variant_is_recorded_in_receipt_and_quality(tmp_path: Path) -> None:
+    """A18：modified-runtime 以显式粘滞键写入回执与质量字典，后续 original 合并与被拒合并都不冲掉。"""
+    from fxapk.core.closure import evaluate_capture_quality
+    from fxapk.core.closure.gates import _capture_meta
+
+    path, raw = _bidi_events(tmp_path, "sticky_variant.jsonl", 45017)
+    rows = [_bidi_round_row(SAMPLE_SHA)]
+    before = json.loads(json.dumps(rows))
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {
+                "dynamic_status": "complete",
+                "runtime_variant": "original-runtime",
+                "capture_apk_identity_which": "original",
+                "sequence_rounds": rows,
+            },
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+
+    def _check() -> None:
+        meta = _capture_meta(report)
+        quality = evaluate_capture_quality(meta, strict_unmodified_closure=True)
+        assert quality["proof_round_refs"] == []
+        assert report.meta["capture_quality"]["sequence_rounds"] == before
+
+    merge_ebpf_events(
+        report, path,
+        provenance=_provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper"),
+        strict_unmodified_closure=True,
+    )
+    assert report.meta["runtime_ebpf_ingest"]["sticky_runtime_variant"] == "modified-runtime"
+    assert report.meta["capture_quality"]["sticky_runtime_variant"] == "modified-runtime"
+    _check()
+    merge_ebpf_events(report, path, provenance=_provenance(raw), strict_unmodified_closure=True)
+    assert report.meta["runtime_ebpf_ingest"]["sticky_runtime_variant"] == "modified-runtime"
+    _check()
+    rejected = merge_ebpf_events(
+        report, path, provenance=_provenance(raw, sample_sha256="d" * 64), strict_unmodified_closure=True
+    )
+    assert rejected["status"] == "rejected"
+    assert report.meta["runtime_ebpf_ingest"]["sticky_runtime_variant"] == "modified-runtime"
+    assert report.meta["runtime_ebpf_ingest"]["sticky_carried"] is True
+    _check()
+
+def test_merge_ebpf_never_widens_round_refs_when_evaluation_mode_differs(tmp_path: Path) -> None:
+    """A18：既有质量按严格口径求出，本次以默认口径合并时，轮次引用不得被放宽。"""
+    from fxapk.core.closure import evaluate_capture_quality
+
+    path, raw = _bidi_events(tmp_path, "mode_mismatch.jsonl", 45018)
+    baseline = _bidi_round_row(SAMPLE_SHA)
+    bypass = _bidi_round_row(SAMPLE_SHA)
+    bypass["kind"] = "bypass"
+    bypass["runtime_variant"] = "modified-runtime"
+    bypass["runtime_report_sha256"] = "c" * 64
+    bypass["quality_after_merge"]["runtime_variant"] = "modified-runtime"
+    stored = evaluate_capture_quality({"sequence_rounds": [baseline, bypass]}, strict_unmodified_closure=True)
+    assert stored["dynamic_status"] == "partial"
+    assert stored["proof_round_refs"] == ["round-1"]
+    assert stored["incomplete_round_refs"] == ["round-2"]
+    assert stored["sequence_business_evidence_status"] == "complete"
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": stored,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    quality = report.meta["capture_quality"]
+    assert quality["dynamic_status"] == "partial"
+    assert quality["proof_round_refs"] == ["round-1"]
+    assert quality["incomplete_round_refs"] == ["round-2"]
+    assert quality["sequence_business_evidence_status"] == "complete"
+
+def _node_e_report(quality: dict[str, Any]) -> Report:
+    return Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": quality,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+
+
+def test_merge_ebpf_empty_ref_intersection_downgrades_proof_dependent_status(tmp_path: Path) -> None:
+    """A18：证明引用收紧为空后，依赖证明的 complete 同步降为 partial。"""
+    path, raw = _bidi_events(tmp_path, "empty_intersection.jsonl", 45019)
+    rounds = [_bidi_round_row("c" * 64)]
+    bypass = _bidi_round_row(SAMPLE_SHA)
+    bypass["kind"] = "bypass"
+    bypass["runtime_variant"] = "modified-runtime"
+    bypass["runtime_report_sha256"] = "c" * 64
+    bypass["quality_after_merge"]["runtime_variant"] = "modified-runtime"
+    rounds.append(bypass)
+    base = {
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sequence_rounds": rounds,
+    }
+
+    report = _node_e_report(dict(
+        base, dynamic_status="partial", proof_round_refs=["round-1"], incomplete_round_refs=["round-2"],
+        sequence_business_evidence_status="complete", sequence_collection_status="partial",
+    ))
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    quality = report.meta["capture_quality"]
+    assert quality["proof_round_refs"] == []
+    assert quality["incomplete_round_refs"] == ["round-1", "round-2"]
+    assert quality["sequence_business_evidence_status"] == "partial"
+    assert quality["dynamic_status"] == "partial"
+    assert quality["sequence_collection_status"] == "partial"
+
+    report2 = _node_e_report(dict(
+        base, dynamic_status="complete", proof_round_refs=["round-1"], incomplete_round_refs=[],
+        sequence_business_evidence_status="complete", sequence_collection_status="complete",
+    ))
+    stats2 = merge_ebpf_events(report2, path, provenance=_provenance(raw))
+    assert stats2["ebpf_endpoints"] >= 1
+    quality2 = report2.meta["capture_quality"]
+    assert quality2["proof_round_refs"] == []
+    assert quality2["incomplete_round_refs"] == ["round-1"]
+    assert quality2["sequence_business_evidence_status"] == "partial"
+    assert quality2["dynamic_status"] == "partial"
+    assert quality2["sequence_collection_status"] == "partial"
+
+
+def test_merge_ebpf_never_raises_sequence_collection_status(tmp_path: Path) -> None:
+    """A18：sequence_collection_status 按等级只降不升，不会从 failed 被拔高到 partial。"""
+    path, raw = _bidi_events(tmp_path, "collection_status.jsonl", 45020)
+    incomplete = _bidi_round_row(SAMPLE_SHA)
+    incomplete["runtime_report_sha256"] = "c" * 64
+    incomplete["quality_after_merge"]["bidirectional_target_count"] = 0
+    report = _node_e_report({
+        "dynamic_status": "partial",
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sequence_rounds": [_bidi_round_row(SAMPLE_SHA), incomplete],
+        "sequence_collection_status": "failed",
+    })
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    assert report.meta["capture_quality"]["sequence_collection_status"] == "failed"
+
+    report2 = _node_e_report({
+        "dynamic_status": "partial",
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sequence_rounds": [],
+        "sequence_collection_status": "complete",
+    })
+    stats2 = merge_ebpf_events(report2, path, provenance=_provenance(raw))
+    assert stats2["ebpf_endpoints"] >= 1
+    assert report2.meta["capture_quality"]["sequence_collection_status"] == "failed"
+
+def _round5_report(quality: dict[str, Any]) -> Report:
+    return Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": quality,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+
+
+def test_merge_ebpf_quality_sticky_markers_are_not_loosened_without_prior_receipt(tmp_path: Path) -> None:
+    """A18：既有质量字典自带的粘滞键参与取严，没有旧回执时也不会被本次合并放宽。"""
+    path, raw = _bidi_events(tmp_path, "quality_sticky.jsonl", 45021)
+    base = {
+        "dynamic_status": "partial",
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sample_sha256": SAMPLE_SHA,
+        "sequence_rounds": [_bidi_round_row(SAMPLE_SHA)],
+    }
+    report = _round5_report(dict(base, sticky_capture_apk_identity_which="unknown"))
+    assert "runtime_ebpf_ingest" not in report.meta
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw, apk_identity_which="wrapper"))
+    assert stats["ebpf_endpoints"] >= 1
+    quality = report.meta["capture_quality"]
+    assert quality["sticky_capture_apk_identity_which"] == "unknown"
+    assert quality["capture_apk_identity_which"] == "unknown"
+    assert report.meta["runtime_ebpf_ingest"]["sticky_capture_apk_identity_which"] == "unknown"
+
+    report2 = _round5_report(dict(base, sticky_runtime_variant="modified-runtime"))
+    stats2 = merge_ebpf_events(report2, path, provenance=_provenance(raw))
+    assert stats2["ebpf_endpoints"] >= 1
+    quality2 = report2.meta["capture_quality"]
+    assert quality2["sticky_runtime_variant"] == "modified-runtime"
+    assert quality2["runtime_variant"] == "modified-runtime"
+    assert report2.meta["runtime_ebpf_ingest"]["sticky_runtime_variant"] == "modified-runtime"
+
+
+@pytest.mark.parametrize("status_override", [None, "bogus"])
+def test_merge_ebpf_tightens_refs_when_existing_dynamic_status_is_missing_or_invalid(
+    tmp_path: Path, status_override: str | None
+) -> None:
+    path, raw = _bidi_events(tmp_path, f"status_{status_override}.jsonl", 45022)
+    quality: dict[str, Any] = {
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sample_sha256": "c" * 64,
+        "sequence_rounds": [_bidi_round_row("c" * 64)],
+        "proof_round_refs": ["round-1"],
+        "incomplete_round_refs": [],
+        "sequence_business_evidence_status": "complete",
+    }
+    if status_override is not None:
+        quality["dynamic_status"] = status_override
+    report = _round5_report(quality)
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    merged = report.meta["capture_quality"]
+    assert merged["proof_round_refs"] == []
+    assert merged["incomplete_round_refs"] == ["round-1"]
+    assert merged["sequence_business_evidence_status"] == "partial"
+    if status_override is None:
+        assert "dynamic_status" not in merged
+    else:
+        assert merged["dynamic_status"] == "bogus"
+
+
+def test_merge_ebpf_invalid_sequence_drops_stale_proof_and_business_status(tmp_path: Path) -> None:
+    path, raw = _bidi_events(tmp_path, "invalid_sequence.jsonl", 45023)
+    report = _round5_report({
+        "dynamic_status": "partial",
+        "runtime_variant": "original-runtime",
+        "capture_apk_identity_which": "original",
+        "sequence_rounds": [],
+        "proof_round_refs": ["round-1"],
+        "incomplete_round_refs": [],
+        "sequence_business_evidence_status": "complete",
+        "sequence_collection_status": "complete",
+    })
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    merged = report.meta["capture_quality"]
+    assert merged["proof_round_refs"] == []
+    assert merged["sequence_business_evidence_status"] == "failed"
+    assert merged["sequence_collection_status"] == "failed"
+    assert merged["dynamic_status"] == "failed"
+
+def test_merge_ebpf_clears_proof_refs_that_cannot_be_reverified(tmp_path: Path) -> None:
+    """A18：质量字典带证明引用却没有可复核的序列时，引用清空且不借报告轮次改写质量。"""
+    path, raw = _bidi_events(tmp_path, "unverifiable_refs.jsonl", 45024)
+    foreign_row = _bidi_round_row("c" * 64)
+    flat_quality = {
+        **_bidi_round_row(SAMPLE_SHA)["quality_after_merge"],
+        "dynamic_status": "complete",
+        "proof_round_refs": ["round-1"],
+        "sequence_business_evidence_status": "complete",
+    }
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_rounds": [foreign_row],
+            "capture_quality": flat_quality,
+        },
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    before_rounds = json.loads(json.dumps(report.meta["capture_rounds"]))
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw))
+    assert stats["ebpf_endpoints"] >= 1
+    quality = report.meta["capture_quality"]
+    assert quality["proof_round_refs"] == []
+    assert quality["sequence_business_evidence_status"] == "partial"
+    assert quality["dynamic_status"] == "partial"
+    assert "sequence_rounds" not in quality
+    assert report.meta["capture_rounds"] == before_rounds

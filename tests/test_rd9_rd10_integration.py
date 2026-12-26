@@ -907,7 +907,7 @@ def test_rd10_skips_costly_malformed_markup(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_rd10_allows_html5_doctype_and_comments_while_blocking_xml_dtd() -> None:
-    """HTML5 <!DOCTYPE html> 与注释不得阻断 DOM 特征提取，但 XML DTD <!ENTITY/<!ATTLIST/<?xml 仍须拦截。"""
+    """HTML5 <!DOCTYPE html>、注释与单独的 XML 声明不得阻断 DOM 特征提取，XML DTD <!ENTITY/<!ATTLIST 仍须拦截。"""
     html5_feats: set[str] = set()
     rd10._extract_html_features(
         "<!DOCTYPE html>\n<!-- header comment -->\n"
@@ -917,10 +917,24 @@ def test_rd10_allows_html5_doctype_and_comments_while_blocking_xml_dtd() -> None
     )
     assert "dom_title:fastadmin" in html5_feats
 
+    xml_decl_feats: set[str] = set()
+    rd10._extract_html_features(
+        "<?xml version='1.0' encoding='UTF-8'?>\n<!DOCTYPE html>\n"
+        "<html><head><title>FastAdmin Console</title></head><body></body></html>",
+        xml_decl_feats,
+    )
+    assert "dom_title:fastadmin" in xml_decl_feats
+
+    bare_decl_feats: set[str] = set()
+    rd10._extract_html_features(
+        "<?xml version='1.0'?><html><head><title>FastAdmin</title></head></html>", bare_decl_feats
+    )
+    assert "dom_title:fastadmin" in bare_decl_feats
+
     for dtd_body in (
         "<!DOCTYPE x [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]><html><head><title>FastAdmin</title></head></html>",
         "<!DOCTYPE x [<!ATTLIST a b CDATA 'c'>]><html><head><title>FastAdmin</title></head></html>",
-        "<?xml version='1.0'?><html><head><title>FastAdmin</title></head></html>",
+        "<?xml version='1.0'?><!DOCTYPE x [<!ENTITY a 'b'>]><html><head><title>FastAdmin</title></head></html>",
     ):
         blocked_feats: set[str] = set()
         rd10._extract_html_features(dtd_body, blocked_feats)

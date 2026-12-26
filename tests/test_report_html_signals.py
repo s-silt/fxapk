@@ -666,6 +666,131 @@ def test_html_separates_primary_need_and_pending_review_tables_preserving_proven
     assert "endpoint-fallback-provenance" in review_sec
 
 
+def test_html_pending_review_lead_keeps_admitted_and_unadmitted_provenance() -> None:
+    """A36：待复核线索同时带已准入引用与未准入出处时，两类出处都保留；已准入引用不改 scope。"""
+    from fxapk.core.models import Evidence, EvidenceScope
+
+    mixed_host = "mixed-review-node" + ".test"
+    need_host = "mixed-need-node" + ".test"
+
+    def _admitted_ref(location: str, snippet: str) -> Evidence:
+        return Evidence(
+            source="dex", location=location, snippet=snippet, scope=EvidenceScope.CASE_EVIDENCE
+        )
+
+    def _batch_ref(location: str, snippet: str) -> Evidence:
+        return Evidence(
+            source="batch", location=location, snippet=snippet, scope=EvidenceScope.BATCH_REFERENCE
+        )
+
+    mixed_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=mixed_host,
+        advice=infra.ADVICE_REVIEW,
+        base_advice=infra.ADVICE_REVIEW,
+        confidence=Confidence.MEDIUM,
+        source_refs=[
+            _admitted_ref("classes.dex#mixed-admitted", "mixed-admitted-marker"),
+            _batch_ref("batch-feed.csv#row-88", "mixed-batch-marker"),
+            Evidence(
+                source="dex",
+                location="classes.dex#mixed-comment",
+                snippet="mixed-weak-marker",
+                scope=EvidenceScope.CASE_EVIDENCE,
+                reference_status="comment-only",
+            ),
+        ],
+    )
+    need_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=need_host,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[
+            _admitted_ref("classes.dex#need-admitted", "need-admitted-marker"),
+            _batch_ref("batch-feed.csv#row-99", "need-batch-marker"),
+        ],
+    )
+    mixed_endpoint = Endpoint(
+        value=mixed_host,
+        kind="domain",
+        evidences=[
+            Evidence(
+                source="resource",
+                location="res/raw/mixed.json#line-3",
+                snippet="mixed-endpoint-marker",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+
+    def _build() -> Report:
+        return _report([mixed_lead, need_lead], [mixed_endpoint])
+
+    html = report_html.render_to_string(_build())
+    control_sec = html.split('<section id="control-domains">', 1)[1].split("</section>", 1)[0]
+    review_sec = html.split('<section id="review-domains">', 1)[1].split("</section>", 1)[0]
+
+    assert mixed_host in review_sec
+    assert mixed_host not in control_sec
+    # 已准入引用：来源标记与位置原样保留。
+    assert (
+        '<span class="muted">[dex]</span> <span class="mono">classes.dex#mixed-admitted</span>'
+        in review_sec
+    )
+    assert "mixed-admitted-marker" in review_sec
+    # 未准入的批次参考与弱引用出处同样保留。
+    assert (
+        '<span class="muted">[batch]</span> <span class="mono">batch-feed.csv#row-88</span>'
+        in review_sec
+    )
+    assert "mixed-batch-marker" in review_sec
+    assert "classes.dex#mixed-comment" in review_sec
+    assert "mixed-weak-marker" in review_sec
+    # 同值端点上已准入的直接证据并入出处。
+    assert "res/raw/mixed.json#line-3" in review_sec
+    assert "mixed-endpoint-marker" in review_sec
+
+    # 「建议调证」线索口径不变：只展示准入引用。
+    assert need_host in control_sec
+    assert "classes.dex#need-admitted" in control_sec
+    assert "batch-feed.csv#row-99" not in html
+    assert "need-batch-marker" not in html
+
+    class _RecordingTemplate:
+        def __init__(self) -> None:
+            self.context: dict[str, object] = {}
+
+        def render(self, **context: object) -> str:
+            self.context = context
+            return ""
+
+    source = _build()
+    recorder = _RecordingTemplate()
+    report_html._render_template(recorder, source)
+    rendered = recorder.context["report"]
+    assert isinstance(rendered, Report)
+    by_value = {lead.value: lead for lead in rendered.leads}
+    assert [
+        (ref.source, ref.location, ref.scope) for ref in by_value[mixed_host].source_refs
+    ] == [
+        ("dex", "classes.dex#mixed-admitted", EvidenceScope.CASE_EVIDENCE),
+        ("batch", "batch-feed.csv#row-88", EvidenceScope.BATCH_REFERENCE),
+        ("dex", "classes.dex#mixed-comment", EvidenceScope.LEGACY_UNSPECIFIED),
+        ("resource", "res/raw/mixed.json#line-3", EvidenceScope.CASE_EVIDENCE),
+    ]
+    assert [
+        (ref.source, ref.location, ref.scope) for ref in by_value[need_host].source_refs
+    ] == [("dex", "classes.dex#need-admitted", EvidenceScope.CASE_EVIDENCE)]
+    # 渲染投影不回写调用方传入的线索。
+    assert [ref.scope for ref in mixed_lead.source_refs] == [
+        EvidenceScope.CASE_EVIDENCE,
+        EvidenceScope.BATCH_REFERENCE,
+        EvidenceScope.CASE_EVIDENCE,
+    ]
+
+
 def test_html_enrichment_strips_port_proto_and_gates_on_provider_hit() -> None:
     """A36：带 :port/proto 的 IPv4/IPv6 线索回查裸 IP 富化，且严格经 provider_payload_if_hit 过滤非 hit 槽位。"""
     from fxapk.core.models import Evidence, EvidenceScope

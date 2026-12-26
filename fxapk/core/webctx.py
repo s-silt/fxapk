@@ -248,6 +248,19 @@ def _explicit_gb_charset(raw: bytes, content_type: str = "") -> str | None:
     return None
 
 
+def _declared_gb_for_decoding(data: bytes) -> str | None:
+    """字节按严格 UTF-8 解不开，或解出的非 ASCII 码点全部小于 U+0800 时，才采信显式 GB 声明。"""
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return _explicit_gb_charset(data)
+    # 依据：真正的 UTF-8 中文必含 U+0800 以上码点（3 字节序列）。只由 2 字节序列构成的非 ASCII
+    # 内容同时也是合法的 GBK 双字节（如“系统”= CF B5 CD B3），这种双合法字节以显式声明为准。
+    if not text.isascii() and max(text) < "\u0800":
+        return _explicit_gb_charset(data)
+    return None
+
+
 def normalize_text_bytes(
     data: bytes, declared_charset: str | None = None
 ) -> tuple[bytes, str | None]:
@@ -624,11 +637,7 @@ def load_web_evidence(
         # ★UTF-16/32 BOM 证据必须在入库前规范成 UTF-8：looks_binary 有意放行这类含 NUL 的文本，
         #   若原样入库，下游按 UTF-8 解出的是 ``<�h�t�m�l�>`` 这类不可读字节，
         #   全部正则失配却与"这份证据没线索"长得一样。解不干净则明确拒收并记入 load_errors。
-        declared_gb = None
-        try:
-            data.decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            declared_gb = _explicit_gb_charset(data)
+        declared_gb = _declared_gb_for_decoding(data)
         data, decode_error = normalize_text_bytes(data, declared_charset=declared_gb)
         if decode_error is not None:
             errors.append(f"{rel}: {decode_error}")

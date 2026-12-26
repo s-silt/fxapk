@@ -290,6 +290,15 @@ def _scrub_structure(
                     out[k] = v
                 else:
                     clean_k = _scrub_text_value(k, pii_flag) if isinstance(k, str) else k
+                    if isinstance(clean_k, str) and clean_k in out:
+                        # 脱敏后不同原键可能收敛为同一显示键（如不同宿主机目录被抹成同一占位）。
+                        # 加确定性后缀避免后写覆盖前写，保住计数条目数量与合计。
+                        suffix = 2
+                        candidate = f"{clean_k}#{suffix}"
+                        while candidate in out:
+                            suffix += 1
+                            candidate = f"{clean_k}#{suffix}"
+                        clean_k = candidate
                     out[clean_k] = _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
             return out
         finally:

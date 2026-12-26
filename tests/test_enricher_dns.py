@@ -73,6 +73,8 @@ class _FakeRequests:
         self.post_calls: list[tuple[str, dict]] = []
         self.response: _FakeResponse | None = None
         self.responses_by_type: dict[str, _FakeResponse | Exception] = {}
+        # 键为 (提供方 URL, 记录类型)，优先于 responses_by_type。
+        self.responses_by_provider: dict[tuple[str, str], _FakeResponse | Exception] = {}
         self.post_response: _FakeResponse | None = None
         self.raises: Exception | None = None
 
@@ -80,6 +82,11 @@ class _FakeRequests:
         self.calls.append((url, dict(kwargs)))
         params = kwargs.get("params")
         qtype = params.get("type") if isinstance(params, dict) else None
+        if isinstance(qtype, str) and (url, qtype) in self.responses_by_provider:
+            item = self.responses_by_provider[(url, qtype)]
+            if isinstance(item, Exception):
+                raise item
+            return item
         if isinstance(qtype, str) and qtype in self.responses_by_type:
             item = self.responses_by_type[qtype]
             if isinstance(item, Exception):
@@ -927,12 +934,210 @@ def test_doh_merges_a_and_aaaa_and_supports_ipv6_only_and_quarantines_blocked_v6
     assert v6_only.data["ips"] == ["2001:db8::99"]
 
     # Sticky A06 guard: once DoH returns HTTP 200 Status=0 empty on A, even if AAAA times out across
-    # all DoH providers, enrich() must return no_record and NEVER fall back to plaintext UDP/53.
+    # all DoH providers, enrich() must NEVER fall back to plaintext UDP/53. The AAAA side was never
+    # answered, so the outcome is a failed lookup, not no_record.
+    from fxapk.core.enrichment import _source_status_from_payload
+
+    udp53_calls = _forbid_system_resolver(monkeypatch)
     fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 0, "Answer": []})
     fake_requests.responses_by_type["AAAA"] = TimeoutError("aaaa timed out")
+    fake_requests.calls.clear()
+    lookup_calls_before = list(fake_lookup.calls)
     sticky_res = DnsEnricher().enrich(_ep("sticky-doh200.example.test"))
     assert sticky_res.ok is False
-    assert sticky_res.error == "no_record"
+    assert sticky_res.error == "dns_resolution_failed"
+    assert sticky_res.error != "no_record"
+    assert sticky_res.data["_source_status"] == "failed"
+    assert _source_status_from_payload(dict(sticky_res.data)) == ("failed", "timeout")
+    assert udp53_calls == []
+    assert fake_lookup.calls == lookup_calls_before
+    # 每个提供方都各查过一次 A 与一次 AAAA 后才判定失败。
+    assert _query_log(fake_requests) == [
+        (url, qtype) for url in dns_mod.DOH_URLS for qtype in ("A", "AAAA")
+    ]
+    cache_file = dns_mod.CACHE_FILE
+    cached_text = cache_file.read_text(encoding="utf-8") if cache_file.exists() else ""
+    assert "sticky-doh200.example.test" not in cached_text
+
+
+def _forbid_system_resolver(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """把系统解析器的两条入口都替换为“记录后判失败”的桩，返回调用记录。"""
+    calls: list[str] = []
+
+    def _gethostbyname_ex(name: str) -> tuple[str, list, list[str]]:
+        calls.append(name)
+        pytest.fail("unexpected system resolver lookup (gethostbyname_ex)")
+
+    def _getaddrinfo(host: str, *args: object, **kwargs: object) -> list:
+        calls.append(host)
+        pytest.fail("unexpected system resolver lookup (getaddrinfo)")
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _gethostbyname_ex)
+    monkeypatch.setattr(dns_mod.socket, "getaddrinfo", _getaddrinfo)
+    return calls
+
+
+def _query_log(fake_requests: _FakeRequests) -> list[tuple[str, str]]:
+    return [(url, kw["params"]["type"]) for url, kw in fake_requests.calls]
+
+
+def test_doh_a_servfail_still_queries_aaaa_and_keeps_public_ipv6(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 返回 SERVFAIL 时仍向同一提供方独立查 AAAA；AAAA 命中公网 IPv6 即成功，零 UDP/53 回退。"""
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 2, "Answer": []})
+    fake_requests.responses_by_type["AAAA"] = _FakeResponse({
+        "Status": 0,
+        "Answer": [
+            {"name": "v6.example.test.", "type": 5, "TTL": 60, "data": "edge.v6.example.test."},
+            {"name": "edge.v6.example.test.", "type": 28, "TTL": 60, "data": "2001:db8::5"},
+            {"name": "edge.v6.example.test.", "type": 28, "TTL": 60, "data": "fe80::9"},
+        ],
+    })
+    fake_lookup.table["2001:db8::5"] = {"isp": "I6", "org": "O6", "asn": "AS65", "country": "SG"}
+    udp53_calls = _forbid_system_resolver(monkeypatch)
+
+    result = DnsEnricher().enrich(_ep("a-servfail-v6.example.test"))
+
+    assert result.ok is True
+    assert result.error is None
+    assert result.data["ips"] == ["2001:db8::5"]
+    assert result.data["hosting"][0]["org"] == "O6"
+    assert result.data["cname"] == ["edge.v6.example.test"]
+    assert result.data["rejected_answers"] == [
+        {"value": "fe80::9", "reason": "non_public_or_blocked_ip"}
+    ]
+    assert result.data["resolution"]["method"] == "doh"
+    assert result.data["resolution"]["resolver"] == dns_mod.DOH_URLS[0]
+    assert udp53_calls == []
+    assert _query_log(fake_requests) == [
+        (dns_mod.DOH_URLS[0], "A"),
+        (dns_mod.DOH_URLS[0], "AAAA"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "aaaa_response",
+    [
+        _FakeResponse({"Status": 0, "Answer": []}),
+        _FakeResponse({"Status": 3, "Answer": []}),
+        TimeoutError("aaaa timed out"),
+    ],
+    ids=["aaaa-noerror-empty", "aaaa-nxdomain", "aaaa-timeout"],
+)
+def test_doh_a_servfail_without_usable_aaaa_stays_failed(
+    aaaa_response: _FakeResponse | Exception,
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 为 SERVFAIL 且 AAAA 未给出任何地址/拒绝项时仍按 A 的响应码报失败，不记 no_record。"""
+    from fxapk.core.enrichment import _source_status_from_payload
+
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 2, "Answer": []})
+    fake_requests.responses_by_type["AAAA"] = aaaa_response
+    udp53_calls = _forbid_system_resolver(monkeypatch)
+
+    result = DnsEnricher().enrich(_ep("a-servfail-no-v6.example.test"))
+
+    assert result.ok is False
+    assert result.error == "doh_rcode_2"
+    assert _source_status_from_payload(dict(result.data)) == ("failed", "doh_rcode_2")
+    assert udp53_calls == []
+    assert fake_lookup.calls == []
+    assert _query_log(fake_requests) == [
+        (url, qtype) for url in dns_mod.DOH_URLS for qtype in ("A", "AAAA")
+    ]
+
+
+def test_doh_a_nxdomain_does_not_query_aaaa(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 返回 NXDOMAIN 时不发起 AAAA 查询，结果为 no_record。"""
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 3, "Answer": []})
+    # 若实现误查 AAAA，这条公网 IPv6 应答会把结果翻成成功，从而被下面的断言拦住。
+    fake_requests.responses_by_type["AAAA"] = _FakeResponse({
+        "Status": 0,
+        "Answer": [{"name": "nx.example.test.", "type": 28, "TTL": 60, "data": "2001:db8::6"}],
+    })
+    udp53_calls = _forbid_system_resolver(monkeypatch)
+
+    result = DnsEnricher().enrich(_ep("nx.example.test"))
+
+    assert _query_log(fake_requests) == [(dns_mod.DOH_URLS[0], "A")]
+    assert result.ok is False
+    assert result.error == "no_record"
+    assert "_source_status" not in result.data
+    assert udp53_calls == []
+    assert fake_lookup.calls == []
+
+
+def test_doh_a_and_aaaa_both_noerror_empty_is_no_record(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 与 AAAA 都得到 Status 0 空 Answer 才是 no_record。"""
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 0, "Answer": []})
+    fake_requests.responses_by_type["AAAA"] = _FakeResponse({"Status": 0, "Answer": []})
+    udp53_calls = _forbid_system_resolver(monkeypatch)
+
+    result = DnsEnricher().enrich(_ep("both-empty.example.test"))
+
+    assert result.ok is False
+    assert result.error == "no_record"
+    assert "_source_status" not in result.data
+    assert udp53_calls == []
+    assert fake_lookup.calls == []
+    assert _query_log(fake_requests) == [
+        (dns_mod.DOH_URLS[0], "A"),
+        (dns_mod.DOH_URLS[0], "AAAA"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "first_provider_a",
+    [
+        TimeoutError("a timed out"),
+        ConnectionError("connection refused"),
+        _FakeResponse({}, raise_for_status_exc=RuntimeError("HTTP 503")),
+    ],
+    ids=["timeout", "connection-error", "http-error"],
+)
+def test_doh_a_transport_failure_moves_to_next_provider_which_still_queries_aaaa(
+    first_provider_a: _FakeResponse | Exception,
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 在传输层失败时换下一个提供方并由其查 A 与 AAAA，不向刚失败的提供方追加 AAAA 请求。"""
+    first, second = dns_mod.DOH_URLS[0], dns_mod.DOH_URLS[1]
+    fake_requests.responses_by_provider[(first, "A")] = first_provider_a
+    fake_requests.responses_by_provider[(second, "A")] = _FakeResponse({"Status": 0, "Answer": []})
+    fake_requests.responses_by_provider[(second, "AAAA")] = _FakeResponse({
+        "Status": 0,
+        "Answer": [
+            {"name": "next-provider.example.test.", "type": 28, "TTL": 60, "data": "2001:db8::34"}
+        ],
+    })
+    # 未显式配置的 (提供方, 记录类型) 一律按不可达处理：若实现向提供方 1 追加 AAAA，
+    # 该请求不改变结果，但会在查询记录里多出一条。
+    fake_requests.raises = TimeoutError("provider unreachable")
+    fake_lookup.table["2001:db8::34"] = {"isp": "I6", "org": "O6", "asn": "AS66", "country": "SG"}
+    udp53_calls = _forbid_system_resolver(monkeypatch)
+
+    result = DnsEnricher().enrich(_ep("next-provider.example.test"))
+
+    assert result.ok is True
+    assert result.data["ips"] == ["2001:db8::34"]
+    assert result.data["resolution"]["method"] == "doh"
+    assert result.data["resolution"]["resolver"] == second
+    assert _query_log(fake_requests) == [(first, "A"), (second, "A"), (second, "AAAA")]
+    assert udp53_calls == []
 
 
 def test_socket_fallback_supports_ipv6_only_domain(

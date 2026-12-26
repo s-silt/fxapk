@@ -2860,6 +2860,38 @@ def _correlate_ebpf_with_pcap(
     }
 
 
+_EBPF_STICKY_RANK = {"wrapper": 1, "unknown": 2}
+
+
+def _prior_ebpf_sticky(report: Report) -> tuple[str, str]:
+    """上一份已核验（或已带入）回执留下的粘滞对 ``(身份, 变体)``，没有则为空串。"""
+    prior = report.meta.get("runtime_ebpf_ingest")
+    if not (
+        isinstance(prior, Mapping)
+        and (prior.get("provenance_verified") is True or prior.get("sticky_carried") is True)
+    ):
+        return "", ""
+    which = str(prior.get("sticky_capture_apk_identity_which") or "")
+    variant = str(prior.get("sticky_runtime_variant") or "")
+    return (
+        which if which in _EBPF_STICKY_RANK else "",
+        variant if variant == "modified-runtime" else "",
+    )
+
+
+def _carry_ebpf_sticky(receipt: dict[str, Any], prior: tuple[str, str]) -> None:
+    """把上一份回执的粘滞对带入新回执（新回执没有同等或更严的值时写入并置 ``sticky_carried``）。"""
+    prior_which, prior_variant = prior
+    if prior_which:
+        current = str(receipt.get("sticky_capture_apk_identity_which") or "")
+        if _EBPF_STICKY_RANK.get(current, 0) < _EBPF_STICKY_RANK[prior_which]:
+            receipt["sticky_capture_apk_identity_which"] = prior_which
+            receipt["sticky_carried"] = True
+    if prior_variant and receipt.get("sticky_runtime_variant") != prior_variant:
+        receipt["sticky_runtime_variant"] = prior_variant
+        receipt["sticky_carried"] = True
+
+
 def merge_ebpf_events(
     report: Report,
     ebpf_path: str | Path,
@@ -2875,7 +2907,8 @@ def merge_ebpf_events(
     当且仅当目标 UID 具备独占 5-tuple 双向非私网业务载荷时，才提升为可归因证据并合并端点；
     单向、仅连接或共享 5-tuple 记录保持 ``review_only=True``。严守 ``closure_status_effect="none"``：
     绝不新建或抬高 ``capture_quality``，仅在既有 ``capture_quality`` 上保留向下粘滞的
-    ``modified-runtime`` / ``wrapper`` / ``unknown`` 审计边界。
+    ``modified-runtime`` / ``wrapper`` / ``unknown`` 审计边界：粘滞约束落在 eBPF 回执与质量字典的
+    显式粘滞键上，由闭环求值按样本绑定向下施加；轮次原始记录不改写。
     绝不修改调用方传入的 ``base_sockets``，绝不保留或输出 TLS 明文/密钥/SNI。绝不抛。
     """
     from copy import deepcopy
@@ -2898,6 +2931,7 @@ def merge_ebpf_events(
         "ebpf_endpoints": 0,
     }
     correlation_requested = pcap_remotes is not None or base_sockets is not None
+    prior_sticky_which, prior_sticky_variant = prior_sticky = _prior_ebpf_sticky(report)
     try:
         binding_err = _validate_ebpf_report_binding(report, provenance)
         if binding_err is not None:
@@ -2931,6 +2965,7 @@ def merge_ebpf_events(
                 }
                 receipt.update(rej)
                 stats.update(rej)
+            _carry_ebpf_sticky(receipt, prior_sticky)
             report.meta["runtime_ebpf_ingest"] = receipt
             stats["reason"] = binding_err
             return stats
@@ -2951,89 +2986,105 @@ def merge_ebpf_events(
                 stats["new_leads"] = int(merged_res.get("new_leads", 0))
                 existing_q = report.meta.get("capture_quality")
                 q_variant = str(existing_q.get("runtime_variant") or "") if isinstance(existing_q, Mapping) else ""
+                q_sticky_variant = (
+                    str(existing_q.get("sticky_runtime_variant") or "") if isinstance(existing_q, Mapping) else ""
+                )
                 existing_variant = str(report.meta.get("runtime_variant") or "")
                 prov_variant = str(provenance.runtime_variant or "")
-                if "modified-runtime" in (prov_variant, existing_variant, q_variant):
+                if "modified-runtime" in (prov_variant, existing_variant, q_variant, q_sticky_variant, prior_sticky_variant):
                     effective_variant = "modified-runtime"
                 else:
                     effective_variant = existing_variant or prov_variant or "original-runtime"
                 if existing_variant or effective_variant == "modified-runtime" or prov_variant:
                     report.meta["runtime_variant"] = effective_variant
+                identity = report.meta.get("capture_apk_identity")
+                existing_which = (
+                    str(identity.get("which"))
+                    if isinstance(identity, Mapping) and identity.get("which")
+                    else ""
+                )
+                q_which = str(existing_q.get("capture_apk_identity_which") or "") if isinstance(existing_q, Mapping) else ""
+                q_sticky_which = (
+                    str(existing_q.get("sticky_capture_apk_identity_which") or "")
+                    if isinstance(existing_q, Mapping)
+                    else ""
+                )
+                prov_which = str(provenance.apk_identity_which or "")
+                if "unknown" in (existing_which, q_which, q_sticky_which, prov_which, prior_sticky_which):
+                    which = "unknown"
+                elif "wrapper" in (existing_which, q_which, q_sticky_which, prov_which, prior_sticky_which):
+                    which = "wrapper"
+                else:
+                    which = existing_which or q_which or prov_which or "original"
+                if which in ("unknown", "wrapper"):
+                    receipt["sticky_capture_apk_identity_which"] = which
+                if effective_variant == "modified-runtime":
+                    receipt["sticky_runtime_variant"] = "modified-runtime"
+                # A18：轮次原始记录（sequence_rounds/capture_rounds）是历史审计材料，绝不在合并时改写。
+                # 粘滞约束落在 eBPF 回执与质量字典的显式粘滞键（sticky_runtime_variant /
+                # sticky_capture_apk_identity_which）上，由闭环求值按报告样本绑定向下施加；
+                # 其他样本/无样本绑定的轮次永远不会被当前报告采信。
                 if isinstance(existing_q, Mapping):
                     updated_q: dict[str, Any] = deepcopy(dict(existing_q))
-                    identity = report.meta.get("capture_apk_identity")
-                    existing_which = (
-                        str(identity.get("which"))
-                        if isinstance(identity, Mapping) and identity.get("which")
-                        else ""
-                    )
-                    q_which = str(updated_q.get("capture_apk_identity_which") or "")
-                    prov_which = str(provenance.apk_identity_which or "")
-                    if "unknown" in (existing_which, q_which, prov_which):
-                        which = "unknown"
-                    elif "wrapper" in (existing_which, q_which, prov_which):
-                        which = "wrapper"
-                    else:
-                        which = existing_which or q_which or prov_which or "original"
-
-                    def _propagate_sticky_round_bounds(rows: list[Any]) -> None:
-                        for row in rows:
-                            if not isinstance(row, dict):
-                                continue
-                            if effective_variant == "modified-runtime":
-                                row["runtime_variant"] = "modified-runtime"
-                            if which == "unknown":
-                                row["identity_which"] = "unknown"
-                            elif which == "wrapper" and row.get("identity_which") != "unknown":
-                                row["identity_which"] = "wrapper"
-                            qam = row.get("quality_after_merge")
-                            if isinstance(qam, dict):
-                                if effective_variant == "modified-runtime":
-                                    qam["runtime_variant"] = "modified-runtime"
-                                if which == "unknown":
-                                    qam["capture_apk_identity_which"] = "unknown"
-                                elif which == "wrapper" and qam.get("capture_apk_identity_which") != "unknown":
-                                    qam["capture_apk_identity_which"] = "wrapper"
-
-                    if isinstance(updated_q.get("sequence_rounds"), list):
-                        _propagate_sticky_round_bounds(updated_q["sequence_rounds"])
-                    existing_rounds = report.meta.get("capture_rounds")
-                    if isinstance(existing_rounds, list):
-                        _propagate_sticky_round_bounds(existing_rounds)
-
+                    current_sample_sha = str(getattr(provenance, "sample_sha256", "") or "")
+                    if len(current_sample_sha) == 64 and all(c in "0123456789abcdef" for c in current_sample_sha):
+                        updated_q["sample_sha256"] = current_sample_sha
                     updated_q["runtime_variant"] = effective_variant
                     updated_q["capture_apk_identity_which"] = which
+                    if effective_variant == "modified-runtime":
+                        updated_q["sticky_runtime_variant"] = "modified-runtime"
+                    if which in ("unknown", "wrapper"):
+                        updated_q["sticky_capture_apk_identity_which"] = which
                     status_rank = {"failed": 0, "partial": 1, "complete": 2}
                     old_rank = status_rank.get(str(existing_q.get("dynamic_status") or ""))
-                    if old_rank is not None:
-                        evaluated = evaluate_capture_quality(
-                            updated_q,
-                            **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+                    evaluated = evaluate_capture_quality(
+                        updated_q,
+                        **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+                    )
+                    new_status = str(evaluated.get("dynamic_status") or "")
+                    new_rank = status_rank.get(new_status, 99)
+                    if old_rank is not None and new_rank < old_rank:
+                        updated_q["dynamic_status"] = new_status
+                        updated_q["reason"] = str(evaluated.get("reason") or updated_q.get("reason") or "")
+                    if (
+                        "sequence_business_evidence_status" in updated_q
+                        and status_rank.get(str(evaluated.get("sequence_business_evidence_status") or ""), 99)
+                        < status_rank.get(str(updated_q.get("sequence_business_evidence_status") or ""), -1)
+                    ):
+                        updated_q["sequence_business_evidence_status"] = evaluated[
+                            "sequence_business_evidence_status"
+                        ]
+                    if (
+                        "sequence_collection_status" in updated_q
+                        and status_rank.get(str(evaluated.get("sequence_collection_status") or ""), 99)
+                        < status_rank.get(str(updated_q.get("sequence_collection_status") or ""), -1)
+                    ):
+                        updated_q["sequence_collection_status"] = evaluated["sequence_collection_status"]
+                    # 引用只收紧不放宽：重算口径可能与既有质量不同（如既有为严格口径），
+                    # 证明引用取交集、未完成引用取并集，不凭重算多出证明或抹掉缺口。
+                    evaluated_proof = evaluated.get("proof_round_refs")
+                    if "proof_round_refs" in updated_q:
+                        prior_proof = updated_q["proof_round_refs"]
+                        # 证明引用与 sequence_rounds 由同一次序列求值成对写入：重算给不出引用
+                        # （质量里没有可复核的序列）时，既有引用无从确认，一律清空。
+                        updated_q["proof_round_refs"] = (
+                            [ref for ref in prior_proof if ref in evaluated_proof]
+                            if isinstance(prior_proof, list) and isinstance(evaluated_proof, list)
+                            else []
                         )
-                        new_status = str(evaluated.get("dynamic_status") or "")
-                        new_rank = status_rank.get(new_status, 99)
-                        if new_rank < old_rank:
-                            updated_q["dynamic_status"] = new_status
-                            updated_q["reason"] = str(evaluated.get("reason") or updated_q.get("reason") or "")
-                            if (
-                                "sequence_business_evidence_status" in updated_q
-                                and status_rank.get(str(evaluated.get("sequence_business_evidence_status") or ""), 99)
-                                < status_rank.get(str(updated_q.get("sequence_business_evidence_status") or ""), -1)
-                            ):
-                                updated_q["sequence_business_evidence_status"] = evaluated[
-                                    "sequence_business_evidence_status"
-                                ]
-                            if (
-                                "sequence_collection_status" in updated_q
-                                and evaluated.get("sequence_collection_status") == "partial"
-                            ):
-                                updated_q["sequence_collection_status"] = "partial"
-                            if "proof_round_refs" in updated_q and isinstance(evaluated.get("proof_round_refs"), list):
-                                updated_q["proof_round_refs"] = evaluated["proof_round_refs"]
-                            if "incomplete_round_refs" in updated_q and isinstance(
-                                evaluated.get("incomplete_round_refs"), list
-                            ):
-                                updated_q["incomplete_round_refs"] = evaluated["incomplete_round_refs"]
+                        if not updated_q["proof_round_refs"]:
+                            # 收紧后已无证明引用：依赖证明的 complete 同步降为 partial（只降不升）。
+                            for status_key in ("sequence_business_evidence_status", "dynamic_status"):
+                                if updated_q.get(status_key) == "complete":
+                                    updated_q[status_key] = "partial"
+                    evaluated_gaps = evaluated.get("incomplete_round_refs")
+                    if "incomplete_round_refs" in updated_q and isinstance(evaluated_gaps, list):
+                        prior_gaps = updated_q["incomplete_round_refs"]
+                        updated_q["incomplete_round_refs"] = evaluated_gaps + [
+                            ref
+                            for ref in (prior_gaps if isinstance(prior_gaps, list) else [])
+                            if ref not in evaluated_gaps
+                        ]
                     if updated_q.get("dynamic_status") == "complete" and (
                         which == "unknown"
                         or (
@@ -3064,6 +3115,7 @@ def merge_ebpf_events(
             receipt.update(corr)
             stats.update(corr)
 
+        _carry_ebpf_sticky(receipt, prior_sticky)
         report.meta["runtime_ebpf_ingest"] = receipt
         logger.info(
             "[merge] eBPF 回执已写入：status=%s reason=%s review_only=%s target_events=%d endpoints=%d",

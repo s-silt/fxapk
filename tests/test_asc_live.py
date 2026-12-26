@@ -161,6 +161,31 @@ def test_live_asc_matches_independent_offsets_for_every_zip_location(tmp_path: P
     )
 
 
+def test_live_asc_queries_dex_040_member(tmp_path: Path) -> None:
+    """dex\\n040 成员经真实 ASC worker 查询命中，命中位置与独立生成器一致；041 仍判不支持。"""
+    worker = _require_worker()
+    sample = build_dex(sample_classes(), version="040")
+    assert sample.data[:8] == b"dex\n040\x00"
+    unsupported = build_dex(sample_classes(), version="041")
+    apk = tmp_path / "dex040.apk"
+    apk.write_bytes(zip_bytes([("classes.dex", sample.data), ("future.dex", unsupported.data)]))
+    receipt = query_apk(
+        apk,
+        ["xref-token-example"],
+        worker_argv=worker,
+        limits=DexQueryLimits(timeout_sec=60),
+    )
+    by_name = {item["name"]: item for item in receipt["members"]}
+    row = by_name["classes.dex"]
+    assert row["status"] == "hit"
+    assert row["hits"]
+    assert [(hit["descriptor"], hit["file_offset"], hit["offset"]) for hit in row["hits"]] == [
+        (hit.descriptor, hit.file_offset, hit.code_unit_offset) for hit in sample.hits
+    ]
+    assert by_name["future.dex"]["status"] == "unsupported"
+    assert by_name["future.dex"]["hits"] == []
+
+
 def test_live_installed_provider_matches_independent_manifest() -> None:
     worker = _require_worker()
     script = (

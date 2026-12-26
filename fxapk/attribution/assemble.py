@@ -376,8 +376,9 @@ class NetworkObservations:
     """★system-2 端点运行时观测的 typed 视图——供角色信号发射消费，与端点 dict/attr 读点解耦。
 
     只承载"该归属条目 IP 对应端点"的运行时行为事实；端点 ``enrichment`` / ``evidences`` 的读取全收敛进
-    ``from_endpoint``，发射逻辑读 typed 字段。跨端点的 ``max_overseas_ts``（报告内任一境外 IP 最晚接触时刻，
-    ``build_network_attribution`` 预扫得出）也归入此视图，作 SUBSEQUENT_OVERSEAS_CONNECTION 的时序上界。
+    ``from_endpoint``，发射逻辑读 typed 字段。跨端点的 ``overseas_contacts``（报告内已归因目标的境外 IP 接触
+    记录 ``(轮次, 时刻)``，``build_network_attribution`` 预扫得出）也归入此视图，作 SUBSEQUENT_OVERSEAS_CONNECTION
+    的同轮时间窗依据；``max_overseas_ts``（其中最晚接触时刻）仅随视图保留，不参与授信。
     ★运行时**行为**字段仅在 ``is_this_ip`` 时才从端点读取（见 ``from_endpoint``）——与旧惰性求值逐位一致，
     避免对无关端点 eager 求值放大潜在异常的爆炸半径；纯 dict/字符串读的字段（``is_intercept``/``asn_country``）
     绝不抛，恒 eager。
@@ -499,7 +500,8 @@ class RoleFeatureAdapter:
                 f"endpoints[{observations.endpoint_value}].enrichment.asn.country")
 
         # SUBSEQUENT_OVERSEAS_CONNECTION（运行时行为信号，P0）：接触该境内 IP 后随后又连境外 = 中继候选行为。
-        #   时序判据：本端点最早接触时刻 t_dom < 报告内任一境外 IP 接触时刻（预扫 max_overseas_ts）。仅对**境内
+        #   时序判据：本端点最早接触时刻 t_dom 之后 15 秒内，同一采集轮存在已归因目标的境外 IP 接触记录
+        #   （预扫 overseas_contacts）；缺少接触记录时不授信。仅对**境内
         #   IP 端点自身**、且该 IP 有运行时接触时成立。correlational（同会话先后，非 relay 铁证）→ 支撑 *_candidate。
         is_domestic = country == "CN" or (observations.is_this_ip and observations.asn_country == "CN")
         if (
@@ -516,12 +518,6 @@ class RoleFeatureAdapter:
                         ov_round == observations.observation_round
                         and 0.0 < (t_ov - t_dom) <= _SUBSEQUENT_OVERSEAS_WINDOW_SEC
                         for ov_round, t_ov in observations.overseas_contacts
-                    )
-                elif observations.max_overseas_ts is not None:
-                    matched_overseas = (
-                        0.0
-                        < (observations.max_overseas_ts - t_dom)
-                        <= _SUBSEQUENT_OVERSEAS_WINDOW_SEC
                     )
                 else:
                     matched_overseas = False

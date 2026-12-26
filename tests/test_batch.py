@@ -344,6 +344,33 @@ def test_run_folder_without_device_keeps_done_and_skips_degraded_retry(
     assert entry_b is not None and entry_b["status"] == "done"
 
 
+@pytest.mark.parametrize(
+    ("bypass_step", "expected"),
+    [
+        ({"name": batch.auto._STEP_BYPASS_CAPTURE, "status": "error", "detail": "device lost"}, "degraded"),
+        ({"name": batch.auto._STEP_BYPASS_CAPTURE, "status": "degraded", "detail": "partial"}, "degraded"),
+        ({"name": batch.auto._STEP_BYPASS_CAPTURE, "status": "skipped", "detail": "no device"}, "degraded"),
+        ({"name": batch.auto._STEP_BYPASS_CAPTURE, "status": "done", "detail": "ok"}, "done"),
+        ({"name": batch.auto._STEP_BYPASS, "status": "skipped", "detail": "first pass healthy"}, "done"),
+    ],
+    ids=[
+        "bypass_capture_error",
+        "bypass_capture_degraded",
+        "bypass_capture_skipped",
+        "bypass_capture_done",
+        "bypass_not_needed",
+    ],
+)
+def test_item_status_counts_bypass_round_capture_drop(bypass_step: dict, expected: str) -> None:
+    """首轮抓包成功、旁路轮抓包掉线/降级/跳过时同样记 degraded；旁路轮正常或未触发时仍记 done。"""
+    result = {
+        "status": "done",
+        "steps": [{"name": batch.auto._STEP_CAPTURE, "status": "done", "detail": "ok"}, bypass_step],
+    }
+    assert batch._item_status(result, had_device=True) == expected
+    assert batch._item_status(result, had_device=False) == "done"
+
+
 # ---------------------------------------------------------------------------
 # 跨样本关联候选聚类接线（读各包主报告 → correlate → 写 case_correlation.json）
 # ---------------------------------------------------------------------------
