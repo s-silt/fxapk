@@ -89,9 +89,11 @@ An observation is `complete` only when both artifacts are valid and the target f
 
 For missing tools, check PATH and capabilities. For foreground mismatches, check the target and permission dialogs. For timeouts or missing layouts, inspect receipts and controlled diagnostics; retry with `--no-idle` when appropriate and authorized. Preserve the previous output and use a new directory for the next attempt. Do not combine separate partial attempts into one success. UTF-8 normalized diagnostics are identified by `output_format`, not represented as untouched original pipe bytes.
 
-## Capture rounds and Phase 2
+## Capture rounds, WebView CDP dual-plane and Phase 2
 
-Installing the plugin enables standalone `fxapk ui ...` commands. The current auto/capture CLI has no UI switch and does not automatically execute a plan. Programmatic `fxapk.dynamic.auto.run` integrates round observations only with an explicit `android_ui_plugin` and `three_rounds=True`. A pinned device serial and target package are also required; otherwise observation is skipped. `CaptureRoundContext` binds sample SHA, round, runtime variant, output directory and shared deadline. UI observations do not extend the capture budget.
+Beyond standalone `fxapk ui ...` commands, `fxapk auto` and `fxapk capture` provide `--android-ui/--no-android-ui` (enabled by default): on live device capture paths when `android_ui_plugin` is not passed explicitly, they lazily call `discover_plugins(("android_ui",))`, keeping zero cold-start overhead for offline commands. Round observations keep `CaptureRoundContext` bound to the sample SHA, round, runtime variant, output directory, and shared deadline; UI observations do not extend the capture budget.
+
+At the end of rooted device capture windows, fxapk also scans `/proc/net/unix` for `@webview_devtools_remote_<pid>`, strictly verifies ownership against the target multi-user UID (`/proc/<pid>/status`) and `/proc/<pid>/cmdline` (accepting only `package` or `package:*`, rejecting Chrome and system browsers), establishes a temporary `adb forward tcp:0` (always cleaned up in `finally:`), and collects a bounded (`<= 256 KiB`) `location.href` and DOM snapshot over loopback RFC-6455 CDP (`provider="fxapk-webview-cdp"`) into `web_supplement` and `WebSideloadSurfaceAnalyzer` to produce `meta.sideload_assessment` and `digest.sideload_assessment`.
 
 Keep UI and PCAP/probe artifacts, timestamps and provenance separately and verify them using the [pre-report workflow](PRE-REPORT-WORKFLOW.md). UI does not replace Survey's package/sample/capture bindings or resolve missing connection and bidirectional-payload evidence.
 

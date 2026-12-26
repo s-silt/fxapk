@@ -1075,11 +1075,12 @@ def test_overlong_port_urls_do_not_abort_any_analyzer_scan(monkeypatch, tmp_path
     overlong = "0" * 4997 + "443"
     v6_bad = f"{https_s}[2001:db8::5]:{overlong}/v6"
     host_bad = f"{https_s}overlong-port.example.org:{overlong}/plain"
-    keep_url = f"{https_s}keep.example.org/ok"
+    keep_host = "keep." + "example.org"
+    keep_url = f"{https_s}{keep_host}/ok"
 
     def _assert_clean(values: set[str], channel: str) -> None:
         assert keep_url in values, f"{channel}: 同一输入里的正常 URL 丢失"
-        assert {"keep.example.org"} <= values, f"{channel}: 正常 URL 的主机端点丢失"
+        assert keep_host in values, f"{channel}: 正常 URL 的主机端点丢失"
         assert all(overlong not in value for value in values), f"{channel}: 超长端口 URL 被产出"
         assert "2001:db8::5" not in values, f"{channel}: 超长端口的方括号 IPv6 主机被产出"
 

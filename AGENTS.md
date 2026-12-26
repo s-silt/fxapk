@@ -58,7 +58,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 |---|---|
 | 分析一个样本（APK / IPA / EXE / MSI / ZIP） | `fxapk analyze <路径> --out out` → `fxapk digest out/<名>.json`（不联网加 `--offline`） |
 | 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权） |
-| 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>` |
+| 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（可加 `--incident-at <时点>`） |
 | 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标） |
 | 已保存 fxfetch ZIP/定点证据/已授权 DEX·JNI 恢复 | `fxapk intake-fetch`/`evidence-review`/`recover-runtime`（来源未绑定最多 partial）；合同见 `OFFLINE-REVIEW.md`、`RECOVERY-PIPELINE.md` |
 | 批量；脱壳/重打包/抓包单步 | `fxapk batch <dir>`；`fxapk unpack`/`repackage`/`capture <pkg>` |

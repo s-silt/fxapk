@@ -14,7 +14,7 @@
 
 `ready.json` 只说明附着和初始上下文已就绪。单份源码上限是 `48 * 1024` 字符，UTF-8 还受整包 `256 * 1024` 字节约束。事件 1024、源码 64 份、观察最多 60 秒保持不变。超限失败并留下合法的部分原件。没有独立的 `verify` 命令。`attach` 重核 raw、回执、脚本和 manifest，写到新的报告目录，再走普通 digest / HTML。核心没有安装本插件时，已写入的 `web_observations` 仍可渲染。搬目录后用相对路径 `external_observations/<sha256>/`。context-record 只是 declared。篡改、旧包与新包不一致、声明样本或 origin 对不上，都不得出成功报告。
 
-仓库夹具是 `python tools/rea_trace_fixture.py --out <尚不存在的目录>`。不要求忽略用的 out 目录事先存在。模式为 `/?mode=direct|crossframe|worker|oopif|inline|decoy`。`server.jsonl` 只追加。失败请求保留在日志里，验收时不得删掉失败行。换机要有 Python 3.11+、调用方自己的 Chrome，以及 `fxapk-rea[trace]`。缺 extra 时期望稳定失败 `trace_dependency_missing`。REA inspect 还要 Node 与 REA 6.4.0。
+仓库夹具是 `python tools/rea_trace_fixture.py --out <尚不存在的目录>`。不要求忽略用的 out 目录事先存在。模式为 `/?mode=direct|crossframe|worker|oopif|inline|decoy`。`server.jsonl` 只追加。失败请求保留在日志里，验收时不得删掉失败行。换机要有 Python 3.11+、调用方自己的 Chrome，以及 `fxapk-rea[trace]`。缺 extra 时期望稳定失败 `trace_dependency_missing`。REA inspect 还要 Node 与 REA 6.4.0 / 6.7.0。
 
 | 面 | 含义 | 记录要求 |
 |---|---|---|

@@ -3,20 +3,16 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
-## 2.8.0
+## 2.9.0
 
-### 跨平台样本接入与统一隔离架构
-- 扩展统一入口 `fxapk analyze <路径>` 的样本识别与调度（`fxapk/core/sample_intake.py`、`sample_loader.py`），在保持 Android APK/XAPK/APKS 原有路径不变的前提下，按单文件描述符与魔数检测支持 iOS 与 Windows 静态样本，所有非 Android 样本零 `adb` 探测，且显式拒绝 `--dynamic` 与 `--extra-dex`（退出码 2）（#411）。
+### DEX 字符串覆盖上限
+- DEX 字符串解码与各分析器扫描上限由 200,000 条提到 1,000,000 条（`crypto` 300,000 → 1,500,000，`cloaking_fence` 250,000 → 1,250,000；非 Android 线索出处索引与 `evidence-review` 的 DEX 表项上限同步提到 1,000,000）；字符总预算改按实际解码长度计费，解码前的上界预留在解码后结算，此前约 40 万条中等长度字符串即提前截断。
+- 反混淆单 APK 预算由 250ms / 4096 方法 / 2048 条提到 2s / 65536 方法 / 16384 条。
+- 隔离解析（`FXAPK_PARSER_TIMEOUT_SEC` 等）回传 DEX 字符串时出处只传一次，单条约 420 字节降到值长加十余字节；此前约 16 万条字符串即超出默认 64 MiB IPC 上限导致解析失败。
 
-### iOS 静态分析（`.ipa` / `.app` / Mach-O / 描述文件）
-- 新增纯标准库 Mach-O（含 Fat 通用二进制）、CMS/PKCS#7 描述文件（`.mobileprovision` / `.mobileconfig`）、`Info.plist` 与 `.ipa`/`.app` 有界静态解析器与 `ios_bundle` 分析器；覆盖签名/Team ID/CDHash/FairPlay 加密标记、URL Scheme、Associated Domains、可疑动态库与跨端资源（含 Flutter/Hermes/UniApp 候选），完整保留本地取证原值与覆盖缺口（#412）。
-
-### Windows PE / 打包器静态分析与 Authenticode 诚实投影
-- 新增纯标准库 Windows PE32/PE32+、.NET 元数据、Go/Rust 工具链、Electron `app.asar` 与 PyInstaller 覆盖层静态解析器（`pe_static.py`、`asar_pyinstaller.py`、`windows_loader.py`）及 `windows_pe` 分析器；覆盖 `WIN-PDB-BUILD-PATH`、`WIN-PACKED-BINARY`、链接导入表行为组合（注入/凭据/驻留）、UAC 提权、`WIN-FILENAME-MASQUERADE`、`WIN-UNSIGNED-VENDOR-SPOOF`（区分外部 Catalog 签名的系统组件为 `WIN-UNSIGNED-CATALOG-UNVERIFIED`），并将结构有效的 CA 签发 Authenticode 叶子证书映射为 `SIGNING` 调证线索（诚实标注 `cms_envelope_unverified` 且附前置核验提示），同步接入 `ctx.certificates()`、`digest` 脱敏投影与 HTML 报告（#413）。
-
-### Windows `.msi`（OLE2/CAB）、便携 `.zip`、快捷方式与 DLL 侧载检测
-- 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
-- 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
+### DEX 静态字符串反混淆覆盖
+- 单方法扫描改为线性开销（回边处寄存器引用检查不再随已污染数组数增长），内联 XOR 在 250ms 预算内可完整还原 64 组候选；单方法默认上限由 512 提到 65536 代码单元，不含可还原指令形态的方法先行跳过。
+- 超长方法、墙钟截断、方法数/条数/候选上限、不可读或格式不支持的 DEX 与反混淆内部异常均按原因计数写入 `meta.dex_decode_visibility.deobf_coverage_gaps`（另含 `deobf_largest_skipped_code_units` 与按尝试/完成/跳过/中途中断/资源截断/未到达分列的方法数；因候选数、还原条数或数组跟踪上限丢弃部分结果的方法计为资源截断，不计为完成），DEX 可见性降为 `partial` 并逐项列出；多种 DEX 覆盖缺口同时存在时按优先级定档、判定依据与报告逐项列出全部缺口；此前超长方法会被静默跳过且不置预算标记。
 
 ### 三端同源强锚聚类（C4e）
 - Authenticode 本地验签（`pe_static.authenticode_verification`）：叶子证书签名、`messageDigest` 与 PE 映像摘要逐项核对；嫁接证书判 `unverified:image_digest_mismatch`。
@@ -38,18 +34,18 @@
 - 租户默认域新增腾讯云 API 网关、阿里云函数计算、Cloudflare Workers/Pages、Vercel；对象存储新增火山 TOS 桶与百度 BOS / 天翼 ZOS / 火山 TOS / 金山 KS3 远程配置发现，支持路径式桶名。
 - 支付分析器从显式赋值里取 `mch_id=` / `sub_mch_id=` / `alipay_pid=` 真值线索；Top-N 选标优先有代码消费者绑定的远程配置后端。
 
-### 推送/RTC 目录与文书时间窗注记（C4a）
-- 厂商受理目录新增 `push_saas`、`rtc_saas` 通用清单与极光、个推、友盟推送、即构 ZEGO 条目，声网 Agora 改用 `rtc_saas`。
-- `capture` 测量设备时钟偏移写入运行时报告，合并为 `meta.device_clock_skew_ms`；本地文书末尾新增「观测时间窗与时钟校准」小节（UTC+8），不进 `digest`。
+### 推送/RTC 目录与核查草稿时间窗注记（C4a）
+- 服务商目录新增 `push_saas`、`rtc_saas` 通用清单与极光、个推、友盟推送、即构 ZEGO 条目，声网 Agora 改用 `rtc_saas`。
+- `capture` 测量设备时钟偏移写入运行时报告，合并为 `meta.device_clock_skew_ms`；本地服务商核查草稿末尾新增「观测时间窗与时钟校准」小节（UTC+8），不进 `digest`。
 
 ### 历史解析隔离、NRD 与离线源站计划（C3）
-- `case close` 新增 `--incident-at`。被动 DNS 历史解析 IP 只进 `historical_resolution_targets`，按时间窗区分当前案件证据与批次参考，闭环恒 `partial`；当前解析字段不受影响。
-- 结案目标新增 `registration_age`（短命 NRD 标记）与 `ct_related`；`meta.closure.origin_check_plan` 汇总候选源站 IP，纯离线不执行。
+- `case close` 新增 `--incident-at`。被动 DNS 历史解析 IP 只进 `historical_resolution_targets`，按时间窗区分当前样本直接证据与批次参考，闭环恒 `partial`；当前解析字段不受影响。
+- 闭环目标新增 `registration_age`（短命 NRD 标记）与 `ct_related`；`meta.closure.origin_check_plan` 汇总候选源站 IP，纯离线不执行。
 - `meta.closure.reverse_proxy_clusters` 按被动 JA4S+JA4X 成对指纹把 ≥2 个非具名边缘 IP 聚成待复核簇，不写入任何边缘归因。
 
 ### 免凭据公开被动富化（C1）
 - 普通 `analyze --online` 现在默认查询 Shodan InternetDB（`internetdb`，复用既有适配器、免 Key、只对境外与辖区未知 IP 运行），不再记 `deferred_case_close`；`--offline` 下仍不运行。asn、certs、rdap、ip_rdap、dns 同样标为免凭据公开源，行为不变。
-- `bgp_topology` 改为只在 `case close` 与 `enrich batch` 运行：普通 `analyze`（含深度富化）记 `deferred_case_close`，`origin-check --enrich-providers` 不再接受它；结案时缺 `FXAPK_HTTP_RATE_LIMITS` 在预算准入前记 `disabled`，不占用结案预算。
+- `bgp_topology` 改为只在 `case close` 与 `enrich batch` 运行：普通 `analyze`（含深度富化）记 `deferred_case_close`，`origin-check --enrich-providers` 不再接受它；闭环时缺 `FXAPK_HTTP_RATE_LIMITS` 在预算准入前记 `disabled`，不占用闭环预算。
 
 ### 内存脱壳、云控回灌与静态黑盒破拆（C2）
 - Split（`.xapk` / `.apks`）输入的 Hermes 字节码不再记 `single_apk_required`：按 `split_bundle.file_sources` 取含 HBC 的分包，核对外层容器哈希后交隔离 worker；`meta.sample_sha256` 仍为外层容器哈希，回执带 `container_sha256` 与 `member_sha256`，二者不符时 Hermes 结果作废。
@@ -59,6 +55,29 @@
 - `fxapk-flutter`：Windows 桌面 ZIP（`data/app.so` + `flutter_windows.dll`）做有界启发式 AOT 字符串提取，`partial` / `heuristic_static`，同 iOS 档位。
 - 内存脱壳：CompactDEX 经共享数据区读字符串表；`extractNativeLibs="false"` 时按 `maps.txt` 定位 `base.apk` 内直映射的 `.so`；`emulate` 支持 `PT_DYNAMIC` 共享库（RELA 重定位、`.bss` 零页、按符号名声明的外部导入桩，其余导入调用即停并列名）。
 - 云控回灌：dead-drop 回包为加密信封时先按运行时活体密钥 / 静态 `crypto_recipe` 解密再做二级 C2 分析；`okhttp_hook.js` 观察异步 `enqueue` 与 `RealWebSocket` 帧（只读，调用原实现），帧内 URL 回灌端点、链上地址经校验和后产 `PAYMENT` 线索。设备侧 hook 尚未真机验收。
+
+### 全栈安全边界、归因状态机与门面解耦（Phase A / Phase B）
+- 全库完成资源、归档与子进程边界加固（`A01–A48`）：补齐分析器覆盖缺口四点登记与超时/截断留痕、支持超大 `.ipa` 与便携 `.zip` 的隔离懒回读、统一 `is_edge_layer` 防边缘 IP 污染第 5 层、收紧双轨脱敏边界及证据准入回查守卫。
+- 完成 `StageHub` 管线内核重构（`PB-1`）与六大核心模块（`apk`、`corpus`、`capture`、`pcap_ingest`、`merge`、`cli`）门面拆分（`PB-2a–PB-2f`），原公共导入路径与运行时属性解析保持向后兼容。
+- 补齐 M4 跨模块加固（WebSocket / PowerShell 冗余片段脱敏、历史解析已裁决注记刷新与范围校验、报告级服务商路由准入、公共存储/租户根域防投毒、脚本有界预检与运行时元数据注册）。
+
+### 发行与打包清单
+- 核心版本升级为 `2.9.0`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI。
+
+## 2.8.0
+
+### 跨平台样本接入与统一隔离架构
+- 扩展统一入口 `fxapk analyze <路径>` 的样本识别与调度（`fxapk/core/sample_intake.py`、`sample_loader.py`），在保持 Android APK/XAPK/APKS 原有路径不变的前提下，按单文件描述符与魔数检测支持 iOS 与 Windows 静态样本，所有非 Android 样本零 `adb` 探测，且显式拒绝 `--dynamic` 与 `--extra-dex`（退出码 2）（#411）。
+
+### iOS 静态分析（`.ipa` / `.app` / Mach-O / 描述文件）
+- 新增纯标准库 Mach-O（含 Fat 通用二进制）、CMS/PKCS#7 描述文件（`.mobileprovision` / `.mobileconfig`）、`Info.plist` 与 `.ipa`/`.app` 有界静态解析器与 `ios_bundle` 分析器；覆盖签名/Team ID/CDHash/FairPlay 加密标记、URL Scheme、Associated Domains、可疑动态库与跨端资源（含 Flutter/Hermes/UniApp 候选），完整保留本地取证原值与覆盖缺口（#412）。
+
+### Windows PE / 打包器静态分析与 Authenticode 诚实投影
+- 新增纯标准库 Windows PE32/PE32+、.NET 元数据、Go/Rust 工具链、Electron `app.asar` 与 PyInstaller 覆盖层静态解析器（`pe_static.py`、`asar_pyinstaller.py`、`windows_loader.py`）及 `windows_pe` 分析器；覆盖 `WIN-PDB-BUILD-PATH`、`WIN-PACKED-BINARY`、链接导入表行为组合（注入/凭据/驻留）、UAC 提权、`WIN-FILENAME-MASQUERADE`、`WIN-UNSIGNED-VENDOR-SPOOF`（区分外部 Catalog 签名的系统组件为 `WIN-UNSIGNED-CATALOG-UNVERIFIED`），并将结构有效的 CA 签发 Authenticode 叶子证书映射为 `SIGNING` 调证线索（诚实标注 `cms_envelope_unverified` 且附前置核验提示），同步接入 `ctx.certificates()`、`digest` 脱敏投影与 HTML 报告（#413）。
+
+### Windows `.msi`（OLE2/CAB）、便携 `.zip`、快捷方式与 DLL 侧载检测
+- 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
+- 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
 ### 发行与打包清单
 - 核心版本升级为 `2.8.0`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI（#414、#415）。
