@@ -710,13 +710,14 @@ def _parse_reader(reader: _BoundedReader) -> PcapSummary:
     flows: dict[tuple, Flow] = {}
     asm = _HelloReassembler()  # 每份 pcap 独立、无模块级态（并行分析器安全）
     sasm = _ServerHandshakeReassembler()  # 服务端 TLS ServerHello/TLS<=1.2 Certificate 重组器（≤64KiB）
+    dasm = _TcpDnsReassembler()  # TCP/53 DNS 64 KiB 有界跨段重组器
     qdec = _QuicDecryptor()    # QUIC Initial 解密态（密钥缓存 + CRYPTO 重组），同样每份 pcap 独立
     tcp_gens: dict[tuple, list] = {}  # 无向 TCP 四元组 → [conn_gen, saw_data_or_close, saw_close]
     diag: dict[str, object] = {}  # 迭代器回传：某记录/块声明字节数超出实际 → 文件中途截断
     try:
         for ts, linktype, frame in _iter_frames_reader(reader, diag):
             try:
-                _process_frame(ts, linktype, frame, flows, summ, asm, qdec, sasm, tcp_gens)
+                _process_frame(ts, linktype, frame, flows, summ, asm, qdec, sasm, tcp_gens, dasm)
             except Exception:  # noqa: BLE001 - 单包坏不影响其余
                 logger.debug("[pcap] 跳过坏包", exc_info=True)
     except (_CaptureBudgetExceeded, _CaptureReadError):
@@ -1206,6 +1207,7 @@ def _process_frame(
     asm: _HelloReassembler, qdec: "_QuicDecryptor",
     sasm: "_ServerHandshakeReassembler | None" = None,
     tcp_gens: dict[tuple, list] | None = None,
+    dasm: "_TcpDnsReassembler | None" = None,
 ) -> None:
     et, ipp = _strip_link(linktype, frame)
     if not ipp:
@@ -1294,8 +1296,15 @@ def _process_frame(
             if sasm is not None:
                 sasm.reset(dkey)
                 sasm.reset((dst_ip, dport, src_ip, sport))
-        elif (tcp_flags & 0x12) == 0x12 and sasm is not None:
-            sasm.reset(dkey)
+            if dasm is not None and (dport == 53 or sport == 53):
+                dasm.reset(dkey, next_seq=(seq + 1) & 0xFFFFFFFF)
+                dasm.reset((dst_ip, dport, src_ip, sport))
+        elif (tcp_flags & 0x12) == 0x12:
+            if sasm is not None:
+                sasm.reset(dkey)
+            if dasm is not None and (dport == 53 or sport == 53):
+                dasm.reset(dkey, next_seq=(seq + 1) & 0xFFFFFFFF)
+                dasm.done.pop((dst_ip, dport, src_ip, sport), None)
         # TLS 握手 record：完整落在本段内 → 走今天原样快路径（现有用例字节级不变）；不完整或该方向
         # 已在跨段 stitch 中 → 交定向重组器凑齐 record 再解，让跨段 ClientHello 的 SNI/JA3 不丢。
         r: tuple[str | None, str | None, str | None] | None = None
@@ -1326,18 +1335,29 @@ def _process_frame(
                 f.ja4x |= s_ja4x
                 f.alpn |= s_alpn
         if (dport == 53 or sport == 53) and app:
-            # ★DNS over TCP（RFC 1035 §4.2.2）：报文前置 2 字节长度前缀，其余与 UDP 同构。
-            #   此前整个 TCP 分支不解 DNS，于是走 TCP/53 的采集**一条记录都出不来**——
-            #   而这不是罕见形态：应答超 512 字节被 TC 截断后客户端就改走 TCP，部分系统解析器
-            #   也直接用 TCP。实测本仓一份在手采集正是 223.5.5.5/tcp，24 个包解出 0 条记录，
-            #   报告里显示"未观测到 DNS"，与"确实没查过域名"完全无法区分。
-            for msg in _iter_tcp_dns_messages(app):
+            data_seq = (seq + 1) & 0xFFFFFFFF if (tcp_flags & 0x02) else seq
+            dns_msgs = (
+                dasm.feed(dkey, data_seq, app)
+                if dasm is not None
+                else _iter_tcp_dns_messages(app)
+            )
+            for msg in dns_msgs:
                 qn = _parse_dns_qname(msg)
                 if qn:
                     summ.dns_queries.add(qn)
                 rec = _parse_dns(msg, ts)
                 if rec is not None:
                     summ.dns_records.append(rec)
+        if tcp_flags & 0x04:
+            rev_key = (dst_ip, dport, src_ip, sport)
+            asm.reset(dkey)
+            asm.reset(rev_key)
+            if sasm is not None:
+                sasm.reset(dkey)
+                sasm.reset(rev_key)
+            if dasm is not None and (dport == 53 or sport == 53):
+                dasm.reset(dkey)
+                dasm.reset(rev_key)
     if proto_num == 17 and app:
         # 内容优先派发：先看是不是 QUIC 长包头（严格 0xC0 门 + 版本白名单，真 DNS 命不中）——是则抽 QUIC
         # 元数据、**不**再当 DNS（哪怕在 UDP/53：反取证 C2 常把 QUIC 伪装到防火墙放行的 53，复审 #2）；
@@ -2014,18 +2034,14 @@ class _ServerHandshakeReassembler:
 #: 单个 TCP 段里最多取几条 DNS 消息。流水线查询会把多条塞进一段；封顶防构造出来的
 #: 「一段几万条」把解析拖死（与 _MAX_QUIC_CIDS 等上限同一条防线）。
 _MAX_TCP_DNS_PER_SEGMENT = 32
+_MAX_TCP_DNS_MSG_LEN = 65535  # RFC 1035 §4.2.2 16-bit 无符号报文最大长度（线长 2 + 65535 = 65537）
+_MAX_TCP_DNS_BUF = 65537 + 16384  # 单方向跨段重组留存缓冲硬帽（容许最大 64 KiB 报文 + 流水线尾段余量）
+_MAX_TCP_DNS_STITCH_PKTS = 128  # 容许 IPv4/IPv6 标准 MTU 下 64 KiB 报文跨 35~60 段及少量重传
+_MAX_TCP_DNS_MSGS_PER_FLOW = 256
 
 
 def _iter_tcp_dns_messages(app: bytes) -> list[bytes]:
-    """从一个 TCP 段里切出完整的 DNS 报文（剥掉 RFC 1035 的 2 字节长度前缀）。
-
-    ★只取**本段内完整**的报文，跨段的不拼。理由与 TLS 那边相反：ClientHello 跨段丢了
-      就整条流没有 SNI，值得上重组器；而 DNS 跨段只影响那一条记录，为它引入第二套重组
-      状态机（还要处理乱序/重传）风险高于收益。取不到就是取不到，绝不半解一条记录当证据。
-
-    长度前缀本身可被伪造，故逐条校验：声明长度必须 ≥12（DNS 头长）且不超出剩余字节，
-    否则**整段放弃**——继续往下猜偏移就是在编报文。
-    """
+    """从单个 TCP 段字节流切出完整 DNS 报文（剥除 RFC 1035 2 字节长度前缀，保留兼容单段入口）。"""
     out: list[bytes] = []
     pos = 0
     while pos + 2 <= len(app) and len(out) < _MAX_TCP_DNS_PER_SEGMENT:
@@ -2035,6 +2051,132 @@ def _iter_tcp_dns_messages(app: bytes) -> list[bytes]:
         out.append(app[pos + 2:pos + 2 + size])
         pos += 2 + size
     return out
+
+
+@dataclass
+class _TcpDnsState:
+    """TCP/53 单方向有界跨段 DNS 重组暂存态（支持 64 KiB 跨段拆分、流水线多报文、乱序与重打包重传）。"""
+
+    first_seq: int
+    buf: bytearray
+    buf_base: int = 0
+    ooo: dict[int, bytes] = field(default_factory=dict)
+    ooo_bytes: int = 0
+    pkts_since_msg: int = 0
+    msgs: int = 0
+
+
+class _TcpDnsReassembler:
+    """按方向四元组有界重组 TCP/53 DNS 报文（单报文上限 65535B，总留存缓冲有界，绝不抛、绝不半解截断报文）。"""
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple, _TcpDnsState] = {}
+        self.done: dict[tuple, None] = {}
+        self.expected_isn: dict[tuple, int] = {}
+
+    def reset(self, key: tuple, *, next_seq: int | None = None) -> None:
+        self.pending.pop(key, None)
+        self.done.pop(key, None)
+        if next_seq is not None:
+            if len(self.expected_isn) >= _MAX_PENDING:
+                self.expected_isn.pop(next(iter(self.expected_isn)), None)
+            self.expected_isn[key] = next_seq
+        else:
+            self.expected_isn.pop(key, None)
+
+    def _kill(self, key: tuple) -> None:
+        self.pending.pop(key, None)
+        self.expected_isn.pop(key, None)
+        self.done[key] = None
+        if len(self.done) > _MAX_DONE:
+            self.done.pop(next(iter(self.done)), None)
+
+    def feed(self, key: tuple, seq: int, app: bytes) -> list[bytes]:
+        if key in self.done or not app:
+            return []
+        if len(app) > _MAX_TCP_DNS_BUF:
+            self._kill(key)
+            return []
+        try:
+            st = self.pending.get(key)
+            if st is None:
+                if len(self.pending) >= _MAX_PENDING:
+                    self.pending.pop(next(iter(self.pending)), None)
+                isn = self.expected_isn.pop(key, None)
+                anchor_seq = isn if isn is not None else seq
+                st = _TcpDnsState(first_seq=anchor_seq, buf=bytearray())
+                self.pending[key] = st
+            st.pkts_since_msg += 1
+            if st.pkts_since_msg > _MAX_TCP_DNS_STITCH_PKTS:
+                self._kill(key)
+                return []
+            self._place_from_seq(st, seq, app)
+            while st.ooo:
+                k = min(st.ooo)
+                if k > st.buf_base + len(st.buf):
+                    break
+                seg = st.ooo.pop(k)
+                st.ooo_bytes -= len(seg)
+                self._place_rel(st, k, seg)
+            out = self._drain(key, st)
+            if key in self.pending and st.ooo_bytes + len(st.buf) > _MAX_TCP_DNS_BUF:
+                self._kill(key)
+            return out
+        except Exception:  # noqa: BLE001
+            logger.debug("[pcap] TCP DNS 重组异常（弃该方向）", exc_info=True)
+            self._kill(key)
+            return []
+
+    def _place_from_seq(self, st: _TcpDnsState, seq: int, app: bytes) -> None:
+        head_seq = (st.first_seq + st.buf_base) & 0xFFFFFFFF
+        delta = (seq - head_seq) & 0xFFFFFFFF
+        if delta >= 0x80000000:
+            back = 0x100000000 - delta
+            if back >= len(app):
+                return
+            app = app[back:]
+            delta = 0
+        self._place_rel(st, st.buf_base + delta, app)
+
+    def _place_rel(self, st: _TcpDnsState, rel: int, app: bytes) -> None:
+        abs_end = st.buf_base + len(st.buf)
+        if rel == abs_end:
+            st.buf += app
+        elif rel < abs_end:
+            extra = app[abs_end - rel :]
+            if extra:
+                st.buf += extra
+        elif (rel - st.buf_base) <= _MAX_TCP_DNS_BUF and app:
+            prev = st.ooo.get(rel)
+            if prev is None:
+                if len(st.ooo) < _MAX_OOO_CHUNKS:
+                    st.ooo[rel] = app
+                    st.ooo_bytes += len(app)
+            elif len(app) > len(prev):
+                st.ooo[rel] = app
+                st.ooo_bytes += len(app) - len(prev)
+
+    def _drain(self, key: tuple, st: _TcpDnsState) -> list[bytes]:
+        out: list[bytes] = []
+        while len(st.buf) >= 2:
+            if st.msgs >= _MAX_TCP_DNS_MSGS_PER_FLOW:
+                self._kill(key)
+                break
+            size = struct.unpack("!H", bytes(st.buf[:2]))[0]
+            if size < 12 or size > _MAX_TCP_DNS_MSG_LEN:
+                self._kill(key)
+                break
+            if len(st.buf) < 2 + size:
+                break
+            out.append(bytes(st.buf[2 : 2 + size]))
+            del st.buf[: 2 + size]
+            st.buf_base += 2 + size
+            st.msgs += 1
+            st.pkts_since_msg = 0
+        if out and not st.buf and not st.ooo:
+            st.first_seq = (st.first_seq + st.buf_base) & 0xFFFFFFFF
+            st.buf_base = 0
+        return out
 
 
 def _parse_dns_qname(b: bytes) -> str | None:

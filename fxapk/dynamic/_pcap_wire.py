@@ -449,29 +449,68 @@ def _parse_ipv4(b: bytes) -> tuple[int, str, str, bytes] | None:
     return b[9], socket.inet_ntoa(b[12:16]), socket.inet_ntoa(b[16:20]), b[ihl:end]
 
 
-def _parse_ipv6(b: bytes) -> tuple[int, str, str, bytes] | None:
-    """解析 IPv6 头，返回 ``(next-header, src, dst, L4 载荷)``；扩展头从简（非 6/17 即跳过）。
+_IPV6_EXT_VAR8 = frozenset({0, 43, 60})  # Hop-by-Hop / Routing / Destination Options
+_MAX_IPV6_EXT_HOPS = 6
 
-    与 IPv4 同理按 ``payload_length`` 截断——见 :func:`_parse_ipv4` 的说明。
+
+def _parse_ipv6(b: bytes) -> tuple[int, str, str, bytes] | None:
+    """解析 IPv6 头并有界步进扩展头（≤6 跳），返回 ``(next-header, src, dst, L4 载荷)``。
+
+    覆盖 Hop-by-Hop(0)、Routing(43)、Fragment(44，仅首片 offset==0 继续步进上层协议，
+    非首片停止在 proto=44 空载荷以免误解 L4 头)、AH(51，长度=(hdr_len+2)*4 且 ≥12B) 与
+    Destination Options(60)；按 ``payload_length`` 截断帧尾元数据，截断扩展头返回 None。
     """
     if len(b) < 40:
         return None
+    if (b[0] >> 4) != 6:
+        return None
     src = socket.inet_ntop(socket.AF_INET6, b[8:24])
     dst = socket.inet_ntop(socket.AF_INET6, b[24:40])
-    next_header = b[6]
+    nh = b[6]
     payload_length = struct.unpack("!H", b[4:6])[0]
     end = 40 + payload_length
-    # ★payload_length==0 只在 next-header 是 Hop-by-Hop(0) 时才可能是 Jumbogram
-    #   （RFC 2675：真实长度在逐跳选项里）。普通的零载荷 IPv6 包同样合法且常见，
-    #   把它一律当 Jumbogram 退回全帧，等于又把抓包工具的帧尾元数据喂回给 L4 解析。
     if payload_length == 0:
-        if next_header == 0:
-            end = len(b)          # 可能是 Jumbogram，本层不解扩展头，保守取全部
+        if nh == 0:
+            end = len(b)
         else:
-            end = 40              # 确实没有载荷
+            end = 40
     elif end > len(b):
-        end = len(b)              # 抓包截断或字段坏 → 退回实际字节
-    return next_header, src, dst, b[40:end]
+        end = len(b)
+
+    offset = 40
+    hops = 0
+    while hops < _MAX_IPV6_EXT_HOPS:
+        if nh in _IPV6_EXT_VAR8:
+            if offset + 2 > end:
+                return None
+            ext_len = (b[offset + 1] + 1) * 8
+            if offset + ext_len > end:
+                return None
+            nh = b[offset]
+            offset += ext_len
+            hops += 1
+        elif nh == 44:  # Fragment Header (8B fixed, RFC 8200 §4.5)
+            if offset + 8 > end:
+                return None
+            next_nh = b[offset]
+            frag_offset = struct.unpack("!H", b[offset + 2 : offset + 4])[0] >> 3
+            offset += 8
+            hops += 1
+            if frag_offset != 0:
+                return 44, src, dst, b""
+            nh = next_nh
+        elif nh == 51:  # Authentication Header (RFC 4302 §2.2)
+            if offset + 2 > end:
+                return None
+            ext_len = (b[offset + 1] + 2) * 4
+            if ext_len < 12 or offset + ext_len > end:
+                return None
+            nh = b[offset]
+            offset += ext_len
+            hops += 1
+        else:
+            break
+    return nh, src, dst, b[offset:end]
 
 
 def _parse_tcp(b: bytes) -> tuple[int, int, int, int, bytes] | None:

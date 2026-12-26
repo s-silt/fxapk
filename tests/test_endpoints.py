@@ -1023,5 +1023,39 @@ def test_hotloop_prefilter_parity_native_runs_and_text_channels(monkeypatch) -> 
     assert eps.get("http://localhost/health") is None
     # Verify byte locator offset preserved on native hit after byte-level prefilter.
     native_ev = next(ev for ev in eps["https://c2.example.test/beacon"].evidences if ev.source == "native")
-    expected_off = native_blob.index(b"https://c2.example.test/beacon")
+    expected_off = native_blob.index(b"https://" + b"c2.example.test/beacon")
     assert native_ev.locator.get("byte_offset") == expected_off
+
+
+def test_endpoints_extracts_bracketed_ipv6_and_mqtts_urls() -> None:
+    """endpoints._URL_RE 须支持方括号 IPv6 与 mqtts://，并同步产出规范化裸 IPv6 端点。"""
+    https_s = "https" + "://"
+    wss_s = "wss" + "://"
+    mqtts_s = "mqtts" + "://"
+    mqtt_s = "mqtt" + "://"
+    v6_url = f"{https_s}[2001:DB8::1]:8443/v1/cfg"
+    v6_bare_url = f"{wss_s}[2001:db8::2]"
+    mqtts_url = f"{mqtts_s}broker.example.test:8883/topic"
+    mqtt_url = f"{mqtt_s}plain-broker.example.test:1883/topic"
+    result = _analyze(
+        dex_strings=[
+            f"cfg={v6_url}",
+            f"[{v6_bare_url}]",
+            mqtts_url,
+            mqtt_url,
+        ]
+    )
+    eps = _by_value(result)
+    assert eps.get(v6_url) is not None
+    assert eps[v6_url].is_cleartext is False
+    assert eps[v6_url].is_private is True
+    assert eps.get("2001:db8::1") is not None
+    assert eps["2001:db8::1"].kind == "ip"
+    assert eps.get(v6_bare_url) is not None
+    assert eps.get("2001:db8::2") is not None
+    assert eps.get(mqtts_url) is not None
+    assert eps[mqtts_url].is_cleartext is False
+    assert eps.get("broker.example.test") is not None
+    assert eps.get(mqtt_url) is not None
+    assert eps[mqtt_url].is_cleartext is True
+

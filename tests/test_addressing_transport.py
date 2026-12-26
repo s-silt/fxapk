@@ -143,3 +143,139 @@ def test_connect_first_fallback_and_non_public_fail_closed(monkeypatch):
         pt.connect_first(["203.0.113.5", "198.51.100.8"], 443, timeout=2)
     assert attempts == ["203.0.113.5", "198.51.100.8"]
 
+
+def test_resolve_public_ip_literals_bypass_dns_slots_and_getaddrinfo(monkeypatch):
+    from fxapk.core import pinned_transport as pt
+    from fxapk.config import fetch
+
+    monkeypatch.setattr(
+        fetch,
+        "_ip_is_blocked",
+        lambda ip: str(ip) in {"127.0.0.1", "::1", "fe80::1"},
+    )
+    monkeypatch.setattr(
+        pt.socket,
+        "getaddrinfo",
+        lambda *a, **k: pytest.fail("IP literals must not invoke socket.getaddrinfo"),
+    )
+
+    # Drain all 4 _DNS_SLOTS to prove numeric IPv4/IPv6 literals never contend for resolver slots.
+    acquired = 0
+    while pt._DNS_SLOTS.acquire(blocking=False):
+        acquired += 1
+    try:
+        assert pt.resolve_public("203.0.113.5", 443, timeout=1.0) == ["203.0.113.5"]
+        assert pt.resolve_public("2001:DB8::5", 443, timeout=1.0) == ["2001:db8::5"]
+        assert pt.resolve_public("[2001:DB8::5]", 443, timeout=1.0) == ["2001:db8::5"]
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.resolve_public("[::1]", 443, timeout=1.0)
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.resolve_public("[fe80::1%eth0]", 443, timeout=1.0)
+        with pytest.raises(TimeoutError, match="resolver_budget_unavailable"):
+            pt.resolve_public("203.0.113.5", 443, timeout=0)
+    finally:
+        for _ in range(acquired):
+            pt._DNS_SLOTS.release()
+
+
+def test_pinned_connection_suppresses_ip_literals_from_tls_sni(monkeypatch):
+    import ssl
+    from types import SimpleNamespace
+    from fxapk.core import pinned_transport as pt
+    from fxapk.dynamic.pcap_ingest import _parse_client_hello
+
+    wrapped_calls: list[tuple[object, object]] = []
+    fake_sock = SimpleNamespace(close=lambda: None, getpeername=lambda: ("2001:db8::5", 443))
+    orig_create_ctx = ssl.create_default_context
+
+    for raw_host, raw_sni in (
+        ("[2001:db8::5]", "[2001:db8::5]"),
+        ("2001:db8::5", None),
+        ("203.0.113.5", "203.0.113.5"),
+    ):
+        conn = pt.PinnedConnection(
+            {"host": raw_host, "port": 443, "scheme": "https", "sni": raw_sni},
+            "2001:db8::5",
+        )
+        assert conn.sni is None, f"IP literal must not populate conn.sni: {raw_host}/{raw_sni}"
+
+        # Verify real OpenSSL ClientHello wire bytes omit SNI extension while check_hostname stays True.
+        real_ctx = orig_create_ctx()
+        assert real_ctx.check_hostname is True
+        server_hostname = conn.sni if conn.sni is not None else conn._verify_ip
+        assert server_hostname is not None and not server_hostname.startswith("[")
+        inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        bio_obj = real_ctx.wrap_bio(inc, out, server_hostname=server_hostname)
+        try:
+            bio_obj.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        assert _parse_client_hello(out.read())[0] is None
+
+        # Also verify PinnedConnection.connect() passes unbracketed canonical IP when check_hostname=True,
+        # and None when check_hostname=False.
+        for chk, expected in ((True, conn._verify_ip), (False, None)):
+            fake_ctx = SimpleNamespace(minimum_version=None, check_hostname=chk)
+            fake_ctx.wrap_socket = lambda s, *, server_hostname: (
+                wrapped_calls.append((chk, server_hostname)) or s
+            )
+            monkeypatch.setattr(pt.ssl, "create_default_context", lambda c=fake_ctx: c)
+            monkeypatch.setattr(pt, "connect_first", lambda *a, **k: fake_sock)
+            conn.connect()
+            assert wrapped_calls[-1] == (chk, expected)
+
+    # Adversarial checks: no double-bracket Host header, port-suffixed host/sni cleaned,
+    # and octal/hex/decimal/%zone IP literals rejected fail-closed without calling getaddrinfo.
+    v6_conn = pt.PinnedConnection(
+        {"host": "[2001:db8::5]:8443", "port": None, "scheme": "https", "sni": "[2001:db8::5]:8443"},
+        "2001:db8::5",
+    )
+    assert v6_conn.host == "2001:db8::5"
+    assert v6_conn.port == 8443
+    assert v6_conn.sni is None
+    assert v6_conn._wrap_ipv6(v6_conn.host.encode("ascii")) == b"[2001:db8::5]"  # type: ignore[attr-defined]
+
+    dom_conn = pt.PinnedConnection(
+        {"host": "api2026.example.test:8443", "port": 8443, "scheme": "https", "sni": None},
+        "203.0.113.5",
+    )
+    assert dom_conn.host == "api2026.example.test"
+    assert dom_conn.sni == "api2026.example.test"
+
+    for bad_host in (
+        "0177.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "[203.0.113.5]",
+        "fe80::1%eth0",
+        "0177\u30020\u30020\u30021",
+        "127\uff0e1",
+        "0x7f\uff611",
+        ":8080",
+        "   ",
+    ):
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.resolve_public(bad_host, 443, timeout=1.0)
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.PinnedConnection({"host": bad_host, "port": 443, "scheme": "https"}, "203.0.113.5")
+
+    # IDNA 点号公网 IP 仍须被识别为纯 IP 字面量（禁填 TLS SNI，且标准化为 ASCII IP）。
+    # 夹具使用公网地址 1.1.1.1：203.0.113.0/24 属保留文档段，按 A06/A34 地址策略必须拒绝。
+    idna_ip_conn = pt.PinnedConnection(
+        {"host": "1\u30021\uff0e1\uff611", "port": None, "scheme": "https"},
+        "1.1.1.1",
+    )
+    assert idna_ip_conn.port == 443
+    assert idna_ip_conn.sni is None
+    assert pt.resolve_public("1\u30021\uff0e1\uff611", 443, timeout=1.0) == ["1.1.1.1"]
+    with pytest.raises(ValueError, match="non_public_address"):
+        pt.resolve_public("203.0.113.5", 443, timeout=1.0)
+
+    # host 内嵌端口与 request["port"] 冲突时必须显式拒绝。
+    with pytest.raises(ValueError, match="invalid_port"):
+        pt.PinnedConnection(
+            {"host": "[2001:db8::5]:8443", "port": 443, "scheme": "https"},
+            "2001:db8::5",
+        )
+
+

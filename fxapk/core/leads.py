@@ -1155,25 +1155,31 @@ def _host_brand_tokens(meta: Mapping[str, Any] | None) -> set[str]:
     return tokens
 
 
-def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
+def _collect_isolated_prefix_rules(
+    meta: Mapping[str, Any] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], set[str], tuple[str, ...]]:
     if not isinstance(meta, Mapping):
-        return []
+        return (), (), set(), ()
     rid = meta.get("repack_identity")
     if not isinstance(rid, Mapping):
-        return []
+        return (), (), set(), ()
     status = rid.get("prefix_isolation_status")
     if isinstance(status, str) and status.startswith("unavailable"):
-        return []
+        return (), (), set(), ()
     raw_candidates = rid.get("isolated_package_prefix_candidates")
     if not isinstance(raw_candidates, list):
-        return []
+        return (), (), set(), ()
     brand_tokens = _host_brand_tokens(meta)
     sdk_prefixes = _all_repack_sdk_prefixes()
-    prefixes: list[str] = []
+    allowed: list[str] = []
+    blocked: list[str] = []
     for item in raw_candidates:
+        is_blocked_action = False
         if isinstance(item, str):
             pref = item.strip().lower().strip(".")
         elif isinstance(item, Mapping):
+            if "isolation_action" in item and item.get("isolation_action") != "review_pending_official_diff":
+                is_blocked_action = True
             raw_pref = item.get("prefix") or item.get("package_prefix")
             pref = raw_pref.strip().lower().strip(".") if isinstance(raw_pref, str) else ""
         else:
@@ -1181,13 +1187,47 @@ def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
         if not pref or "." not in pref:
             continue
         pref_dot = f"{pref}."
-        if any(pref_dot.startswith(sdk) for sdk in sdk_prefixes):
+        if is_blocked_action or any(pref_dot.startswith(sdk) for sdk in sdk_prefixes) or (
+            brand_tokens and (set(pref.split(".")) & brand_tokens)
+        ):
+            if pref not in blocked:
+                blocked.append(pref)
             continue
-        parts = set(pref.split("."))
-        if brand_tokens and (parts & brand_tokens):
-            continue
-        prefixes.append(pref)
-    return prefixes
+        if pref not in allowed:
+            allowed.append(pref)
+    return tuple(allowed), tuple(blocked), brand_tokens, sdk_prefixes
+
+
+def _norm_loc_matches_isolated(
+    norm_loc: str,
+    allowed_prefixes: tuple[str, ...],
+    blocked_prefixes: tuple[str, ...],
+    brand_tokens: set[str],
+    sdk_prefixes: tuple[str, ...],
+) -> bool:
+    if not norm_loc or not allowed_prefixes:
+        return False
+    norm_dot = f"{norm_loc}."
+    if any(norm_dot.startswith(sdk) for sdk in sdk_prefixes):
+        return False
+    if brand_tokens and (set(norm_loc.split(".")) & brand_tokens):
+        return False
+    best_allowed = max(
+        (len(pref) for pref in allowed_prefixes if norm_loc == pref or norm_loc.startswith(f"{pref}.")),
+        default=-1,
+    )
+    if best_allowed < 0:
+        return False
+    best_blocked = max(
+        (len(pref) for pref in blocked_prefixes if norm_loc == pref or norm_loc.startswith(f"{pref}.")),
+        default=-1,
+    )
+    return best_allowed > best_blocked
+
+
+def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
+    allowed, _blocked, _brand, _sdks = _collect_isolated_prefix_rules(meta)
+    return list(allowed)
 
 
 def _is_direct_repack_ref(ev: Evidence) -> bool:
@@ -1334,8 +1374,10 @@ def is_independent_repack_c2_lead(
         for ev in rc_refs:
             if isinstance(ev.provenance, Mapping) and ev.provenance.get("implant_attributed") is True:
                 return True
-        isolated_prefixes = _isolated_non_brand_prefixes(meta)
-        if isolated_prefixes:
+        allowed_prefixes, blocked_prefixes, rc_brand_tokens, rc_sdk_prefixes = (
+            _collect_isolated_prefix_rules(meta)
+        )
+        if allowed_prefixes:
             for ev in rc_refs:
                 if str(ev.source or "").strip().casefold() not in _REPACK_JAVA_DEX_SOURCES:
                     continue
@@ -1343,7 +1385,9 @@ def is_independent_repack_c2_lead(
                 raw_desc = loc_obj.get("class_descriptor")
                 coord = raw_desc if isinstance(raw_desc, str) and raw_desc.strip() else ev.location
                 norm_loc = _normalize_java_location(coord)
-                if norm_loc and any(norm_loc == pref or norm_loc.startswith(f"{pref}.") for pref in isolated_prefixes):
+                if _norm_loc_matches_isolated(
+                    norm_loc, allowed_prefixes, blocked_prefixes, rc_brand_tokens, rc_sdk_prefixes
+                ):
                     return True
         return False
     bare_value = infra._strip_port_suffix(value_low)
@@ -1396,15 +1440,22 @@ def is_independent_repack_c2_lead(
             return True
 
     # 2) RD8 isolated divergent non-brand/non-SDK package prefix matching evidence location.
-    isolated_prefixes = _isolated_non_brand_prefixes(meta)
-    if isolated_prefixes and direct_refs:
-        for ev in direct_refs:
-            norm_loc = _normalize_java_location(ev.location)
-            if not norm_loc:
-                continue
-            for pref in isolated_prefixes:
-                if norm_loc == pref or norm_loc.startswith(f"{pref}."):
-                    return True
+    allowed_prefixes, blocked_prefixes, rule_brand_tokens, rule_sdk_prefixes = (
+        _collect_isolated_prefix_rules(meta)
+    )
+    admitted_direct_refs = (
+        admitted_refs(direct_refs, "lead_priority") if allowed_prefixes and direct_refs else []
+    )
+    if allowed_prefixes and admitted_direct_refs:
+        for ev in admitted_direct_refs:
+            loc_obj = ev.locator if isinstance(ev.locator, Mapping) else {}
+            raw_desc = loc_obj.get("class_descriptor")
+            coord = raw_desc if isinstance(raw_desc, str) and raw_desc.strip() else ev.location
+            norm_loc = _normalize_java_location(coord)
+            if _norm_loc_matches_isolated(
+                norm_loc, allowed_prefixes, blocked_prefixes, rule_brand_tokens, rule_sdk_prefixes
+            ):
+                return True
 
     # 3) Decoded encrypted remote-config or runtime-decrypted non-infra host unrelated to brand.
     if not _host_matches_brand(bare_value, brand_tokens):

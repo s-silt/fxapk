@@ -106,6 +106,7 @@ META_WRITE_CATEGORIES = {
     'asset_scores': 'signal',
     'config_probe_plan': 'signal',
     'control_chains': 'signal',
+    'decode_provenance': 'coverage',
     'dependency_versions': 'record',
     'dex_parse_failed': 'coverage',
     'dex_strings_truncated': 'coverage',
@@ -116,6 +117,7 @@ META_WRITE_CATEGORIES = {
     'enrichment_skipped_offline': 'coverage',
     'extra_dex_visibility': 'coverage',
     'file_read_visibility': 'coverage',
+    'hermes_analysis': 'coverage',
     'web_capture_visibility': 'coverage',
     'main_dex_visibility': 'coverage',
     'dex_decode_visibility': 'coverage',
@@ -1390,18 +1392,101 @@ def _stage_config_probe_plan(state: _PipelineState) -> None:
 
 def reconcile_hermes_identity_mismatch(report: Report) -> None:
     """Recompute or drop Hermes-dependent projections after post-analysis APK identity mismatch."""
-    from fxapk.analyzers.classify import classify_app
+    from fxapk.analyzers.classify import _is_classifier_lead, classify_app
     from fxapk.attribution.assemble import build_network_attribution
     from fxapk.core import visibility
     from fxapk.core.admission import PURPOSES, evaluate_usage
     from fxapk.core.config_probe import build_plan
+    from fxapk.core.hermes_analysis import _base_metadata as _hermes_base_metadata
+    from fxapk.core.models import DOWNGRADE_REPACK_IDENTITY
     from fxapk.core.web_supplement import clamp_web_only_leads
 
     meta = report.meta
     if not isinstance(meta, dict):
         return
 
-    # 1) Refresh endpoint admission summaries after stripping derived-hermes evidences.
+    # 0) Self-contained idempotent strip of derived-hermes evidences/leads, receipt, and status row.
+    def _is_hermes_ref(ref: object) -> bool:
+        src = getattr(ref, "source", None)
+        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
+
+    hermes_meta = meta.get("hermes_analysis")
+    raw_vis = meta.get("visibility")
+    raw_supp = raw_vis.get("supplemental") if isinstance(raw_vis, dict) else None
+    raw_dp_trace = meta.get("decode_provenance")
+    had_hermes_trace = (
+        isinstance(hermes_meta, dict)
+        or any(
+            _is_hermes_ref(ev)
+            for ep in report.endpoints
+            for ev in (getattr(ep, "evidences", []) or [])
+        )
+        or any(
+            _is_hermes_ref(ref)
+            for lead in report.leads
+            for ref in (getattr(lead, "source_refs", []) or [])
+        )
+        or any(
+            isinstance(row, dict) and row.get("name") == "hermes"
+            for row in report.analyzer_status
+        )
+        or (
+            isinstance(raw_dp_trace, list)
+            and any(
+                isinstance(item, dict) and item.get("framework") == "hermes"
+                for item in raw_dp_trace
+            )
+        )
+        or (isinstance(raw_supp, dict) and "hermes" in raw_supp)
+    )
+    if had_hermes_trace and (
+        not isinstance(hermes_meta, dict)
+        or hermes_meta.get("status") != "failed"
+        or hermes_meta.get("reason") != "sample_sha256_mismatch"
+    ):
+        meta["hermes_analysis"] = _hermes_base_metadata(
+            status="failed",
+            reason="sample_sha256_mismatch",
+            coverage_gaps=["sample_sha256_mismatch"],
+        )
+
+    surviving_endpoints = []
+    for ep in report.endpoints:
+        evidences = list(getattr(ep, "evidences", []) or [])
+        if any(_is_hermes_ref(ev) for ev in evidences):
+            kept = [ev for ev in evidences if not _is_hermes_ref(ev)]
+            if not kept:
+                continue
+            ep.evidences = kept
+        surviving_endpoints.append(ep)
+    report.endpoints = surviving_endpoints
+
+    recompute_cls = "app_classification" in meta
+    dropped_hermes_cls = False
+    surviving_leads = []
+    for lead in report.leads:
+        is_cls_lead = _is_classifier_lead(lead)
+        refs = list(getattr(lead, "source_refs", []) or [])
+        has_hermes_ref = any(_is_hermes_ref(ref) for ref in refs)
+        if is_cls_lead and (recompute_cls or has_hermes_ref):
+            if has_hermes_ref:
+                dropped_hermes_cls = True
+            continue
+        if has_hermes_ref:
+            kept_refs = [ref for ref in refs if not _is_hermes_ref(ref)]
+            if not kept_refs:
+                continue
+            lead.source_refs = kept_refs
+        surviving_leads.append(lead)
+    report.leads = surviving_leads
+
+    for row in report.analyzer_status:
+        if isinstance(row, dict) and row.get("name") == "hermes":
+            row["status"] = "error"
+            row["reason"] = "sample_sha256_mismatch"
+
+    # 1) Refresh endpoint admission summaries and attribution layers after stripping derived-hermes.
+    had_attribution = False
     for ep in report.endpoints:
         admission = ep.enrichment.get("evidence_admission")
         if isinstance(admission, dict):
@@ -1413,6 +1498,35 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
                 ep.enrichment["evidence_admission"] = refreshed
             else:
                 ep.enrichment.pop("evidence_admission", None)
+        if "attribution" in ep.enrichment or "domain_control" in ep.enrichment:
+            had_attribution = True
+            try:
+                att = build_endpoint_attribution(ep.kind, ep.value, ep.enrichment)
+                domain_control = (
+                    build_domain_control(ep.value, ep.enrichment) if ep.kind == "domain" else None
+                )
+            except Exception:  # noqa: BLE001 — 单端点归因刷新失败不得中断身份失配回收
+                logger.debug("Hermes 身份失配后刷新端点归因失败，跳过：%s", ep.value, exc_info=True)
+                continue
+            if att is not None:
+                ep.enrichment["attribution"] = att
+            else:
+                ep.enrichment.pop("attribution", None)
+            if domain_control is not None:
+                ep.enrichment["domain_control"] = domain_control
+            else:
+                ep.enrichment.pop("domain_control", None)
+    if had_attribution:
+        try:
+            all_ips = [
+                ipv
+                for ep in report.endpoints
+                for ipv in ((ep.enrichment.get("attribution") or {}).get("ips") or [])
+                if isinstance(ipv, dict)
+            ]
+            cluster_fronting(all_ips)
+        except Exception:  # noqa: BLE001 — 聚类失败不影响已刷新的单端点归因
+            logger.debug("Hermes 身份失配后刷新 fronting-cluster 失败，跳过", exc_info=True)
 
     # 1b) Recompute aggregate enrichment_plan / execution admission counts from surviving endpoints.
     plan_meta = meta.get("enrichment_plan")
@@ -1471,27 +1585,55 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
     surviving_other_leads = [
         lead
         for lead in report.leads
-        if (lead.category, lead.value) not in rebuilt_keys
+        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP)
+        and (lead.category, lead.value) not in rebuilt_keys
     ]
     report.leads = surviving_other_leads + rebuilt_endpoint_leads
     _apply_default_advice(report.leads)
     clamp_web_only_leads(report.leads)
     seal_base_advice(report.leads)
-    quarantined = apply_repack_quarantine(report.leads, meta, endpoints=report.endpoints)
-    if quarantined:
+    apply_repack_quarantine(report.leads, meta, endpoints=report.endpoints)
+    all_quarantined: list[str] = []
+    seen_quarantined: set[str] = set()
+    for lead in report.leads:
+        if (
+            isinstance(lead.downgrades, dict)
+            and DOWNGRADE_REPACK_IDENTITY in lead.downgrades
+            and lead.value not in seen_quarantined
+        ):
+            seen_quarantined.add(lead.value)
+            all_quarantined.append(lead.value)
+    if all_quarantined:
         meta["repack_quarantine"] = {
             "reason": _VERDICT_REPACK_SUSPECTED,
-            "count": len(quarantined),
-            "values": quarantined,
+            "count": len(all_quarantined),
+            "values": all_quarantined,
         }
     elif "repack_quarantine" in meta:
         meta.pop("repack_quarantine", None)
 
     # 3) Recompute classification after leads are reconciled.
-    if "app_classification" in meta:
+    if recompute_cls or dropped_hermes_cls:
         classify_app(report)
 
-    # 4) Recompute or drop downstream asset/probe/attribution/visibility projections.
+    # 4) Recompute or drop downstream overseas/chain/asset/probe/attribution/provenance/visibility projections.
+    if "overseas_targets" in meta:
+        if online:
+            meta["overseas_targets"] = _build_overseas_targets(report.endpoints)
+        else:
+            meta.pop("overseas_targets", None)
+
+    if "control_chains" in meta:
+        artifacts = meta.get("remote_config_artifacts")
+        if isinstance(artifacts, list) and artifacts:
+            chains = build_control_chains(artifacts, meta.get("crypto_recipe"), report.endpoints)
+            if chains:
+                meta["control_chains"] = chains
+            else:
+                meta.pop("control_chains", None)
+        else:
+            meta.pop("control_chains", None)
+
     if "asset_scores" in meta:
         scores = rank_assets(report.endpoints)
         if scores:
@@ -1519,9 +1661,26 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
         else:
             meta.pop("network_attribution", None)
 
+    raw_dp = meta.get("decode_provenance")
+    if isinstance(raw_dp, list):
+        kept_dp = [
+            item
+            for item in raw_dp
+            if isinstance(item, dict) and item.get("framework") != "hermes"
+        ]
+        if kept_dp:
+            meta["decode_provenance"] = kept_dp
+        else:
+            meta.pop("decode_provenance", None)
+
     coverage = meta.get("visibility")
     if isinstance(coverage, dict):
-        meta["visibility"] = visibility.reassess_derived(coverage, meta)
+        refreshed_vis = visibility.reassess_derived(coverage, meta)
+        if isinstance(meta.get("hermes_analysis"), dict):
+            refreshed_vis = visibility.with_hermes_coverage(
+                refreshed_vis, meta["hermes_analysis"]
+            )
+        meta["visibility"] = refreshed_vis
 
 
 def _assemble_report(state: _PipelineState) -> Report:

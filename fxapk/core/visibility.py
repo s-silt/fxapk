@@ -129,6 +129,9 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
+        "crypto_recipe_list_failed", "crypto_recipe_files_truncated",
+        "crypto_recipe_read_failed", "crypto_recipe_content_truncated",
+        "crypto_recipe_oversize_skipped", "crypto_recipe_budget_exhausted",
         "file_read_visibility", "web_capture_visibility",
     ),
     "runtime": (

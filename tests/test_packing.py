@@ -349,6 +349,7 @@ def test_name_table_dex_strings_not_hardened():
             "libmobisec.so",
             "libnqshield.so",
             "libDexHelper-x86.so",
+            *_NORMAL_DEX_STRINGS,
         ],
     )
     assert result.error is None
@@ -380,6 +381,7 @@ def test_multi_vendor_dex_only_flags_name_table():
             "com.qihoo360.launcher",  # 360
             "com.tencent.StubShell.TxAppEntry",  # 腾讯乐固
             "com.secneo.apkwrapper.X",  # 梆梆
+            *_NORMAL_DEX_STRINGS,
         ],
     )
     assert result.meta["packed"] is None
@@ -577,3 +579,41 @@ def test_decoy_finding_emitted_even_when_packer_rules_hit():
     )
     assert result.meta["is_hardened"] is True
     assert _DECOY_FINDING in _finding_ids(result)
+
+
+def test_stub_dex_hardening_not_overwritten_by_weak_name_strings():
+    """壳桩结构判据已置 is_hardened=True 时，不得被仅 DEX 弱串分支覆写回未加固。"""
+    result = _analyze(
+        native_libs=["lib/arm64-v8a/libcustomshell.so"],
+        files={"classes.dex": b"dex\n035"},
+        dex_strings=["com.qihoo360.launcher", "a.b.Stub"],
+    )
+    assert result.meta["is_hardened"] is True
+    assert result.meta["packed"] is None
+    assert result.meta["packers"] == []
+    assert "PACK-UNIDENTIFIED-STUB-DEX" in _finding_ids(result)
+    assert "PACK-NAME-STRINGS-ONLY" not in _finding_ids(result)
+
+
+def test_stub_dex_skips_when_declared_dex_bytes_exceed_1mib():
+    """DEX 声明总字节数达到 1 MiB 时不判壳桩加固；小于 1 MiB 时正常命中并记录 dex_bytes。"""
+    large_ctx = FakeContext(
+        native_libs=["lib/arm64-v8a/libcustomshell.so"],
+        files={"classes.dex": b"dex\n035", "classes2.dex": b"dex\n035"},
+        declared_sizes={"classes.dex": 700_000, "classes2.dex": 500_000},
+        dex_strings=["a.b.C", "onCreate"],
+    )
+    large_res = PackingAnalyzer().analyze(large_ctx)
+    assert large_res.meta["is_hardened"] is False
+    assert "PACK-UNIDENTIFIED-STUB-DEX" not in _finding_ids(large_res)
+
+    small_ctx = FakeContext(
+        native_libs=["lib/arm64-v8a/libcustomshell.so"],
+        files={"classes.dex": b"dex\n035"},
+        declared_sizes={"classes.dex": 4096},
+        dex_strings=["a.b.C", "onCreate"],
+    )
+    small_res = PackingAnalyzer().analyze(small_ctx)
+    assert small_res.meta["is_hardened"] is True
+    assert small_res.meta["hardening_structural"]["dex_bytes"] == 4096
+    assert "PACK-UNIDENTIFIED-STUB-DEX" in _finding_ids(small_res)

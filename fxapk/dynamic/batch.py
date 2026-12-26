@@ -107,6 +107,22 @@ def _emit(on_progress: Callable[[str], None] | None, msg: str) -> None:
         logger.exception("[batch] on_progress 回调异常（已忽略）")
 
 
+def _item_status(result: object, *, had_device: bool) -> str:
+    """有设备但本包动态采集未完成（掉线/采集失败/跳过）时记 ``degraded``，否则 ``done``。"""
+    if not had_device or not isinstance(result, dict):
+        return "done"
+    if result.get("status") in ("degraded", "failed"):
+        return "degraded"
+    for step in result.get("steps") or []:
+        if (
+            isinstance(step, dict)
+            and step.get("name") == auto._STEP_CAPTURE
+            and step.get("status") in ("error", "degraded", "skipped")
+        ):
+            return "degraded"
+    return "done"
+
+
 def run_folder(
     folder: str,
     *,
@@ -118,6 +134,7 @@ def run_folder(
     mode: str = ANALYSIS_MODE_PASSIVE,
     ledger_path: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
+    serial: str | None = None,
 ) -> dict:
     """扫描 ``folder`` 下的 APK，逐个分析没分析过的。绝不抛，返回结构化汇总（见模块 docstring）。
 
@@ -130,6 +147,7 @@ def run_folder(
         force: True 则无视台账、全部重跑。
         ledger_path: 去重台账路径；None → ``<out_dir>/.apkscan_cache/analyzed.json``。
         on_progress: 可选进度回调（GUI/CLI；None → 仅 logging）。
+        serial: 可选目标设备 serial；给定时整批钉定该设备并透传给 ``auto.run``，None → 自动选定。
     """
     analyzed: list[dict] = []
     skipped: list[dict] = []
@@ -139,9 +157,11 @@ def run_folder(
     ledger = AnalyzedLedger(led_path)
 
     # 选定唯一目标设备的 serial（多设备 / 一机多 transport 去重，钉定一个）；逐个卸载带 -s 它，
-    # 避免多条目下 `more than one device`。每个 APK 的 auto.run 内部另会各自选定 serial。
+    # 并透传给每个 APK 的 auto.run，整批始终作用于同一台设备。
     try:
-        target_serial = device.select_target_serial()
+        target_serial = (
+            (serial.strip() or None) if serial is not None else device.select_target_serial()
+        )
     except Exception:
         logger.exception("[batch] 选定目标设备异常，按无设备处理")
         target_serial = None
@@ -161,9 +181,13 @@ def run_folder(
             continue
 
         if not force and ledger.is_analyzed(sha):
-            _emit(on_progress, f"[{idx}/{total}] 跳过（已分析过）：{name}")
-            skipped.append({"apk": name, "sha256": sha})
-            continue
+            prior = ledger.get(sha) or {}
+            if had_device and prior.get("status") == "degraded":
+                _emit(on_progress, f"[{idx}/{total}] 重跑（上次动态采集降级）：{name}")
+            else:
+                _emit(on_progress, f"[{idx}/{total}] 跳过（已分析过）：{name}")
+                skipped.append({"apk": name, "sha256": sha})
+                continue
 
         per_app_out = str(Path(out_dir) / f"{apk.stem}__{sha[:8]}")
         _emit(on_progress, f"[{idx}/{total}] 分析：{name}")
@@ -177,6 +201,7 @@ def run_folder(
                 mode=mode,
                 on_progress=on_progress,
                 confirm=None,  # launch-only：只启动 app，不等人操作
+                serial=target_serial,
             )
             reports = list(result.get("report_paths") or [])
             pkg = result.get("package_name") or ""
@@ -188,14 +213,15 @@ def run_folder(
                     logger.warning("[batch] 卸载失败（忽略）：%s — %s", pkg, u.get("detail"))
 
             if reports:
-                ledger.record(sha, apk_name=name, report_dir=per_app_out, status="done")
+                item_status = _item_status(result, had_device=had_device)
+                ledger.record(sha, apk_name=name, report_dir=per_app_out, status=item_status)
                 analyzed.append({
                     "apk": name,
                     "sha256": sha,
                     "package_name": pkg,
                     "report_paths": reports,
                     "out_dir": per_app_out,
-                    "status": "done",
+                    "status": item_status,
                 })
             else:
                 # 跑了但没出任何报告（静态都失败）→ 记 failed、**不入台账**，下次重试。

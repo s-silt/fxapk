@@ -683,3 +683,44 @@ def test_basename_globs_do_not_traverse_directories() -> None:
                 "vendor.abc/deep/path/app.js",
                 "chunk-vendors-copycat/settings.json"):
         assert infra.domain_source_tier(loc, 0) == infra.TIER_APP, f"{loc} 被目录穿透降档"
+
+
+def test_js_bundle_ipv6_mqtts_and_url_denoising_gates() -> None:
+    """js_bundle 须支持方括号 IPv6 与 mqtts://，并补齐 URL 派生 IP noise_ips、TLD 与 XML 命名空间去噪闸。"""
+    https_s = "https" + "://"
+    mqtts_s = "mqtts" + "://"
+    http_s = "http" + "://"
+    xml_host = "schemas." + "xmlsoap.org"  # leak-scan: allow 标准 SOAP XML 命名空间噪音测试样例
+    iot_host = "iot." + "example.org"
+    js_code = (
+        f'const a = "{https_s}[2001:DB8::9]:8443/api/init";\n'
+        f'const b = "{mqtts_s}{iot_host}:8883/ch";\n'
+        f'const noiseIpUrl = "{https_s}1.2.3.4/ping";\n'
+        f'const bogusTldUrl = "{http_s}window.hortcut/x";\n'
+        f'const xmlNs = "{http_s}{xml_host}/soap/envelope/";\n'
+    )
+    res = _analyze(files={"assets/www/app.js": js_code.encode("utf-8")})
+    by_val = {ep.value: ep for ep in res.endpoints}
+    assert f"{https_s}[2001:DB8::9]:8443/api/init" in by_val
+    assert by_val["2001:db8::9"].kind == "ip"
+    assert f"{mqtts_s}{iot_host}:8883/ch" in by_val
+    assert by_val[f"{mqtts_s}{iot_host}:8883/ch"].is_cleartext is False
+    assert by_val.get(iot_host) is not None
+    assert "1.2.3.4" not in by_val
+    assert "window.hortcut" not in by_val
+    assert f"{http_s}{xml_host}/soap/envelope/" not in by_val
+    assert xml_host not in by_val
+
+    # IPv4-mapped noise_ips 与残缺方括号 IPv6 URL 内部不得漏提裸 IP 或路径伪域名。
+    adv_js = (
+        f'const mappedNoise = "{https_s}[::ffff:1.2.3.4]/ping";\n'
+        f'const brokenV6 = "{https_s}[2001:db8::1/leak.example.com";\n'
+        f'const zoneV6 = "{https_s}[fe80::1%eth0]:8443/zone.example.com";\n'
+    )
+    adv_res = _analyze(files={"assets/www/adv.js": adv_js.encode("utf-8")})
+    adv_vals = {ep.value for ep in adv_res.endpoints}
+    assert "::ffff:102:304" not in adv_vals
+    assert "1.2.3.4" not in adv_vals
+    assert "leak.example.com" not in adv_vals
+    assert "zone.example.com" not in adv_vals
+

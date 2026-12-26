@@ -35,9 +35,27 @@ def strip_url_tail(url: str) -> str:
     # Keep the original bracket rule, but avoid copying/counting the whole
     # prefix for every trailing character (quadratic on long punctuation).
     end = len(url)
+    auth_ipv6_close = -1
+    scheme_sep = url.find("://")
+    if scheme_sep != -1:
+        auth_start = scheme_sep + 3
+        auth_stop = end
+        for sep in ("/", "?", "#"):
+            s_idx = url.find(sep, auth_start)
+            if s_idx != -1 and s_idx < auth_stop:
+                auth_stop = s_idx
+        at_idx = url.rfind("@", auth_start, auth_stop)
+        if at_idx != -1:
+            auth_start = at_idx + 1
+        if auth_start < auth_stop and url[auth_start] == "[":
+            rb_idx = url.find("]", auth_start, auth_stop)
+            if rb_idx != -1:
+                auth_ipv6_close = rb_idx
     bracket_counts: dict[str, tuple[int, int]] = {}
     while end and url[end - 1] in ".,;:'\")]}>" + "”’、，。；":
         tail = url[end - 1]
+        if tail == "]" and (end - 1) == auth_ipv6_close:
+            break
         if tail in ")]":
             if tail not in bracket_counts:
                 opening = "(" if tail == ")" else "["
@@ -65,13 +83,26 @@ def host_from_url(url: str) -> str:
     # 去 userinfo
     if "@" in after:
         after = after.rsplit("@", 1)[1]
-    # 去端口（IPv6 不在本期范围，按简单规则去 :port）
-    if after.startswith("["):  # IPv6 字面量
+    if after.startswith("["):  # IPv6 字面量（保留外层方括号契约）
         end = after.find("]")
-        if end != -1:
-            return after[: end + 1]
+        if end == -1:
+            return ""
+        rest = after[end + 1 :]
+        if rest and not (
+            rest.startswith(":")
+            and rest[1:].isascii()
+            and rest[1:].isdigit()
+            and 1 <= int(rest[1:]) <= 65535
+        ):
+            return ""
+        return after[: end + 1].lower()
     if ":" in after:
-        after = after.split(":", 1)[0]
+        host_part, port_part = after.split(":", 1)
+        if port_part and not (
+            port_part.isascii() and port_part.isdigit() and 1 <= int(port_part) <= 65535
+        ):
+            return ""
+        after = host_part
     return after.strip().rstrip(".").lower()
 
 
@@ -121,8 +152,45 @@ def parse_ipv4(ip_str: str) -> ipaddress.IPv4Address | None:
         return None
 
 
-def ip_is_private(ip: ipaddress.IPv4Address) -> bool:
-    """RFC1918 / 回环 / 链路本地 / 0.0.0.0 / 保留 / 多播 → 私网。"""
+def parse_ipv6(ip_str: str) -> ipaddress.IPv6Address | None:
+    """严格解析 IPv6 字面量（兼容可选方括号包裹，拒绝 zone ID）。非法返回 None。"""
+    s = ip_str.strip()
+    if s.startswith("["):
+        if not s.endswith("]"):
+            return None
+        s = s[1:-1]
+    elif s.endswith("]"):
+        return None
+    if not s or ":" not in s or "%" in s:
+        return None
+    try:
+        return ipaddress.IPv6Address(s)
+    except ValueError:
+        return None
+
+
+def parse_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """解析 IPv4 或（可选方括号包裹的）IPv6 字面量。非法返回 None。"""
+    ip4 = parse_ipv4(ip_str)
+    if ip4 is not None:
+        return ip4
+    return parse_ipv6(ip_str)
+
+
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")  # leak-scan: allow RFC 6052 NAT64 协议前缀常量
+
+
+def ip_is_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """RFC1918 / ULA / 回环 / 链路本地 / 未指定 / 保留 / 多播（含内嵌 IPv4） → 私网。"""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip_is_private(ip.ipv4_mapped)
+        if ip in _NAT64_NET:
+            return ip_is_private(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if ip.sixtofour is not None and ip_is_private(ip.sixtofour):
+            return True
+        if ip.teredo is not None and any(ip_is_private(t) for t in ip.teredo):
+            return True
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -131,6 +199,18 @@ def ip_is_private(ip: ipaddress.IPv4Address) -> bool:
         or ip.is_reserved
         or ip.is_multicast
     )
+
+
+def ip_in_noise_list(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    noise_ips: frozenset[str] | set[str] | tuple[str, ...],
+) -> bool:
+    """检查 IP（及其 IPv4-mapped 内嵌 IPv4）是否命中去噪黑名单。"""
+    if str(ip) in noise_ips:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped) in noise_ips
+    return False
 
 
 _PRIVATE_RESERVED_SUFFIXES: tuple[str, ...] = (
@@ -144,9 +224,17 @@ _PRIVATE_RESERVED_SUFFIXES: tuple[str, ...] = (
 
 
 def host_is_private(host: str) -> bool:
-    """host 本身若是 IPv4 字面量且私网 → True；否则按本机别名 / 保留私网后缀判定。"""
+    """host 本身若是 IPv4/IPv6 字面量（含可选 :port）且私网 → True；否则按本机别名 / 保留私网后缀判定。"""
     bare = host.strip().lower().rstrip(".")
-    ip = parse_ipv4(bare)
+    if bare.startswith("["):
+        rb = bare.find("]")
+        if rb != -1:
+            bare = bare[: rb + 1]
+    elif bare.count(":") == 1:
+        host_cand, port_cand = bare.split(":", 1)
+        if port_cand.isascii() and port_cand.isdigit():
+            bare = host_cand.rstrip(".")
+    ip = parse_ip(bare)
     if ip is not None:
         return ip_is_private(ip)
     if bare in ("localhost", "localhost.localdomain"):
@@ -155,21 +243,23 @@ def host_is_private(host: str) -> bool:
 
 
 def valid_url_host(host: str) -> bool:
-    """URL 的 host 是否像真实主机：IPv4 字面量 / 含点且末段为 2+ 字母 / 本机别名。
-
-    用于剔除 http://%s、http://config、http://bi 这类来自格式串/代码的伪 URL。
-    """
+    """URL 的 host 是否像真实主机：IPv4/IPv6 字面量 / 含点且末段合法 / 本机别名。"""
     host = host.strip().rstrip(".")
     if not host:
         return False
+    if host.startswith("[") or host.endswith("]"):
+        return host.startswith("[") and host.endswith("]") and parse_ipv6(host) is not None
     if parse_ipv4(host) is not None:
         return True
+    if ":" in host:
+        return parse_ipv6(host) is not None
     if host in ("localhost", "localhost.localdomain"):
         return True
     if "." not in host:
         return False
     last = host.rsplit(".", 1)[-1]
-    return last.isalpha() and 2 <= len(last) <= 24
+    low_last = last.lower()
+    return (last.isalpha() and 2 <= len(last) <= 24) or (low_last.startswith("xn--") and 5 <= len(low_last) <= 63)
 
 
 def looks_keyish(value: str) -> bool:

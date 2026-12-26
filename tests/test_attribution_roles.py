@@ -568,6 +568,105 @@ def test_role_assessment_allows_shared_evidence_across_distinct_bucket_signals()
     assert [item.id for item in assessment.context_evidence] == ["ev-shared-bucket"]
 
 
+def test_subsequent_overseas_requires_target_attributed_same_round_and_15s_window() -> None:
+    """A37：SUBSEQUENT_OVERSEAS_CONNECTION 须同时满足双端 target_attributed is True、同轮采集且 0 < Δt <= 15s。"""
+    from fxapk.attribution.assemble import build_network_attribution
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    def _mk_ip(
+        ip: str,
+        country: str,
+        ts: float,
+        *,
+        target_attributed: object = True,
+        obs_ref: str | None = None,
+    ) -> Endpoint:
+        loc = f"{obs_ref}::capture.pcap" if obs_ref else "capture.pcap"
+        rt: dict[str, object] = {
+            "first_contact_ts": ts,
+            "target_attributed": target_attributed,
+        }
+        if obs_ref is not None:
+            rt["selected_observation_ref"] = obs_ref
+            rt["selected_evidence_refs"] = [loc]
+        return Endpoint(
+            value=ip,
+            kind="ip",
+            enrichment={
+                "attribution": {
+                    "ips": [
+                        {
+                            "ip": ip,
+                            "country": country,
+                            "origin_network": {
+                                "asn": 4134 if country == "CN" else 64500,
+                                "category": "telecom" if country == "CN" else "cloud",
+                            },
+                            "hosting_provider": {"category": None},
+                            "edge_provider": {"tier": None},
+                        }
+                    ]
+                },
+                "runtime": rt,
+            },
+            evidences=[
+                Evidence(
+                    source="runtime-pcap",
+                    location=loc,
+                    scope=EvidenceScope.CASE_EVIDENCE,
+                )
+            ],
+        )
+
+    def _relay_role(*eps: Endpoint) -> dict[str, object]:
+        blob = build_network_attribution(list(eps), artifact_id="sha-a37", phase="analyze")
+        assert blob is not None
+        ep_entry = next(e for e in blob["endpoints"] if e["endpoint"] == "203.0.113.9")
+        roles = ep_entry["ips"][0]["roles"]
+        return next(r for r in roles if r["role"] == "domestic_relay_candidate")
+
+    # 1. Exact 15.0s boundary + both target_attributed=True + same round -> eligible!
+    ok_15 = _relay_role(
+        _mk_ip("203.0.113.9", "CN", 100.0, obs_ref="round-1"),
+        _mk_ip("198.51.100.7", "US", 115.0, obs_ref="round-1"),
+    )
+    assert ok_15["eligible"] is True
+    assert "subsequent_overseas_connection" in ok_15["matched_signals"]  # type: ignore[operator]
+
+    # 2. Tight contact (+5s) is NOT masked by a later (+200s) overseas contact in the same round!
+    ok_multi = _relay_role(
+        _mk_ip("203.0.113.9", "CN", 100.0),
+        _mk_ip("198.51.100.7", "US", 105.0),
+        _mk_ip("198.51.100.8", "SG", 300.0),
+    )
+    assert ok_multi["eligible"] is True
+
+    # 3. Δt = 15.1s (> 15s tight window) -> rejected!
+    over_window = _relay_role(
+        _mk_ip("203.0.113.9", "CN", 100.0),
+        _mk_ip("198.51.100.7", "US", 115.1),
+    )
+    assert over_window["eligible"] is False
+    assert "subsequent_overseas_connection" not in over_window["matched_signals"]  # type: ignore[operator]
+
+    # 4. Domestic or overseas target_attributed != True (False / None) -> rejected!
+    for dom_attr, ov_attr in ((False, True), (None, True), (True, False), (True, None)):
+        unattr = _relay_role(
+            _mk_ip("203.0.113.9", "CN", 100.0, target_attributed=dom_attr),
+            _mk_ip("198.51.100.7", "US", 105.0, target_attributed=ov_attr),
+        )
+        assert unattr["eligible"] is False
+        assert "subsequent_overseas_connection" not in unattr["matched_signals"]  # type: ignore[operator]
+
+    # 5. Different capture rounds (round-1 vs round-2, even within 5s) -> rejected!
+    cross_round = _relay_role(
+        _mk_ip("203.0.113.9", "CN", 100.0, obs_ref="round-1"),
+        _mk_ip("198.51.100.7", "US", 105.0, obs_ref="round-2"),
+    )
+    assert cross_round["eligible"] is False
+    assert "subsequent_overseas_connection" not in cross_round["matched_signals"]  # type: ignore[operator]
+
+
 def test_foreign_target_conflict_is_ignored_and_target_is_classified() -> None:
     target = _entity("1.2.3.4")
     foreign = _entity("9.9.9.9")
@@ -724,3 +823,129 @@ def test_public_api_exports_role_types() -> None:
         "ScoreContribution",
         "build_infrastructure_graph",
     ]
+
+
+def test_subsequent_overseas_connection_requires_target_attributed_same_round_within_15s() -> None:
+    """A37 + 对抗回归：境内中继时序信号须满足双侧 target_attributed、同轮确定性匹配且 0 < dt <= 15s；
+    多轮无消歧（prefixes > 1 -> None）不得退化为 ''=='' 跨轮误配对，空元组 overseas_contacts=() 不得穿透至 max_overseas_ts。"""
+    from fxapk.attribution.assemble import (
+        InfrastructureAttribution,
+        NetworkObservations,
+        RoleFeatureAdapter,
+        build_network_attribution,
+    )
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    def _mk_ip(
+        ip_val: str,
+        country: str,
+        ts: float,
+        *,
+        target_attributed: bool = True,
+        locs: tuple[str, ...] = ("round-1::pcap",),
+        sel_ref: str | None = None,
+    ) -> Endpoint:
+        rt: dict[str, object] = {
+            "first_contact_ts": ts,
+            "target_attributed": target_attributed,
+        }
+        if sel_ref is not None:
+            rt["selected_observation_ref"] = sel_ref
+            rt["selected_evidence_refs"] = list(locs)
+        return Endpoint(
+            value=ip_val,
+            kind="ip",
+            enrichment={
+                "source_status": {"asn": {"status": "hit"}},
+                "asn": {"country": country},
+                "runtime": rt,
+                "attribution": {
+                    "ips": [
+                        {
+                            "ip": ip_val,
+                            "country": country,
+                            "origin_network": {"asn": 4134 if country == "CN" else 64500, "category": "idc"},
+                            "hosting_provider": {"category": "idc"},
+                            "edge_provider": {"tier": None},
+                        }
+                    ]
+                },
+            },
+            evidences=[
+                Evidence(source="runtime", location=loc, scope=EvidenceScope.CASE_EVIDENCE)
+                for loc in locs
+            ],
+        )
+
+    # 1) 正向：同轮 (round-1) + 双侧 target_attributed + dt=8s <= 15s -> 触发 subsequent_overseas_connection
+    dom_ok = _mk_ip("203.0.113.10", "CN", 100.0, locs=("round-1::pcap",))
+    ov_ok = _mk_ip("198.51.100.20", "SG", 108.0, locs=("round-1::pcap",))
+    res_ok = build_network_attribution([dom_ok, ov_ok], artifact_id="apk-1", phase="dynamic")
+    assert res_ok is not None
+    dom_roles_ok = {
+        r["role"]: r
+        for ep_v in res_ok["endpoints"]
+        if ep_v["endpoint"] == "203.0.113.10"
+        for r in ep_v["ips"][0]["roles"]
+    }
+    assert "subsequent_overseas_connection" in dom_roles_ok["domestic_relay_candidate"]["matched_signals"]
+
+    # 2) 负向 A：dt=20s > 15s -> 不触发
+    ov_late = _mk_ip("198.51.100.21", "SG", 120.0, locs=("round-1::pcap",))
+    res_late = build_network_attribution([dom_ok, ov_late], artifact_id="apk-1", phase="dynamic")
+    assert res_late is not None
+    dom_roles_late = {
+        r["role"]: r
+        for ep_v in res_late["endpoints"]
+        if ep_v["endpoint"] == "203.0.113.10"
+        for r in ep_v["ips"][0]["roles"]
+    }
+    assert "subsequent_overseas_connection" not in dom_roles_late["domestic_relay_candidate"]["matched_signals"]
+
+    # 3) 负向 B：境外端点 target_attributed=False（系统背景噪音） -> overseas_contacts=() 且绝不穿透 max_overseas_ts
+    ov_bg = _mk_ip("198.51.100.22", "SG", 105.0, target_attributed=False, locs=("round-1::pcap",))
+    res_bg = build_network_attribution([dom_ok, ov_bg], artifact_id="apk-1", phase="dynamic")
+    assert res_bg is not None
+    dom_roles_bg = {
+        r["role"]: r
+        for ep_v in res_bg["endpoints"]
+        if ep_v["endpoint"] == "203.0.113.10"
+        for r in ep_v["ips"][0]["roles"]
+    }
+    assert "subsequent_overseas_connection" not in dom_roles_bg["domestic_relay_candidate"]["matched_signals"]
+
+    # 4) 负向 C：多轮无消歧（境内含 round-1/round-2，境外含 round-3/round-4） -> 均返回 None，绝不发生 ''=='' 误配对
+    dom_ambig = _mk_ip("203.0.113.11", "CN", 100.0, locs=("round-1::pcap", "round-2::pcap"))
+    ov_ambig = _mk_ip("198.51.100.23", "SG", 105.0, locs=("round-3::pcap", "round-4::pcap"))
+    res_ambig = build_network_attribution([dom_ambig, ov_ambig], artifact_id="apk-1", phase="dynamic")
+    assert res_ambig is not None
+    dom_roles_ambig = {
+        r["role"]: r
+        for ep_v in res_ambig["endpoints"]
+        if ep_v["endpoint"] == "203.0.113.11"
+        for r in ep_v["ips"][0]["roles"]
+    }
+    assert "subsequent_overseas_connection" not in dom_roles_ambig["domestic_relay_candidate"]["matched_signals"]
+
+    # 5) 负向 D：直接构造 typed NetworkObservations(overseas_contacts=(), max_overseas_ts=105.0) 也绝不穿透到旧标量
+    ip_ent = _entity("203.0.113.10")
+    attr_view = InfrastructureAttribution(
+        country="CN", origin_category="idc", hosting_category="idc", edge_tier=None, edge_name=None
+    )
+    obs_empty_tuple = NetworkObservations(
+        endpoint_value="203.0.113.10",
+        is_this_ip=True,
+        is_intercept=False,
+        contact_observed=True,
+        asn_country="CN",
+        first_contact_ts=100.0,
+        business_api_paths=frozenset(),
+        login_paths=frozenset(),
+        has_cloaking_host=False,
+        max_overseas_ts=105.0,
+        target_attributed=True,
+        observation_round="round-1",
+        overseas_contacts=(),
+    )
+    emitted = {f.signal for f in RoleFeatureAdapter.from_attribution(ip_ent, attr_view, obs_empty_tuple)}
+    assert RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION not in emitted

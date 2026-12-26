@@ -24,6 +24,7 @@ where_to_request 写「无直接调证对象（线索研判用）」——letter
 
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 from dataclasses import dataclass, field
@@ -54,6 +55,8 @@ _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 # 单条命中文本截取做证据的半径上限（够人工复核即可）。
 _SNIPPET_LIMIT = 160
+_SCHEME_EXTRA = "+.-"
+_URL_STOP_CHARS = frozenset(" \t\r\n\f\v\"'<>(){},;，。！？、")
 
 # 本类无直接调证对象 → letters 据此占位文案跳过（这是预期）。
 _DEFAULT_WHERE = "无直接调证对象（线索研判用）"
@@ -183,9 +186,9 @@ class CardMerchantAnalyzer(BaseAnalyzer):
         """在一段文本里找卡商 / 料商关键词；命中累积到 hit（按关键词去重）。绝不抛。
 
         判定顺序（FP 收敛）：
-          - 含已知正规基础设施 host 的 URL → 整段视为正规语境，跳过。
-          - 每个关键词命中位置都要过**近邻窗口白名单**（命中词 snippet 半径内含白名单
-            字面才算被白名单吞，而非整段 in——长文本里别处的"银行卡管理"不再吞真命中）。
+          - 每个关键词命中位置都要过**近邻窗口白名单与已知基础设施 URL 检查**（命中词
+            snippet 半径内含白名单字面，或与已知正规基础设施 host 的 URL 区间重叠时跳过该
+            命中，而非整段短路——长文本里远处的正规 URL 或"银行卡管理"不再吞真命中）。
           - **高区分**词单独命中即计入；**弱区分 / 词边界**词须满足下列其一才计入：
             (a) 同段文本里存在任一高区分词命中（共现）；
             (b) 词边界词自身满足词边界（U 前后非 ASCII 字母数字）。
@@ -193,15 +196,14 @@ class CardMerchantAnalyzer(BaseAnalyzer):
         if not text:
             return
         try:
-            if self._has_known_infra_host(text):
-                return
-
-            # 第一遍：收集每个关键词在本段的"有效命中位置"（已过近邻窗口白名单）。
+            # 仅对当前文本线性预计算一次已知基础设施 URL 区间，供逐命中 O(log n) 重叠判定。
+            infra_spans, infra_ends = self._known_infra_url_spans(text)
+            # 第一遍：收集每个关键词在本段的"有效命中位置"（已过近邻窗口白名单与已知基础设施主机过滤）。
             valid: dict[str, _Keyword] = {}
             positions: dict[str, int] = {}
             has_strong = False
             for kw in keywords:
-                idx = self._first_valid_index(text, kw, whitelist)
+                idx = self._first_valid_index(text, kw, whitelist, infra_spans, infra_ends)
                 if idx < 0:
                     continue
                 valid[kw.text] = kw
@@ -226,17 +228,30 @@ class CardMerchantAnalyzer(BaseAnalyzer):
                     hit.sample_keyword = kw.text
                     hit.sample_source = source
                     hit.sample_location = location
-                    hit.sample_snippet = truncate(text.strip(), _SNIPPET_LIMIT)
+                    pos = positions[text_kw]
+                    if len(text) <= _SNIPPET_LIMIT:
+                        snippet_src = text.strip()
+                    else:
+                        half = _SNIPPET_LIMIT // 2
+                        s_lo = max(0, pos - half)
+                        s_hi = min(len(text), pos + len(kw.text) + half)
+                        snippet_src = text[s_lo:s_hi].strip()
+                    hit.sample_snippet = truncate(snippet_src, _SNIPPET_LIMIT)
         except Exception:
             logger.exception("[%s] 扫描文本失败：%s", self.name, location)
 
     def _first_valid_index(
-        self, text: str, kw: _Keyword, whitelist: tuple[str, ...]
+        self,
+        text: str,
+        kw: _Keyword,
+        whitelist: tuple[str, ...],
+        infra_spans: list[tuple[int, int]] | None = None,
+        infra_ends: list[int] | None = None,
     ) -> int:
         """返回 kw.text 在 text 中第一个**未被近邻窗口白名单吞掉**的命中下标；无则 -1。
 
         近邻窗口：以命中位置为中心、_SNIPPET_LIMIT 半径的子串；窗口内含任一白名单字面
-        即认为该命中处于正规语境，继续找下一个命中位置（避免整段 in 误吞别处真命中）。
+        或与已知基础设施 URL 重叠即认为该命中处于正规语境，继续找下一个命中位置。
         """
         start = 0
         while True:
@@ -244,7 +259,7 @@ class CardMerchantAnalyzer(BaseAnalyzer):
             if idx < 0:
                 return -1
             if not self._is_whitelisted_context(
-                text, idx, idx + len(kw.text), whitelist
+                text, idx, idx + len(kw.text), whitelist, infra_spans, infra_ends
             ):
                 return idx
             start = idx + 1
@@ -271,18 +286,69 @@ class CardMerchantAnalyzer(BaseAnalyzer):
         )
 
     @staticmethod
+    def _known_infra_url_spans(text: str) -> tuple[list[tuple[int, int]], list[int]]:
+        """单趟 O(n) 预计算文本中命中已知基础设施主机的 URL 区间及其右端点表（无正则、零回溯）。"""
+        n = len(text)
+        if n < 4 or "://" not in text:
+            return [], []
+        spans: list[tuple[int, int]] = []
+        cursor = 0
+        while cursor < n:
+            colon = text.find("://", cursor)
+            if colon < 0:
+                break
+            min_s = max(cursor, colon - 32)
+            s = colon
+            while s > min_s:
+                ch = text[s - 1]
+                if ch.isascii() and (ch.isalnum() or ch in _SCHEME_EXTRA):
+                    s -= 1
+                else:
+                    break
+            prev_is_scheme = (
+                s > 0
+                and text[s - 1].isascii()
+                and (text[s - 1].isalnum() or text[s - 1] in _SCHEME_EXTRA)
+            )
+            if s == colon or prev_is_scheme or not (text[s].isascii() and text[s].isalpha()):
+                cursor = colon + 3
+                continue
+            e = colon + 3
+            while e < n and text[e] not in _URL_STOP_CHARS:
+                e += 1
+            if e > colon + 3:
+                host = host_from_url(text[s:e])
+                if host and infra.is_known_infra(host):
+                    spans.append((s, e))
+            cursor = e
+        return spans, [end for _, end in spans]
+
+    @staticmethod
     def _is_whitelisted_context(
-        text: str, start: int, end: int, whitelist: tuple[str, ...]
+        text: str,
+        start: int,
+        end: int,
+        whitelist: tuple[str, ...],
+        infra_spans: list[tuple[int, int]] | None = None,
+        infra_ends: list[int] | None = None,
     ) -> bool:
-        """命中位置 [start, end) 的**近邻窗口**内是否含白名单字面 → 判为正规语境。
+        """命中位置 [start, end) 的**近邻窗口**内是否含白名单字面或已知基础设施 URL → 判为正规语境。
 
         窗口 = 命中位置左右各 _SNIPPET_LIMIT 半径的子串。限定近邻而非整段：长文本
-        （H5 整文件）里别处出现"银行卡管理"不应吞掉此处的"卡商一手"真命中。
+        （H5 整文件）里头部出现正规 CDN/微信 SDK URL 或别处出现"银行卡管理"不应吞掉远处真命中。
         """
         lo = max(0, start - _SNIPPET_LIMIT)
         hi = min(len(text), end + _SNIPPET_LIMIT)
         window = text[lo:hi]
-        return any(w and w in window for w in whitelist)
+        if any(w and w in window for w in whitelist):
+            return True
+        if infra_spans is None or infra_ends is None:
+            infra_spans, infra_ends = CardMerchantAnalyzer._known_infra_url_spans(text)
+        if infra_spans:
+            idx = bisect.bisect_right(infra_ends, lo)
+            if idx < len(infra_spans) and infra_spans[idx][0] < hi:
+                return True
+        return False
 
     @staticmethod
     def _boundary_ok(text: str, kw_text: str, idx: int) -> bool:
@@ -299,19 +365,6 @@ class CardMerchantAnalyzer(BaseAnalyzer):
         if next_ch.isascii() and next_ch.isalnum():
             return False
         return True
-
-    @staticmethod
-    def _has_known_infra_host(text: str) -> bool:
-        """文本里若含已知正规基础设施 host 的 URL → 视为正规语境，跳过该命中。
-
-        仅当文本带 ``://`` 时尝试取 host，避免对纯文案误判；命中 infra → 跳过。
-        """
-        if "://" not in text:
-            return False
-        host = host_from_url(text)
-        if not host:
-            return False
-        return infra.is_known_infra(host)
 
     # ------------------------------------------------------------------
     # 出线索

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextvars
 import hashlib
 import logging
 import posixpath
@@ -73,6 +74,26 @@ _MAX_JAVA_TOTAL_BYTES = 16 * 1024 * 1024
 _MAX_JADX_RAW_KEYS = _MAX_FILES * 4
 _MAX_HEADER_SCAN_CHARS = 4096
 _DEFAULT_SNIPPET_MAX = 200
+# Java/Kotlin 单文件全文直跑阈值与大类按方法切片硬帽。
+_WHOLE_FILE_MAX_BYTES = 128 * 1024
+_WHOLE_FILE_MAX_DELIMS = 512
+_WHOLE_FILE_MAX_ASSIGNS = 128
+_WHOLE_FILE_MAX_CALLS = 64
+_MAX_METHOD_SLICES = 32
+_MAX_SLICE_CONSTANTS = 32
+_MAX_GROUP_DECLS = 256
+_MAX_SLICE_HEADER_CHARS = 16 * 1024
+
+_ACTIVE_COVERAGE: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "_crypto_recipe_active_coverage", default=None
+)
+
+
+def _bump_cov(key: str, delta: int = 1) -> None:
+    """累加当前 analyze() 作用域的覆盖度事件计数（外部单测直调辅助方法时为空操作）。"""
+    cov = _ACTIVE_COVERAGE.get()
+    if cov is not None and delta > 0:
+        cov[key] = cov.get(key, 0) + delta
 
 _RN_BUNDLE_NAME = "index.android.bundle"
 
@@ -309,8 +330,14 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
     name: str = "crypto_recipe"
     meta_key_categories = {
         'crypto_recipe': 'signal',
+        'crypto_recipe_budget_exhausted': 'coverage',
+        'crypto_recipe_content_truncated': 'coverage',
         'crypto_recipe_count': 'record',
         'crypto_recipe_files_scanned': 'coverage',
+        'crypto_recipe_files_truncated': 'coverage',
+        'crypto_recipe_list_failed': 'coverage',
+        'crypto_recipe_oversize_skipped': 'coverage',
+        'crypto_recipe_read_failed': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
     requires: list[str] = []  # 纯静态，永远可用
@@ -319,86 +346,102 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         result = AnalyzerResult(analyzer=self.name)
         from fxapk.core.jadx_sources import current_recipe_sources
 
-        verified_jadx = current_recipe_sources(ctx)
-        rules = self._load_rules()
-
+        cov: dict[str, int] = {
+            "list_failed": 0,
+            "files_truncated": 0,
+            "read_failed": 0,
+            "content_truncated": 0,
+            "oversize_skipped": 0,
+            "budget_exhausted": 0,
+        }
+        cov_token = _ACTIVE_COVERAGE.set(cov)
         try:
-            all_files = [p for p in ctx.list_files() if isinstance(p, str)]
-        except Exception:  # noqa: BLE001 — list_files 失败不应炸掉 analyze
-            logger.exception("[%s] 读取 list_files 失败", self.name)
-            all_files = []
+            verified_jadx = current_recipe_sources(ctx)
+            rules = self._load_rules()
 
-        targets = self._collect_targets(all_files)
+            try:
+                all_files = [p for p in ctx.list_files() if isinstance(p, str)]
+            except Exception:  # noqa: BLE001 — list_files 失败不应炸掉 analyze
+                logger.exception("[%s] 读取 list_files 失败", self.name)
+                cov["list_failed"] = 1
+                all_files = []
 
-        candidates: list[_RecipeCandidate] = []
-        scanned = 0
-        js_scanned = 0
-        java_bytes_used = 0
-        java_attempts = 0
-        scanned_paths: set[str] = set()
-        for path in targets:
-            if self._is_js_target(path):
-                if js_scanned >= _MAX_FILES:
-                    continue
-                text = self._read_text(ctx, path)
-                if text is None:
-                    continue
-                scanned += 1
-                js_scanned += 1
-                scanned_paths.add(path)
-                try:
-                    cand = self._scan_file(text, path, rules)
-                except Exception:  # noqa: BLE001 — 单文件失败不影响其余
-                    logger.exception("[%s] 扫描 JS 文件失败，跳过：%s", self.name, path)
-                    continue
-                if cand is not None and cand.is_usable():
-                    candidates.append(cand)
-            elif self._is_java_kotlin_target(path):
-                if java_attempts >= _MAX_FILES:
-                    continue  # Preserve legacy JS selection; cap rejected Java inputs separately.
-                java_attempts += 1
-                remaining_java = _MAX_JAVA_TOTAL_BYTES - java_bytes_used
-                if remaining_java <= 0:
-                    continue
-                text, byte_len = self._read_java_source(
-                    ctx, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, remaining_java)
-                )
+            targets = self._collect_targets(all_files)
+
+            candidates: list[_RecipeCandidate] = []
+            scanned = 0
+            js_scanned = 0
+            java_bytes_used = 0
+            java_attempts = 0
+            scanned_paths: set[str] = set()
+            for path in targets:
+                if self._is_js_target(path):
+                    if js_scanned >= _MAX_FILES:
+                        cov["files_truncated"] += 1
+                        continue
+                    text = self._read_text(ctx, path)
+                    if text is None:
+                        continue
+                    scanned += 1
+                    js_scanned += 1
+                    scanned_paths.add(path)
+                    try:
+                        cand = self._scan_file(text, path, rules)
+                    except Exception:  # noqa: BLE001 — 单文件失败不影响其余
+                        logger.exception("[%s] 扫描 JS 文件失败，跳过：%s", self.name, path)
+                        continue
+                    if cand is not None and cand.is_usable():
+                        candidates.append(cand)
+                elif self._is_java_kotlin_target(path):
+                    if java_attempts >= _MAX_FILES:
+                        cov["files_truncated"] += 1
+                        continue  # Preserve legacy JS selection; cap rejected Java inputs separately.
+                    java_attempts += 1
+                    remaining_java = _MAX_JAVA_TOTAL_BYTES - java_bytes_used
+                    if remaining_java <= 0:
+                        cov["budget_exhausted"] = 1
+                        continue
+                    text, byte_len = self._read_java_source(
+                        ctx, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, remaining_java)
+                    )
+                    java_bytes_used += byte_len
+                    if text is None:
+                        continue
+                    scanned += 1
+                    scanned_paths.add(path)
+                    try:
+                        found = self._scan_java_kotlin(text, path, rules)
+                        if found:
+                            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                            for candidate in found:
+                                candidate.source_digest = digest
+                    except Exception:  # noqa: BLE001 — 单文件失败不影响其余
+                        logger.warning("[%s] 扫描 Java/Kotlin 文件失败，跳过：%s", self.name, _java_source_label(path))
+                        continue
+                    candidates.extend(c for c in found if c.is_usable())
+
+            # 可选：读取上下文中已有的有界 JADX 源码映射（纯内存，不拉起外部反编译进程，绝不截断或有损解码）。
+            for src_path, src_text, byte_len in self._iter_structured_jadx_sources(
+                ctx,
+                verified_jadx,
+                set(),  # Verified JADX files and APK member paths are separate namespaces.
+                remaining_files=max(0, _MAX_FILES - java_attempts),
+                remaining_bytes=max(0, _MAX_JAVA_TOTAL_BYTES - java_bytes_used),
+            ):
                 java_bytes_used += byte_len
-                if text is None:
-                    continue
                 scanned += 1
-                scanned_paths.add(path)
+                scanned_paths.add(src_path)
                 try:
-                    found = self._scan_java_kotlin(text, path, rules)
-                    if found:
-                        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    found = self._scan_java_kotlin(src_text, src_path, rules, evidence_source="jadx")
+                    if verified_jadx is not None:
                         for candidate in found:
-                            candidate.source_digest = digest
+                            candidate.source_digest = verified_jadx.file_hashes[src_path]
                 except Exception:  # noqa: BLE001 — 单文件失败不影响其余
-                    logger.warning("[%s] 扫描 Java/Kotlin 文件失败，跳过：%s", self.name, _java_source_label(path))
+                    logger.warning("[%s] 扫描结构化 JADX 源码失败，跳过：%s", self.name, _java_source_label(src_path))
                     continue
                 candidates.extend(c for c in found if c.is_usable())
-
-        # 可选：读取上下文中已有的有界 JADX 源码映射（纯内存，不拉起外部反编译进程，绝不截断或有损解码）。
-        for src_path, src_text, byte_len in self._iter_structured_jadx_sources(
-            ctx,
-            verified_jadx,
-            set(),  # Verified JADX files and APK member paths are separate namespaces.
-            remaining_files=max(0, _MAX_FILES - java_attempts),
-            remaining_bytes=max(0, _MAX_JAVA_TOTAL_BYTES - java_bytes_used),
-        ):
-            java_bytes_used += byte_len
-            scanned += 1
-            scanned_paths.add(src_path)
-            try:
-                found = self._scan_java_kotlin(src_text, src_path, rules, evidence_source="jadx")
-                if verified_jadx is not None:
-                    for candidate in found:
-                        candidate.source_digest = verified_jadx.file_hashes[src_path]
-            except Exception:  # noqa: BLE001 — 单文件失败不影响其余
-                logger.warning("[%s] 扫描结构化 JADX 源码失败，跳过：%s", self.name, _java_source_label(src_path))
-                continue
-            candidates.extend(c for c in found if c.is_usable())
+        finally:
+            _ACTIVE_COVERAGE.reset(cov_token)
 
         ranked = self._rank_and_dedup(candidates)
 
@@ -436,6 +479,19 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             logger.info("[%s] 扫描 %d 文件，未发现应用层加密配方", self.name, scanned)
 
         result.meta["crypto_recipe_files_scanned"] = scanned
+        # 覆盖度协议「缺失 = 无事件」：仅当实际发生覆盖缺口时以显式静态字面量键写入。
+        if cov["list_failed"]:
+            result.meta["crypto_recipe_list_failed"] = True
+        if cov["files_truncated"] > 0:
+            result.meta["crypto_recipe_files_truncated"] = cov["files_truncated"]
+        if cov["read_failed"] > 0:
+            result.meta["crypto_recipe_read_failed"] = cov["read_failed"]
+        if cov["content_truncated"] > 0:
+            result.meta["crypto_recipe_content_truncated"] = cov["content_truncated"]
+        if cov["oversize_skipped"] > 0:
+            result.meta["crypto_recipe_oversize_skipped"] = cov["oversize_skipped"]
+        if cov["budget_exhausted"]:
+            result.meta["crypto_recipe_budget_exhausted"] = True
         return result
 
     # ------------------------------------------------------------------
@@ -486,8 +542,6 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         remaining_bytes: int,
     ) -> Iterator[tuple[str, str, int]]:
         """有界惰性读取 ctx.jadx_sources 中的 .java/.kt 源码（严格 UTF-8、不截断、不认非 JADX 键）。"""
-        if remaining_files <= 0 or remaining_bytes <= 0:
-            return
         from fxapk.core.jadx_sources import VerifiedRecipeSources
 
         if not isinstance(verified_jadx, VerifiedRecipeSources) or verified_jadx.sample_sha256 != getattr(ctx, "sample_sha256", None):
@@ -503,6 +557,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                     self.name,
                     _MAX_JADX_RAW_KEYS,
                 )
+                _bump_cov("files_truncated", max(1, len(mapping) - inspected))
                 break
             inspected += 1
             if (
@@ -516,37 +571,74 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 raw_keys.append(key)
         raw_keys.sort()
 
+        if not raw_keys:
+            return
+        if remaining_files <= 0:
+            _bump_cov("files_truncated", len(raw_keys))
+            return
+        if remaining_bytes <= 0:
+            _bump_cov("budget_exhausted")
+            return
+
         yielded = 0
         bytes_left = remaining_bytes
-        for path in raw_keys:
-            if yielded >= remaining_files or bytes_left <= 0:
+        for idx, path in enumerate(raw_keys):
+            if yielded >= remaining_files:
+                _bump_cov("files_truncated", len(raw_keys) - idx)
+                break
+            if bytes_left <= 0:
+                _bump_cov("budget_exhausted")
                 break
             raw = mapping.get(path)
             if isinstance(raw, str):
-                worst_bytes = 4 * len(raw)
-                if worst_bytes > min(_MAX_JAVA_SOURCE_BYTES, bytes_left):
+                if not raw:
                     continue
-                bytes_left -= worst_bytes
+                if "\x00" in raw:
+                    _bump_cov("read_failed")
+                    continue
+                if len(raw) > _MAX_JAVA_SOURCE_BYTES:
+                    _bump_cov("oversize_skipped")
+                    continue
                 try:
-                    raw = raw.encode("utf-8", errors="strict")
+                    encoded = raw.encode("utf-8", errors="strict")
                 except UnicodeEncodeError:
                     logger.debug("[%s] Skipping JADX source with invalid Unicode", self.name)
+                    _bump_cov("read_failed")
                     continue
+                byte_len = len(encoded)
+                if byte_len > _MAX_JAVA_SOURCE_BYTES:
+                    _bump_cov("oversize_skipped")
+                    continue
+                if byte_len > bytes_left:
+                    _bump_cov("budget_exhausted")
+                    continue
+                bytes_left -= byte_len
+                text = raw
+                source_bytes: object = encoded
             elif isinstance(raw, (bytes, bytearray)):
-                if len(raw) > min(_MAX_JAVA_SOURCE_BYTES, bytes_left):
+                if len(raw) > _MAX_JAVA_SOURCE_BYTES:
+                    _bump_cov("oversize_skipped")
                     continue
-            text, byte_len = self._decode_java_source_strict(
-                raw, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, bytes_left)
-            )
-            bytes_left -= byte_len
-            if text is None:
+                if len(raw) > bytes_left:
+                    _bump_cov("budget_exhausted")
+                    continue
+                text, byte_len = self._decode_java_source_strict(
+                    raw, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, bytes_left)
+                )
+                bytes_left -= byte_len
+                if text is None:
+                    continue
+                source_bytes = raw
+            else:
+                _bump_cov("read_failed")
                 continue
             expected = file_hashes[path]
-            source_bytes = text.encode("utf-8") if isinstance(raw, str) else raw
             if (
-                not isinstance(source_bytes, (bytes, bytearray)) or not isinstance(expected, str)
+                not isinstance(source_bytes, (bytes, bytearray))
+                or not isinstance(expected, str)
                 or hashlib.sha256(source_bytes).hexdigest() != expected
             ):
+                _bump_cov("read_failed")
                 continue
             yielded += 1
             yield (path, text, byte_len)
@@ -574,6 +666,10 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                         max_bytes,
                         _java_source_label(path),
                     )
+                    if decl > _MAX_JAVA_SOURCE_BYTES:
+                        _bump_cov("oversize_skipped")
+                    else:
+                        _bump_cov("budget_exhausted")
                     return None, 0
 
         bounded_fn = getattr(ctx, "read_file_bounded", None)
@@ -582,6 +678,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             try:
                 bounded_res = bounded_fn(path, max_bytes)
             except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
+                _bump_cov("read_failed")
                 return None, max_bytes
             if isinstance(bounded_res, tuple) and len(bounded_res) == 2:
                 raw, reason = bounded_res
@@ -593,16 +690,32 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                             "bounded_read_refused",
                             _java_source_label(path),
                         )
+                        rlow = str(reason).lower()
+                        if "budget" in rlow:
+                            _bump_cov("budget_exhausted")
+                        elif any(tok in rlow for tok in ("over", "size", "cap", "limit")):
+                            if max_bytes < _MAX_JAVA_SOURCE_BYTES:
+                                _bump_cov("budget_exhausted")
+                            else:
+                                _bump_cov("oversize_skipped")
+                        else:
+                            _bump_cov("read_failed")
+                    else:
+                        _bump_cov("read_failed")
                     return None, max_bytes
             else:
+                _bump_cov("read_failed")
                 return None, max_bytes
         else:
             # A compatibility reader cannot prove a bound before materializing.
+            _bump_cov("read_failed")
             return None, 0
         if raw is None:
+            _bump_cov("read_failed")
             return None, max_bytes
         if not isinstance(raw, (bytes, bytearray)):
             logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, _java_source_label(path))
+            _bump_cov("read_failed")
             return None, 0
         return self._decode_java_source_strict(raw, path, max_bytes=max_bytes)
 
@@ -611,6 +724,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
     ) -> tuple[str | None, int]:
         """解码前校验上限并严格 UTF-8 解码，拒绝截断、代理项与 NUL 字节。"""
         if max_bytes <= 0:
+            _bump_cov("budget_exhausted")
             return None, 0
         if isinstance(raw, str):
             if not raw or len(raw) > max_bytes or "\x00" in raw:
@@ -622,11 +736,15 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                         max_bytes,
                         _java_source_label(path),
                     )
+                    _bump_cov("oversize_skipped" if len(raw) > _MAX_JAVA_SOURCE_BYTES else "budget_exhausted")
+                elif isinstance(raw, str) and "\x00" in raw:
+                    _bump_cov("read_failed")
                 return None, 0
             try:
                 encoded = raw.encode("utf-8", errors="strict")
             except UnicodeEncodeError:
                 logger.warning("[%s] Java/Kotlin 源码含非法 UTF-8 字符，跳过：%s", self.name, _java_source_label(path))
+                _bump_cov("read_failed")
                 return None, 0
             if len(encoded) > max_bytes:
                 logger.warning(
@@ -636,6 +754,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                     max_bytes,
                     _java_source_label(path),
                 )
+                _bump_cov("oversize_skipped" if len(encoded) > _MAX_JAVA_SOURCE_BYTES else "budget_exhausted")
                 return None, 0
             return raw, len(encoded)
         if isinstance(raw, (bytes, bytearray)):
@@ -649,14 +768,17 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                     max_bytes,
                     _java_source_label(path),
                 )
+                _bump_cov("oversize_skipped" if len(raw) > _MAX_JAVA_SOURCE_BYTES else "budget_exhausted")
                 return None, 0
             try:
                 text = bytes(raw).decode("utf-8", errors="strict")
             except UnicodeDecodeError:
                 logger.warning("[%s] Java/Kotlin 源码非合法 UTF-8，跳过：%s", self.name, _java_source_label(path))
+                _bump_cov("read_failed")
                 return None, len(raw)
             if "\x00" in text:
                 logger.warning("[%s] Java/Kotlin 源码含 NUL 字节，跳过：%s", self.name, _java_source_label(path))
+                _bump_cov("read_failed")
                 return None, len(raw)
             return text, len(raw)
         return None, 0
@@ -731,6 +853,14 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             # Unsupported lexical forms can move apparent Java/Kotlin tokens out of code.
             return []
         ev_source = evidence_source or ("kotlin" if is_kotlin else "java")
+        if _exceeds_whole_file_java_caps(text):
+            return _extract_java_kotlin_recipes_sliced(
+                text,
+                path,
+                is_kotlin=is_kotlin,
+                evidence_source=ev_source,
+                snippet_max=rules.snippet_max,
+            )
         return _extract_java_kotlin_recipes(
             text,
             path,
@@ -1135,11 +1265,14 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             raw = ctx.read_file(path)
         except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
             logger.exception("[%s] 读取文件失败，跳过：%s", self.name, path)
+            _bump_cov("read_failed")
             return None
         if raw is None:
+            _bump_cov("read_failed")
             return None
         if not isinstance(raw, (bytes, bytearray)):
             logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, path)
+            _bump_cov("read_failed")
             return None
         if not raw:
             return None
@@ -1150,11 +1283,13 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 "[%s] 文件 %d 字节超扫描上限 %d，只扫前 %d 字节：%s",
                 self.name, len(data), _MAX_SCAN_BYTES, _MAX_SCAN_BYTES, path,
             )
+            _bump_cov("content_truncated")
             data = data[:_MAX_SCAN_BYTES]
         try:
             return data.decode("utf-8", errors="ignore")
         except Exception:  # noqa: BLE001 — utf-8 errors=ignore 几乎不抛，仅防御
             logger.exception("[%s] utf-8 解码失败，跳过：%s", self.name, path)
+            _bump_cov("read_failed")
             return None
 
     def _load_rules(self) -> _Rules:
@@ -3454,4 +3589,488 @@ def _extract_java_kotlin_recipes(
             out.append(cand)
 
     # Scope-function chains do not prove the initializer receiver.
+    return out
+
+
+_JAVA_API_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "Cipher",
+        "SecretKeySpec",
+        "IvParameterSpec",
+        "GCMParameterSpec",
+        "Base64",
+        "Charset",
+        "StandardCharsets",
+        "Charsets",
+        "javax",
+        "android",
+        "java",
+    }
+)
+_JAVA_SHADOWED_API_RE = re.compile(
+    r"\b(?:class|interface|object|enum|record|typealias|fun|var|val)\s+(?:[\w.<>?]+\.)?"
+    r"(Cipher|SecretKeySpec|IvParameterSpec|GCMParameterSpec|Base64|Charset|StandardCharsets|Charsets|javax|android|java)\b"
+    r"|(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+"
+    r"(Cipher|SecretKeySpec|IvParameterSpec|GCMParameterSpec|Base64|Charset|StandardCharsets|Charsets|javax|android|java)\s*(?=[=;,):])"
+    r"|,\s*(Cipher|SecretKeySpec|IvParameterSpec|GCMParameterSpec|Base64|Charset|StandardCharsets|Charsets|javax|android|java)\s*(?=[=;,):\[])"
+)
+_JAVA_STATIC_FINAL_STRING_RE = re.compile(
+    r"\b(?:static\s+final|final\s+static)\s+String\s+(?P<var>[A-Za-z_$][\w$]*)\s*=(?!=)"
+)
+_KOTLIN_CONST_VAL_RE = re.compile(
+    r"\bconst\s+val\s+(?P<var>[A-Za-z_$][\w$]*)(?:\s*:\s*String)?\s*=(?!=)"
+)
+
+
+def _exceeds_whole_file_java_caps(text: str) -> bool:
+    """判断单份 Java/Kotlin 源码是否超出全文直跑的 4 项安全上限。"""
+    if (
+        len(text) > _WHOLE_FILE_MAX_BYTES
+        or len(text.encode("utf-8", errors="surrogatepass")) > _WHOLE_FILE_MAX_BYTES
+    ):
+        return True
+    if sum(text.count(char) for char in "(){}[]") > _WHOLE_FILE_MAX_DELIMS:
+        return True
+    if text.count("=") > _WHOLE_FILE_MAX_ASSIGNS:
+        return True
+    if sum(text.count(name) for name in ("getInstance", "init", "updateAAD")) > _WHOLE_FILE_MAX_CALLS:
+        return True
+    return False
+
+
+def _scope_header_start(masked: str, scopes: list[_JavaScope], scope_idx: int) -> int:
+    """回溯作用域头起始偏移至前邻定界符（保留完整 extends/implements/enum 头）。"""
+    scope = scopes[scope_idx]
+    parent_idx = scope.parent if scope.parent is not None else 0
+    parent_boundary = scopes[parent_idx].open_idx + (1 if parent_idx > 0 else 0)
+    hdr_start = max(
+        parent_boundary,
+        *(masked.rfind(ch, parent_boundary, scope.open_idx) + 1 for ch in ";{}"),
+    )
+    while hdr_start < scope.open_idx and masked[hdr_start].isspace():
+        hdr_start += 1
+    return hdr_start
+
+
+def _direct_ranges_for(
+    scopes: list[_JavaScope], children: dict[int, list[int]], scope_idx: int
+) -> list[tuple[int, int]]:
+    s = scopes[scope_idx]
+    lo = s.open_idx + 1 if scope_idx > 0 else 0
+    hi = s.close_idx
+    ranges: list[tuple[int, int]] = []
+    cur = lo
+    for child_idx in children[scope_idx]:
+        cs = scopes[child_idx]
+        if cs.open_idx > cur:
+            ranges.append((cur, cs.open_idx))
+        cur = max(cur, cs.close_idx + 1)
+    if cur < hi:
+        ranges.append((cur, hi))
+    return ranges
+
+
+def _method_header_start(
+    masked: str, scopes: list[_JavaScope], scope_idx: int, *, is_kotlin: bool
+) -> int:
+    """回溯方法声明头起点；Kotlin 严格锚定至最后一条 fun 声明，避免夹带前邻无分号常量。"""
+    hdr_start = _scope_header_start(masked, scopes, scope_idx)
+    if not is_kotlin:
+        return hdr_start
+    scope = scopes[scope_idx]
+    segment = masked[hdr_start : scope.open_idx]
+    matches = list(
+        re.finditer(
+            r"(?:^|[;{}\n])\s*(?:(?:public|private|protected|internal|inline|suspend|override|open|final|tailrec|operator|infix)\s+)*fun\b",
+            segment,
+        )
+    )
+    if not matches:
+        return hdr_start
+    pos = hdr_start + matches[-1].start()
+    while pos < scope.open_idx and masked[pos] in ";{}\r\n \t":
+        pos += 1
+    return pos
+
+
+def _collect_safe_type_group_constants(
+    text: str,
+    full_masked: str,
+    scopes: list[_JavaScope],
+    children: dict[int, list[int]],
+    owner_scope_idx: int,
+    companion_indices: tuple[int, ...],
+    *,
+    is_kotlin: bool,
+    decl_budget: list[int],
+) -> tuple[list[tuple[str, str, str]], dict[int, list[tuple[str, str, str]]], bool]:
+    """合并所在类型与其 companion object 联合查重，在全文校验无改写与无同名未初始化/可变字段。"""
+    pattern = _KOTLIN_CONST_VAL_RE if is_kotlin else _JAVA_STATIC_FINAL_STRING_RE
+    group_indices = (owner_scope_idx, *companion_indices)
+    direct_by_scope = {s_idx: _direct_ranges_for(scopes, children, s_idx) for s_idx in group_indices}
+
+    def _is_descendant_of_owner(scope_idx: int) -> bool:
+        cur = scopes[scope_idx].parent
+        while cur is not None:
+            if cur == owner_scope_idx:
+                return True
+            cur = scopes[cur].parent
+        return False
+
+    desc_type_indices = tuple(
+        s.idx
+        for s in scopes
+        if s.kind == "type" and s.idx not in group_indices and _is_descendant_of_owner(s.idx)
+    )
+    for d_idx in desc_type_indices:
+        direct_by_scope[d_idx] = _direct_ranges_for(scopes, children, d_idx)
+    check_indices = (*group_indices, *desc_type_indices)
+
+    raw_decls: list[tuple[int, str, int, int, str, str]] = []
+    for s_idx in group_indices:
+        for r_start, r_end in direct_by_scope[s_idx]:
+            for match in pattern.finditer(full_masked, r_start, r_end):
+                decl_budget[0] -= 1
+                if decl_budget[0] < 0:
+                    return [], {c_idx: [] for c_idx in companion_indices}, True
+                var_name = match.group("var")
+                if var_name in _JAVA_KEYWORDS:
+                    continue
+                stmt_start = max(
+                    r_start,
+                    *(full_masked.rfind(ch, r_start, match.start()) + 1 for ch in ";{}\n"),
+                )
+                if match.end() - stmt_start > 1024:
+                    continue
+                eq_pos = match.end() - 1
+                rhs_limit = min(r_end, stmt_start + 1025)
+                rhs_end = _scan_rhs_end(full_masked, eq_pos + 1, rhs_limit, is_kotlin=is_kotlin)
+                stmt_end = rhs_end + (1 if not is_kotlin and rhs_end < r_end and full_masked[rhs_end] == ";" else 0)
+                if stmt_end - stmt_start > 1024:
+                    continue
+                snippet = text[stmt_start:stmt_end].strip()
+                if not is_kotlin and not snippet.endswith(";"):
+                    continue
+                raw_decls.append((s_idx, var_name, stmt_start, stmt_end, snippet, full_masked[stmt_start:stmt_end]))
+
+    counts: dict[str, int] = {}
+    for _, var_name, _, _, _, _ in raw_decls:
+        counts[var_name] = counts.get(var_name, 0) + 1
+
+    owner_safe: list[tuple[str, str, str]] = []
+    comp_safe: dict[int, list[tuple[str, str, str]]] = {c_idx: [] for c_idx in companion_indices}
+    for s_idx, var_name, decl_start, decl_end, snippet, masked_stmt in raw_decls:
+        if counts.get(var_name, 0) != 1:
+            continue
+        tok = re.escape(var_name)
+        # 拒绝同类型、companion 及任意后代嵌套类型中的同名未初始化/可变/非 const 遮蔽声明。
+        conflict_decl = False
+        if not is_kotlin:
+            uninit_re = re.compile(rf"(?:^|[;{{}}])[^;{{}}\n]*[ \t]{tok}[ \t]*;")
+            other_field_re = re.compile(rf"(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+{tok}\s*(?=[;=,\[])|,\s*{tok}\s*(?=[;=,\[])")
+            for g_idx in check_indices:
+                for lo, hi in direct_by_scope[g_idx]:
+                    if uninit_re.search(full_masked[lo:hi]):
+                        conflict_decl = True
+                        break
+                    for fm in other_field_re.finditer(full_masked, lo, hi):
+                        if not (decl_start <= fm.start() < decl_end):
+                            conflict_decl = True
+                            break
+                    if conflict_decl:
+                        break
+                if conflict_decl:
+                    break
+        else:
+            kt_decl_re = re.compile(rf"\b(?:val|var)\s+{tok}(?![\w$])")
+            for g_idx in check_indices:
+                for lo, hi in direct_by_scope[g_idx]:
+                    for fm in kt_decl_re.finditer(full_masked, lo, hi):
+                        if not (decl_start <= fm.start() < decl_end):
+                            conflict_decl = True
+                            break
+                    if conflict_decl:
+                        break
+                if conflict_decl:
+                    break
+        if conflict_decl:
+            continue
+
+        # 在全文（含兄弟类、嵌套类、带类型标注属性与伴生方法）校验该标识符不存在任何改写。
+        write_re = re.compile(
+            rf"(?<![\w$]){tok}(?![\w$])(?:\s*:\s*[\w.$<>\[\]?]+)?\s*(?:(?:>>>|>>|<<|[+\-*/%&|^])?=(?!=)|\+\+|--)"
+            rf"|(?:\+\+|--)\s*(?<![\w$]){tok}(?![\w$])"
+        )
+        mutated = False
+        for wm in write_re.finditer(full_masked):
+            if not (decl_start <= wm.start() < decl_end):
+                mutated = True
+                break
+        if mutated:
+            continue
+        entry = (var_name, snippet, masked_stmt)
+        if s_idx == owner_scope_idx:
+            owner_safe.append(entry)
+        else:
+            comp_safe[s_idx].append(entry)
+    return owner_safe, comp_safe, False
+
+
+def _select_referenced_constants(
+    available: list[tuple[str, str, str]], method_masked: str
+) -> tuple[list[str], bool]:
+    """仅保留被目标方法体（或一跳引用链）引用的不可变常量；返回 (语句列表, 是否超限截断)。"""
+    if not available:
+        return [], False
+    referenced: set[str] = set()
+    for var_name, _, _ in available:
+        if re.search(rf"(?<![\w$]){re.escape(var_name)}(?![\w$])", method_masked):
+            referenced.add(var_name)
+    if not referenced:
+        return [], False
+    truncated = len(referenced) > _MAX_SLICE_CONSTANTS
+    # 一跳传递闭合：允许常量 A 引用同作用域常量 B（基于掩码文本，排除字符串字面量伪命中）。
+    added = True
+    while added:
+        added = False
+        for var_name, _, masked_stmt in available:
+            if var_name not in referenced:
+                continue
+            for other_name, _, _ in available:
+                if other_name not in referenced and re.search(
+                    rf"(?<![\w$]){re.escape(other_name)}(?![\w$])", masked_stmt
+                ):
+                    if len(referenced) >= _MAX_SLICE_CONSTANTS:
+                        truncated = True
+                        break
+                    referenced.add(other_name)
+                    added = True
+    selected = [stmt for var_name, stmt, _ in available if var_name in referenced]
+    if len(selected) > _MAX_SLICE_CONSTANTS:
+        truncated = True
+        selected = selected[:_MAX_SLICE_CONSTANTS]
+    return selected, truncated
+
+
+def _extract_java_kotlin_recipes_sliced(
+    text: str,
+    path: str,
+    *,
+    is_kotlin: bool,
+    evidence_source: str,
+    snippet_max: int,
+) -> list[_RecipeCandidate]:
+    """大类（<=1 MiB 但超过全文直跑上限）按含 Cipher.init 方法有界切片提取，并回映原始偏移。"""
+    if is_kotlin and "${" in text:
+        return []
+    full_masked = _mask_java_kotlin(text, is_kotlin=is_kotlin)
+    if is_kotlin:
+        if "`" in full_masked or re.search(
+            r"[(,]\s*\{|\bget\s*\(\s*\)\s*(?=[={])|\b(?:by|abstract|lateinit)\b", full_masked
+        ):
+            return []
+        if any(
+            "." in decl.partition("(")[0] or decl.lstrip().startswith("<")
+            for decl in re.split(r"\bfun\b", full_masked)[1:]
+        ):
+            return []
+        for segment in re.split(r"[{};]", full_masked):
+            type_header = _JAVA_TYPE_HEADER_RE.search(segment)
+            if type_header is not None and ":" in segment[type_header.end() :]:
+                return []
+    elif re.search(r"\bimport\s+static\b", full_masked) is not None:
+        # 与 _JavaFileIndex.api_bound 保持严格一致：Java 存在 static import 时拒绝所有未限定 JCA 绑定。
+        return []
+    if _JAVA_SHADOWED_API_RE.search(full_masked) is not None:
+        return []
+
+    scopes = _build_java_scopes(full_masked)
+    if any(not _JAVA_API_SYMBOLS.isdisjoint(scope.params) for scope in scopes):
+        # 全文任意作用域形参遮蔽 JCA 关键符号时 fail-closed，与 _JavaFileIndex.api_bound 一致。
+        return []
+    children: dict[int, list[int]] = {s.idx: [] for s in scopes}
+    for s in scopes:
+        if s.parent is not None:
+            children[s.parent].append(s.idx)
+
+    file_truncated = False
+
+    # 收集顶层 package / import 语句作为切片共享头；若超限或出现无法单行还原的跨行 import 则 fail-closed 退出。
+    header_lines: list[str] = []
+    header_chars = 0
+    for r_start, r_end in _direct_ranges_for(scopes, children, 0):
+        if not is_kotlin:
+            for match in re.finditer(r"\b(?:package|import)\b[^;{}]*;", full_masked[r_start:r_end]):
+                raw_stmt = text[r_start + match.start() : r_start + match.end()]
+                if "\n" in raw_stmt or "\r" in raw_stmt:
+                    return []
+                stmt = raw_stmt.strip() + "\n"
+                if header_chars + len(stmt) > _MAX_SLICE_HEADER_CHARS:
+                    _bump_cov("content_truncated")
+                    return []
+                header_lines.append(stmt)
+                header_chars += len(stmt)
+        else:
+            for match in re.finditer(r"[^\r\n;]+", full_masked[r_start:r_end]):
+                m_stmt = match.group(0).strip()
+                if re.match(r"(?:package|import)\b", m_stmt):
+                    stmt = text[r_start + match.start() : r_start + match.end()].strip() + "\n"
+                    if header_chars + len(stmt) > _MAX_SLICE_HEADER_CHARS:
+                        _bump_cov("content_truncated")
+                        return []
+                    header_lines.append(stmt)
+                    header_chars += len(stmt)
+    header_block = "".join(header_lines)
+    if header_block and not header_block.endswith("\n"):
+        header_block += "\n"
+
+    # 筛选含 Cipher 且含 recv.init(...) 的顶层/类型直接方法（排除方法内嵌套类/局部 fun 与 opaque 祖先）；超上限记录覆盖缺口。
+    def _has_nested_method(scope_idx: int) -> bool:
+        stack = list(children[scope_idx])
+        while stack:
+            ch = stack.pop()
+            if scopes[ch].kind == "method":
+                return True
+            if scopes[ch].kind == "control":
+                stack.extend(children[ch])
+        return False
+
+    candidate_methods: list[_JavaScope] = []
+    for scope in scopes:
+        if scope.kind != "method":
+            continue
+        cur = scope.parent
+        has_disallowed_ancestor = False
+        while cur is not None:
+            if cur != 0 and scopes[cur].kind != "type":
+                has_disallowed_ancestor = True
+                break
+            cur = scopes[cur].parent
+        if has_disallowed_ancestor:
+            continue
+        if is_kotlin and _has_nested_method(scope.idx):
+            continue
+        body_masked = full_masked[scope.open_idx : scope.close_idx + 1]
+        if "Cipher" not in body_masked or _JAVA_INIT_CALL_RE.search(body_masked) is None:
+            continue
+        if len(candidate_methods) >= _MAX_METHOD_SLICES:
+            file_truncated = True
+            break
+        candidate_methods.append(scope)
+
+    if not candidate_methods:
+        if file_truncated:
+            _bump_cov("content_truncated")
+        return []
+
+    group_const_cache: dict[
+        int, tuple[list[tuple[str, str, str]], dict[int, list[tuple[str, str, str]]], bool]
+    ] = {}
+    decl_budget = [_MAX_GROUP_DECLS]
+    type_name_shadowed: dict[str, bool] = {}
+
+    def _group_consts_for(
+        owner_idx: int, comp_indices: tuple[int, ...]
+    ) -> tuple[list[tuple[str, str, str]], dict[int, list[tuple[str, str, str]]], bool]:
+        if owner_idx not in group_const_cache:
+            group_const_cache[owner_idx] = _collect_safe_type_group_constants(
+                text,
+                full_masked,
+                scopes,
+                children,
+                owner_idx,
+                comp_indices,
+                is_kotlin=is_kotlin,
+                decl_budget=decl_budget,
+            )
+        return group_const_cache[owner_idx]
+
+    out: list[_RecipeCandidate] = []
+    for m_scope in candidate_methods:
+        m_hdr_start = _method_header_start(full_masked, scopes, m_scope.idx, is_kotlin=is_kotlin)
+        method_masked = full_masked[m_hdr_start : m_scope.close_idx + 1]
+        method_src = text[m_hdr_start : m_scope.close_idx + 1]
+
+        anc_types: list[_JavaScope] = []
+        cur = m_scope.parent
+        while cur is not None:
+            if scopes[cur].kind == "type":
+                anc_types.append(scopes[cur])
+            cur = scopes[cur].parent
+        anc_types.reverse()
+
+        slice_parts: list[str] = [header_block]
+        if is_kotlin:
+            top_safe, _, top_group_trunc = _group_consts_for(0, ())
+            if top_group_trunc:
+                file_truncated = True
+            top_consts, c_trunc = _select_referenced_constants(top_safe, method_masked)
+            if c_trunc:
+                file_truncated = True
+            if top_consts:
+                slice_parts.append("\n".join(top_consts) + "\n")
+
+        for t_scope in anc_types:
+            t_hdr_start = _scope_header_start(full_masked, scopes, t_scope.idx)
+            slice_parts.append(text[t_hdr_start : t_scope.open_idx + 1] + "\n")
+            if t_scope.name and not is_kotlin:
+                is_shadowed = type_name_shadowed.get(t_scope.name)
+                if is_shadowed is None:
+                    tok = re.escape(t_scope.name)
+                    is_shadowed = bool(
+                        re.search(
+                            rf"(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+{tok}\s*(?=[;=,)\[])|,\s*{tok}\s*(?=[;=\[])",
+                            full_masked,
+                        )
+                    )
+                    type_name_shadowed[t_scope.name] = is_shadowed
+                if is_shadowed:
+                    slice_parts.append(f"Object {t_scope.name};\n")
+            comp_indices = tuple(
+                child_idx
+                for child_idx in children[t_scope.idx]
+                if scopes[child_idx].kind == "type" and scopes[child_idx].is_companion
+            )
+            t_safe, comp_safe_map, group_trunc = _group_consts_for(t_scope.idx, comp_indices)
+            if group_trunc:
+                file_truncated = True
+            t_consts, c_trunc = _select_referenced_constants(t_safe, method_masked)
+            if c_trunc:
+                file_truncated = True
+            if t_consts:
+                slice_parts.append("\n".join(t_consts) + "\n")
+            for c_idx in comp_indices:
+                c_consts, comp_trunc = _select_referenced_constants(comp_safe_map[c_idx], method_masked)
+                if comp_trunc:
+                    file_truncated = True
+                if c_consts:
+                    slice_parts.append("companion object {\n" + "\n".join(c_consts) + "\n}\n")
+
+        method_slice_start = sum(len(part) for part in slice_parts)
+        slice_parts.append(method_src + "\n")
+        if anc_types:
+            slice_parts.append("}\n" * len(anc_types))
+        slice_text = "".join(slice_parts)
+
+        if _exceeds_whole_file_java_caps(slice_text):
+            file_truncated = True
+            continue
+        found = _extract_java_kotlin_recipes(
+            slice_text,
+            path,
+            is_kotlin=is_kotlin,
+            evidence_source=evidence_source,
+            snippet_max=snippet_max,
+        )
+        for cand in found:
+            rel = cand.call_offset - method_slice_start
+            if not (0 <= rel < len(method_src)):
+                continue
+            mapped = m_hdr_start + rel
+            if not (0 <= mapped < len(text)):
+                continue
+            cand.call_offset = mapped
+            out.append(cand)
+    if file_truncated:
+        _bump_cov("content_truncated")
     return out

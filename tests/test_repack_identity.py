@@ -338,3 +338,91 @@ def test_decide_verdict_three_state():
         )
         == "unknown"
     )
+
+
+def test_bugly_sdk_no_longer_triggers_tencent_legu_packing():
+    """libBugly.so 与 com.tencent.bugly 为崩溃统计 SDK，不应误报为腾讯乐固加固。"""
+    from fxapk.analyzers.packing import PackingAnalyzer
+
+    ctx = FakeContext(
+        native_libs=["lib/arm64-v8a/libBugly.so"],
+        dex_strings=[
+            "com.tencent.bugly.crashreport.CrashReport",
+            *[f"com.sample.demoapp.Class{i}" for i in range(1200)],
+        ],
+    )
+    res = PackingAnalyzer().analyze(ctx)
+    assert res.meta["is_hardened"] is False
+    assert res.meta["packed"] is None
+    assert not any(f.id == "PACK-DETECTED" for f in res.findings)
+
+
+def test_v2_v3_only_rd8_repack_promotes_verdict_and_emits_finding():
+    """纯 v2/v3 签名（无 META-INF/*.RSA 且 CertInfo 无 schemes 属性）命中 RD8 重打包时须激活 verdict 与 Finding。"""
+    files = {
+        "classes.dex": b"d" * 200,
+        "classes2.dex": b"d" * 200,
+        "classes3.dex": b"d" * 200,
+        "classes4.dex": b"d" * 200,
+        "classes5.dex": b"d" * 200,
+        **_RICH_STACK_FILES,
+    }
+    declared_sizes = {f"classes{'' if i == 1 else i}.dex": 4_000_000 for i in range(1, 6)}
+    dex_strings = [
+        *[f"Lcom/sample/demoapp/ui/HostPage{i};" for i in range(80)],
+        *[f"Lcom/diverge/agent/Mod{i};" for i in range(25)],
+        *[f"La/b/c/Aux{i};" for i in range(25)],
+        *[f"/api/v{i}/endpoint" for i in range(1, 15)],
+    ]
+    ctx = FakeContext(
+        package_name="com.sample.demoapp",
+        files=files,
+        declared_sizes=declared_sizes,
+        native_libs=[p for p in files if p.endswith(".so")],
+        dex_strings=dex_strings,
+        certificates=[_cert(sha256="ef" * 32)],
+    )
+    result = RepackIdentityAnalyzer().analyze(ctx)
+    rid = _meta(result)
+    assert rid["rd8_isolation"]["verdict"] == "repack_suspected"
+    assert rid["verdict"] == "repack_suspected"
+    rd8_sig = next(s for s in rid["signals"] if s["id"] == "rd8-structural-repack")
+    assert rd8_sig["detail"] == "未见 v1 签名块，RD8 静态特征提示疑似重打包"
+    assert _REPACK_ID in _ids(result)
+    finding = next(f for f in result.findings if f.id == _REPACK_ID)
+    assert "未见 v1 签名块，RD8 静态特征提示疑似重打包" in finding.description
+    for banned in ("后门", "植入", "注入", "恶意"):
+        assert banned not in finding.description
+        assert banned not in finding.title
+
+
+def test_v2_v3_only_rd8_repack_blocked_when_dex_blind(monkeypatch):
+    """DEX 不可见环境（is_hardened=True）下，即使纯 v2/v3 且 RD8 判 repack_suspected，亦不得升格 verdict。"""
+    files = {"classes.dex": b"d" * 200, **_RICH_STACK_FILES}
+    ctx = FakeContext(
+        package_name="com.sample.demoapp",
+        files=files,
+        native_libs=[p for p in files if p.endswith(".so")],
+        dex_strings=["Lcom/sample/demoapp/Main;"],
+        certificates=[_cert(sha256="ef" * 32)],
+    )
+    ctx.is_hardened = True  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        RepackIdentityAnalyzer,
+        "_run_rd8_policy",
+        lambda self, _meta: (
+            {
+                "verdict": "repack_suspected",
+                "isolated_package_prefix_candidates": [
+                    {"prefix": "com.diverge.agent", "isolation_action": "review_pending_official_diff"}
+                ],
+                "prefix_isolation_status": "available",
+            },
+            {"status": "ok", "verdict": "repack_suspected"},
+        ),
+    )
+    result = RepackIdentityAnalyzer().analyze(ctx)
+    rid = _meta(result)
+    assert rid["verdict"] == "unknown"
+    assert not any(s["id"] == "rd8-structural-repack" for s in rid["signals"])
+    assert _REPACK_ID not in _ids(result)

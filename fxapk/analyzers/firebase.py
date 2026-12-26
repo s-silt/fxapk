@@ -35,13 +35,28 @@ from __future__ import annotations
 
 import json
 import logging
+import struct
 import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import truncate as _truncate
+from fxapk.core.arsc_strings import (
+    RES_STRING_POOL_TYPE as _RES_STRING_POOL_TYPE,
+)
+from fxapk.core.arsc_strings import (
+    RES_TYPE_STRING as _RES_TYPE_STRING,
+)
+from fxapk.core.arsc_strings import (
+    RES_XML_TYPE as _RES_XML_TYPE,
+)
+from fxapk.core.arsc_strings import (
+    _DecodeBudget,
+    _StringPoolView,
+)
+from fxapk.core.arsc_strings import extract_resource_strings as _extract_resource_strings
+from fxapk.core.arsc_strings import is_binary_axml as _is_binary_axml
 from fxapk.core.models import (
     AnalyzerResult,
     Confidence,
@@ -50,6 +65,7 @@ from fxapk.core.models import (
     Lead,
     LeadCategory,
 )
+from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.core.registry import BaseAnalyzer, load_rules
 from fxapk.core.xmlutil import UnsafeXmlError as _UnsafeXmlError
 from fxapk.core.xmlutil import safe_fromstring as _safe_fromstring
@@ -69,6 +85,15 @@ _GOOGLE_SERVICES_BASENAME = "google-services.json"
 
 # strings.xml 路径特征（子串、大小写不敏感）。
 _STRINGS_XML_SUFFIX = "res/values/strings.xml"
+_MAX_STRINGS_XML_BYTES = 4 * 1024 * 1024
+_AXML_START_ELEMENT_TYPE = 0x0102
+_AXML_END_ELEMENT_TYPE = 0x0103
+_AXML_CDATA_TYPE = 0x0104
+_AXML_NO_INDEX = 0xFFFFFFFF
+_MAX_AXML_CHUNKS = 65_536
+_MAX_AXML_DEPTH = 64
+_MAX_AXML_ATTRS = 64
+_MAX_AXML_PAIRS = 50_000
 
 # project_id 产 CONFIG_KEY Lead 时的 value 前缀（同时是 meta/聚类约定键名）。
 _PROJECT_ID_VALUE_PREFIX = "firebase_project_id"
@@ -121,9 +146,14 @@ class _FirebaseConfig:
     api_key: str | None = None
     sender_id: str | None = None
     project_number: str | None = None
-    # 证据来源（首个非空源），用于 Lead/Endpoint 的 Evidence。
+    # 证据来源（首个非空源）与按字段保留的精确资源位置，用于 Lead/Endpoint 的 Evidence。
     source: str = "resource"
     location: str = ""
+    field_locations: dict[str, str] = field(default_factory=dict)
+
+    def location_for(self, field_name: str) -> str:
+        """返回指定字段的精确位置，缺失时回退到配置级默认位置。"""
+        return self.field_locations.get(field_name) or self.location
 
     def merge_from(self, other: "_FirebaseConfig") -> None:
         """用 other 的非空字段补齐本配置（先到先得，不覆盖已有）。"""
@@ -139,6 +169,9 @@ class _FirebaseConfig:
                 val = getattr(other, attr)
                 if val is not None:
                     setattr(self, attr, val)
+                    other_loc = other.location_for(attr)
+                    if other_loc:
+                        self.field_locations[attr] = other_loc
         if not self.location and other.location:
             self.source = other.source
             self.location = other.location
@@ -185,6 +218,12 @@ class FirebaseAnalyzer(BaseAnalyzer):
             config.merge_from(self._from_google_services(ctx))
         except Exception:
             logger.exception("[%s] 解析 google-services.json 失败", self.name)
+
+        # 3) 编译后 resources.arsc（及多地区 res/values-*/strings.xml）资源字符串表。
+        try:
+            config.merge_from(self._from_arsc(ctx, strings_keys))
+        except Exception:
+            logger.exception("[%s] 解析 resources.arsc Firebase 键失败", self.name)
 
         if config.is_empty():
             logger.debug("[%s] 未发现任何 Firebase 配置", self.name)
@@ -244,23 +283,190 @@ class FirebaseAnalyzer(BaseAnalyzer):
             low = path.replace("\\", "/").lower()
             if not low.endswith(_STRINGS_XML_SUFFIX):
                 continue
-            try:
-                raw = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取 strings.xml 失败：%s", self.name, path)
-                continue
+            raw = self._read_bounded_member(ctx, path, _MAX_STRINGS_XML_BYTES)
             if not raw:
                 continue
-            pairs = self._parse_strings_xml(raw.decode("utf-8", errors="replace"), path)
+            if _is_binary_axml(raw):
+                pairs = self._parse_binary_strings_xml(raw, path)
+            else:
+                pairs = self._parse_strings_xml(raw.decode("utf-8", errors="replace"), path)
             for name, value in pairs:
                 field_name = key_to_field.get(name.lower())
                 if field_name is None:
                     continue
                 if getattr(config, field_name, None) is None:
                     setattr(config, field_name, value)
+                    config.field_locations[field_name] = path
                     if not config.location:
                         config.source = "resource"
                         config.location = path
+        return config
+
+    def _read_bounded_member(
+        self, ctx: "AnalysisContext", path: str, max_bytes: int
+    ) -> bytes | None:
+        """有界读取单个 APK 成员文件，超限或读取异常返回 None。"""
+        declared_fn = getattr(ctx, "declared_size", None)
+        if callable(declared_fn):
+            try:
+                declared = declared_fn(path)
+            except Exception:
+                logger.debug("[%s] 查询声明大小失败，退回有界读取：%s", self.name, path, exc_info=True)
+                declared = None
+            if isinstance(declared, int) and not isinstance(declared, bool) and declared > max_bytes:
+                logger.warning("[%s] 资源文件超过上限 %d 字节，跳过：%s", self.name, max_bytes, path)
+                return None
+
+        bounded_fn = getattr(ctx, "read_file_bounded", None)
+        if callable(bounded_fn):
+            try:
+                res = bounded_fn(path, max_bytes)
+            except Exception:
+                logger.exception("[%s] 有界读取 strings.xml 失败：%s", self.name, path)
+                return None
+            if isinstance(res, tuple) and len(res) == 2:
+                raw, _reason = res
+                if isinstance(raw, (bytes, bytearray)) and len(raw) <= max_bytes:
+                    return bytes(raw)
+                return None
+            return None
+
+        try:
+            raw = ctx.read_file(path)
+        except Exception:
+            logger.exception("[%s] 读取 strings.xml 失败：%s", self.name, path)
+            return None
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) > max_bytes:
+            return None
+        return bytes(raw)
+
+    def _parse_binary_strings_xml(self, raw: bytes, path: str) -> list[tuple[str, str]]:
+        """有界解析二进制 AXML 形态的 strings.xml（含 0x0104 文本块与 name/value 属性）。"""
+        if len(raw) < 8 or len(raw) > _MAX_STRINGS_XML_BYTES:
+            return []
+        ftype, fhdr_size, ftotal_size = struct.unpack_from("<HHI", raw, 0)
+        if ftype != _RES_XML_TYPE or fhdr_size < 8 or ftotal_size < fhdr_size:
+            return []
+        limit = min(len(raw), ftotal_size)
+        mv = memoryview(raw)
+        budget = _DecodeBudget()
+        pool: _StringPoolView | None = None
+
+        def _pool_str(idx: int) -> str:
+            if pool is None or idx == _AXML_NO_INDEX or idx < 0:
+                return ""
+            val = pool.get(idx)
+            return val if isinstance(val, str) else ""
+
+        pairs: list[tuple[str, str]] = []
+        # stack entries: (elem_tag, elem_name_attr, elem_value_attr, text_parts)
+        stack: list[tuple[str, str, str, list[str]]] = []
+        pos = fhdr_size
+        chunks_seen = 0
+        try:
+            while pos + 8 <= limit and chunks_seen < _MAX_AXML_CHUNKS and len(pairs) < _MAX_AXML_PAIRS:
+                ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
+                if csize < 8 or chdr_size < 8 or chdr_size > csize or pos + csize > limit:
+                    break
+                chunks_seen += 1
+                if ctype == _RES_STRING_POOL_TYPE and pool is None and chdr_size >= 28:
+                    pool = _StringPoolView(mv, pos, chdr_size, csize, budget)
+                elif ctype == _AXML_START_ELEMENT_TYPE and pool is not None:
+                    if chdr_size >= 16 and chdr_size + 20 <= csize and len(stack) < _MAX_AXML_DEPTH:
+                        (
+                            _elem_ns,
+                            _elem_name,
+                            attr_start,
+                            attr_size,
+                            attr_count,
+                            _id_i,
+                            _cls_i,
+                            _sty_i,
+                        ) = struct.unpack_from("<IIHHHHHH", mv, pos + chdr_size)
+                        elem_tag = _pool_str(_elem_name).rsplit("}", 1)[-1].strip().lower()
+                        name_attr = ""
+                        val_attr = ""
+                        if (
+                            attr_count > 0
+                            and attr_count <= _MAX_AXML_ATTRS
+                            and attr_start >= 20
+                            and attr_size >= 20
+                            and chdr_size + attr_start + attr_count * attr_size <= csize
+                        ):
+                            base = pos + chdr_size + attr_start
+                            for ai in range(attr_count):
+                                a_off = base + ai * attr_size
+                                _a_ns, a_name, a_raw, _vs, _vr, a_vtype, a_vdata = struct.unpack_from(
+                                    "<IIIHBBI", mv, a_off
+                                )
+                                attr_key = _pool_str(a_name).strip().lower()
+                                if attr_key not in ("name", "value"):
+                                    continue
+                                attr_val = _pool_str(a_raw)
+                                if not attr_val and a_vtype == _RES_TYPE_STRING:
+                                    attr_val = _pool_str(a_vdata)
+                                if attr_key == "name" and attr_val.strip():
+                                    name_attr = attr_val.strip()
+                                elif attr_key == "value" and attr_val.strip():
+                                    val_attr = attr_val.strip()
+                        stack.append((elem_tag, name_attr, val_attr, []))
+                elif ctype == _AXML_CDATA_TYPE and pool is not None and stack:
+                    if chdr_size >= 16 and chdr_size + 4 <= csize:
+                        (data_idx,) = struct.unpack_from("<I", mv, pos + chdr_size)
+                        txt = _pool_str(data_idx)
+                        if not txt and chdr_size + 12 <= csize:
+                            _vs, _vr, v_type, v_data = struct.unpack_from("<HBBI", mv, pos + chdr_size + 4)
+                            if v_type == _RES_TYPE_STRING:
+                                txt = _pool_str(v_data)
+                        if txt:
+                            stack[-1][3].append(txt)
+                elif ctype == _AXML_END_ELEMENT_TYPE and stack:
+                    elem_tag, name_attr, val_attr, text_parts = stack.pop()
+                    if elem_tag == "string" and name_attr:
+                        text_val = "".join(text_parts).strip() or val_attr
+                        if text_val:
+                            pairs.append((name_attr, text_val))
+                pos += csize
+        except (ValueError, struct.error) as exc:
+            logger.warning(
+                "[%s] 二进制 AXML strings.xml 解析失败：%s（%s）",
+                self.name,
+                path,
+                type(exc).__name__,
+            )
+            return []
+        return pairs
+
+    def _from_arsc(
+        self, ctx: "AnalysisContext", strings_keys: dict[str, tuple[str, ...]]
+    ) -> _FirebaseConfig:
+        """从编译后 resources.arsc 字符串表提取 Firebase 注入键。"""
+        config = _FirebaseConfig()
+        table = _extract_resource_strings(ctx)
+        if not table.entries:
+            return config
+
+        key_to_field: dict[str, str] = {}
+        for field_name, key_names in strings_keys.items():
+            for key_name in key_names:
+                key_to_field[key_name.lower()] = field_name
+
+        for _res_id, orig_key, raw_val in table.entries:
+            if not isinstance(orig_key, str) or not isinstance(raw_val, str):
+                continue
+            field_name = key_to_field.get(orig_key.lower())
+            if field_name is None:
+                continue
+            value = raw_val.strip()
+            if not value:
+                continue
+            if getattr(config, field_name, None) is None:
+                loc = f"resources.arsc:string/{orig_key}"
+                setattr(config, field_name, value)
+                config.field_locations[field_name] = loc
+                if not config.location:
+                    config.source = "resource"
+                    config.location = loc
         return config
 
     def _parse_strings_xml(self, text: str, path: str) -> list[tuple[str, str]]:
@@ -384,7 +590,7 @@ class FirebaseAnalyzer(BaseAnalyzer):
                 evidences=[
                     Evidence(
                         source=config.source,
-                        location=config.location,
+                        location=config.location_for("database_url"),
                         snippet=_truncate(config.database_url or host, _SNIPPET_MAX),
                     )
                 ],
@@ -436,7 +642,7 @@ class FirebaseAnalyzer(BaseAnalyzer):
                 source_refs=[
                     Evidence(
                         source=config.source,
-                        location=config.location,
+                        location=config.location_for(name),
                         snippet=_truncate(f"firebase {name}={value}", _SNIPPET_MAX),
                     )
                     for name, value in (
@@ -471,7 +677,7 @@ class FirebaseAnalyzer(BaseAnalyzer):
                 evidences=[
                     Evidence(
                         source=config.source,
-                        location=config.location,
+                        location=config.location_for("storage_bucket"),
                         snippet=_truncate(f"firebase storage_bucket={bucket}", _SNIPPET_MAX),
                     )
                 ],

@@ -1288,3 +1288,291 @@ def test_java_recipe_redaction_and_confidence_boundaries(caplog: pytest.LogCaptu
     for secret in (raw_key, raw_iv, raw_aad, raw_path):
         assert secret not in digest_blob
     assert "已脱敏" in digest["leads"][0]["value"]
+
+
+def test_large_java_class_sliced_by_cipher_method_preserves_call_offset() -> None:
+    """超过 128KiB 与 512 括号阈值的大 Java 类，按含 Cipher.init 方法切片后可准确提取配方并回映偏移。"""
+    filler_methods = "\n".join(
+        f'    public String helper{i}(int n) {{ String s = "pad{i}"; for (int k = 0; k < n; k++) {{ s = s + k; }} return s; }}'
+        for i in range(600)
+    )
+    filler_consts = "\n".join(f'    private static final String UNUSED_{i} = "val_{i}";' for i in range(150))
+    java_src = _fixture_jca_imports(
+        "class GiantCipherBox {\n"
+        '    private static final String AES_KEY = "0123456789abcdef";\n'
+        '    private static final String AES_IV = "fedcba9876543210";\n'
+        f"{filler_consts}\n"
+        f"{filler_methods}\n"
+        "    public byte[] decryptPayload(byte[] ct) throws Exception {\n"
+        '        Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");\n'
+        '        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(AES_KEY.getBytes("UTF-8"), "AES"), '
+        'new IvParameterSpec(AES_IV.getBytes("UTF-8")));\n'
+        "        return c.doFinal(ct);\n"
+        "    }\n"
+        "}\n"
+    )
+    assert len(java_src.encode("utf-8")) > 64 * 1024
+    assert sum(java_src.count(ch) for ch in "(){}[]") > 512
+    assert java_src.count("=") > 128
+
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/GiantCipherBox.java": java_src}))
+    meta = result.meta.get("crypto_recipe")
+    assert isinstance(meta, dict)
+    assert meta["algo"] == "AES"
+    assert meta["mode"] == "CBC"
+    assert meta["key"] == "0123456789abcdef"
+    assert meta["iv_value"] == "fedcba9876543210"
+    offset = meta["source_call_offset"]
+    assert isinstance(offset, int)
+    assert java_src[offset : offset + 6] == "c.init"
+
+    # 大类中的可变 byte[] 字段依然不可提升为静态配方常量。
+    mutable_src = _fixture_jca_imports(
+        "class GiantMutableBox {\n"
+        "    private final byte[] key = new byte[]{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};\n"
+        f"{filler_methods}\n"
+        "    public byte[] decryptPayload(byte[] ct) throws Exception {\n"
+        '        Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+        '        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));\n'
+        "        return c.doFinal(ct);\n"
+        "    }\n"
+        "    void mutate() { key[0] = 7; }\n"
+        "}\n"
+    )
+    res_mut = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/GiantMutableBox.java": mutable_src}))
+    assert not res_mut.meta.get("crypto_recipe")
+
+    # Kotlin 大文件：顶层 const val AES_KEY 被类内同名属性 val AES_KEY: String = loadKey() 遮蔽时必须拒收。
+    kt_filler = "\n".join(f'    fun pad{i}(): Int {{ val v = {i}; return v }}' for i in range(160))
+    kt_shadow = (
+        "import javax.crypto.Cipher\n"
+        "import javax.crypto.spec.SecretKeySpec\n"
+        'const val AES_KEY = "0123456789abcdef"\n'
+        "class Box {\n"
+        "    val AES_KEY: String = loadKey()\n"
+        f"{kt_filler}\n"
+        "    fun dec(ct: ByteArray): ByteArray {\n"
+        '        val c = Cipher.getInstance("AES/ECB/PKCS5Padding")\n'
+        "        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(AES_KEY.toByteArray(Charsets.UTF_8), \"AES\"))\n"
+        "        return c.doFinal(ct)\n"
+        "    }\n"
+        "}\n"
+    )
+    assert sum(kt_shadow.count(ch) for ch in "(){}[]") > 512
+    res_kt_shadow = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Box.kt": kt_shadow}))
+    assert not res_kt_shadow.meta.get("crypto_recipe")
+
+    # Java 大类：外层方法形参遮蔽同名外层静态常量时，方法内局部类方法不得脱离外层形参单独切片误绑。
+    java_local_shadow = _fixture_jca_imports(
+        "class OuterParamShadow {\n"
+        '    private static final String AES_KEY = "0123456789abcdef";\n'
+        f"{filler_methods}\n"
+        "    void outer(String AES_KEY, byte[] ct) throws Exception {\n"
+        "        class LocalBox {\n"
+        "            byte[] dec(byte[] input) throws Exception {\n"
+        '                Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+        '                c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(AES_KEY.getBytes("UTF-8"), "AES"));\n'
+        "                return c.doFinal(input);\n"
+        "            }\n"
+        "        }\n"
+        "        new LocalBox().dec(ct);\n"
+        "    }\n"
+        "}\n"
+    )
+    res_local_shadow = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"src/OuterParamShadow.java": java_local_shadow})
+    )
+    assert not res_local_shadow.meta.get("crypto_recipe")
+
+
+def test_crypto_recipe_coverage_meta_keys_and_absence_on_clean_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """覆盖度 meta 遵循“缺失=无事件”，并在 list_failed/截断/超限/预算耗尽时显式写入。"""
+    from fxapk.analyzers import crypto_recipe
+
+    cov_keys = (
+        "crypto_recipe_list_failed",
+        "crypto_recipe_files_truncated",
+        "crypto_recipe_read_failed",
+        "crypto_recipe_content_truncated",
+        "crypto_recipe_oversize_skipped",
+        "crypto_recipe_budget_exhausted",
+    )
+
+    # 干净扫描不写任何覆盖缺口键。
+    clean = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"assets/app.js": _SYNTHETIC_JS}))
+    for k in cov_keys:
+        assert k not in clean.meta
+
+    # list_files 失败 → crypto_recipe_list_failed=True
+    class _ListFailCtx(FakeContext):
+        def list_files(self) -> list[str]:
+            raise RuntimeError("list boom")
+
+    r_list = CryptoRecipeAnalyzer().analyze(_ListFailCtx())
+    assert r_list.meta.get("crypto_recipe_list_failed") is True
+
+    # JS 单文件超 _MAX_SCAN_BYTES → crypto_recipe_content_truncated=1
+    monkeypatch.setattr(crypto_recipe, "_MAX_SCAN_BYTES", 32)
+    r_trunc = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"assets/big.js": "x" * 100}))
+    assert r_trunc.meta.get("crypto_recipe_content_truncated") == 1
+
+    # Java 单文件超 _MAX_JAVA_SOURCE_BYTES → crypto_recipe_oversize_skipped=1
+    monkeypatch.setattr(crypto_recipe, "_MAX_JAVA_SOURCE_BYTES", 64)
+    r_over = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Big.java": "class Big { " + "x" * 128 + " }"}))
+    assert r_over.meta.get("crypto_recipe_oversize_skipped") == 1
+
+    # Java 总预算耗尽 → crypto_recipe_budget_exhausted=True
+    monkeypatch.setattr(crypto_recipe, "_MAX_JAVA_SOURCE_BYTES", 1024)
+    monkeypatch.setattr(crypto_recipe, "_MAX_JAVA_TOTAL_BYTES", 40)
+    r_budget = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"src/A.java": "class A { int a = 1; }", "src/B.java": "class B { int b = 2; }"})
+    )
+    assert r_budget.meta.get("crypto_recipe_budget_exhausted") is True
+
+    # 文件数量截断 → crypto_recipe_files_truncated
+    monkeypatch.setattr(crypto_recipe, "_MAX_FILES", 1)
+    monkeypatch.setattr(crypto_recipe, "_MAX_JAVA_TOTAL_BYTES", 1024 * 1024)
+    r_fcap = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"assets/a.js": "var a=1;", "assets/b.js": "var b=2;", "assets/c.js": "var c=3;"})
+    )
+    assert r_fcap.meta.get("crypto_recipe_files_truncated") == 2
+
+    # 大类超过 32 个含 Cipher.init 方法时，记录 crypto_recipe_content_truncated=1。
+    monkeypatch.setattr(crypto_recipe, "_MAX_FILES", 100)
+    monkeypatch.setattr(crypto_recipe, "_MAX_JAVA_SOURCE_BYTES", 1024 * 1024)
+    many_methods = "\n".join(
+        f'    void m{i}() throws Exception {{ Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding"); '
+        f'c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES")); }}'
+        for i in range(40)
+    )
+    big_multi = _fixture_jca_imports(f"class ManyCipher {{\n{many_methods}\n}}\n")
+    r_many = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/ManyCipher.java": big_multi}))
+    assert r_many.meta.get("crypto_recipe_content_truncated") == 1
+
+    # 跨行 import static 在切片路径下仍禁止绑定未限定 JCA 符号。
+    multiline_static = (
+        "import\n    static java.lang.Math.max;\n"
+        "import javax.crypto.Cipher;\n"
+        "import javax.crypto.spec.SecretKeySpec;\n"
+        "class StaticGuard {\n"
+        + "\n".join(f'    void pad{i}() {{ int x = {i}; }}' for i in range(150))
+        + '\n    void dec() throws Exception { Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding"); '
+        'c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES")); }\n'
+        "}\n"
+    )
+    r_static = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/StaticGuard.java": multiline_static}))
+    assert not r_static.meta.get("crypto_recipe")
+
+    # read_file_bounded 返回 decompression_budget 须计入 budget_exhausted（不得误计为 oversize_skipped）。
+    class _BudgetRefusedCtx(FakeContext):
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            del path, max_bytes
+            return None, "decompression_budget"
+
+    r_decomp = CryptoRecipeAnalyzer().analyze(
+        _BudgetRefusedCtx(files={"src/Decomp.java": b"class Decomp {}"})
+    )
+    assert r_decomp.meta.get("crypto_recipe_budget_exhausted") is True
+    assert "crypto_recipe_oversize_skipped" not in r_decomp.meta
+
+    # 单类型超过 _MAX_GROUP_DECLS（256）条静态字符串常量时有界拒提并记录 content_truncated。
+    many_consts = "\n".join(f'    private static final String C_{i} = "v{i}";' for i in range(270))
+    big_const_table = _fixture_jca_imports(
+        "class HugeConstTable {\n"
+        f"{many_consts}\n"
+        "    byte[] dec(byte[] ct) throws Exception {\n"
+        '        Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+        '        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(C_0.getBytes("UTF-8"), "AES"));\n'
+        "        return c.doFinal(ct);\n"
+        "    }\n"
+        "}\n"
+    )
+    r_consts = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/HugeConstTable.java": big_const_table}))
+    assert r_consts.meta.get("crypto_recipe_content_truncated") == 1
+    assert not r_consts.meta.get("crypto_recipe")
+
+    # 单行无分号 300 条畸形匹配须在按匹配计数上限立即熔断并记 content_truncated（不退化为二次回溯）。
+    no_semi_line = " ".join(f"static final String a{i}=x" for i in range(300))
+    hostile_no_semi = _fixture_jca_imports(
+        "class NoSemiFlood {\n"
+        f"    {no_semi_line}\n"
+        "    void sep() {}\n"
+        "    byte[] dec(byte[] ct) throws Exception {\n"
+        '        Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+        '        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(a0.getBytes("UTF-8"), "AES"));\n'
+        "        return c.doFinal(ct);\n"
+        "    }\n"
+        "}\n"
+    )
+    r_no_semi = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/NoSemiFlood.java": hostile_no_semi}))
+    assert r_no_semi.meta.get("crypto_recipe_content_truncated") == 1
+    assert not r_no_semi.meta.get("crypto_recipe")
+
+    # 32 个兄弟类各含 200 条常量须受文件级跨组共享预算约束，耗尽后记 content_truncated。
+    sibling_classes = []
+    for cls_i in range(32):
+        decls = "\n".join(
+            f'    private static final String K_{cls_i}_{j} = "0123456789abcdef";' for j in range(200)
+        )
+        sibling_classes.append(
+            f"class Sibling{cls_i} {{\n"
+            f"{decls}\n"
+            "    byte[] dec(byte[] ct) throws Exception {\n"
+            '        Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+            f'        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(K_{cls_i}_0.getBytes("UTF-8"), "AES"));\n'
+            "        return c.doFinal(ct);\n"
+            "    }\n"
+            "}\n"
+        )
+    multi_type_src = _fixture_jca_imports("".join(sibling_classes))
+    assert 128 * 1024 < len(multi_type_src.encode("utf-8")) <= 1024 * 1024
+    r_multi = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/MultiSiblings.java": multi_type_src}))
+    assert r_multi.meta.get("crypto_recipe_content_truncated") == 1
+
+    # 共享 import 头超过 16 KiB 时必须 fail-closed（不得丢弃尾部改绑 import 产出伪配方）。
+    pad_imports = "\n".join(f"import com.pad.pkg{i}.Helper{i};" for i in range(600))
+    assert len(pad_imports.encode("utf-8")) > 16 * 1024
+    header_overflow_java = (
+        "import javax.crypto.Cipher;\n"
+        "import javax.crypto.spec.SecretKeySpec;\n"
+        f"{pad_imports}\n"
+        "import com.x.Cipher;\n"
+        "class HeaderOverflow {\n"
+        + "\n".join(f"    void pad{i}() {{ int v = {i}; }}" for i in range(160))
+        + "\n    byte[] dec(byte[] ct) throws Exception {\n"
+        '        Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");\n'
+        '        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"));\n'
+        "        return c.doFinal(ct);\n"
+        "    }\n"
+        "}\n"
+    )
+    r_hdr_over = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"src/HeaderOverflow.java": header_overflow_java})
+    )
+    assert r_hdr_over.meta.get("crypto_recipe_content_truncated") == 1
+    assert not r_hdr_over.meta.get("crypto_recipe")
+
+    # Kotlin 切片路径下 import\t 制表符改绑必须被完整收集并阻断误绑。
+    kt_base_body = (
+        "import javax.crypto.Cipher\n"
+        "import javax.crypto.spec.SecretKeySpec\n"
+        "import android.util.Base64\n"
+        "__EXTRA_IMPORT__"
+        "class TabImportBox {\n"
+        + "\n".join(f"    fun pad{i}(): Int {{ val v = {i}; return v }}" for i in range(160))
+        + "\n    fun dec(ct: ByteArray): ByteArray {\n"
+        '        val c = Cipher.getInstance("AES/ECB/PKCS5Padding")\n'
+        '        val k = Base64.decode("MDEyMzQ1Njc4OWFiY2RlZg==", Base64.DEFAULT)\n'
+        '        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"))\n'
+        "        return c.doFinal(ct)\n"
+        "    }\n"
+        "}\n"
+    )
+    kt_clean = kt_base_body.replace("__EXTRA_IMPORT__", "")
+    kt_tab_rebind = kt_base_body.replace("__EXTRA_IMPORT__", "import\tcom.x.Cipher\n")
+    assert sum(kt_clean.count(ch) for ch in "(){}[]") > 512
+    assert CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/TabImportBox.kt": kt_clean})).meta.get("crypto_recipe")
+    r_kt_tab = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/TabImportBox.kt": kt_tab_rebind}))
+    assert not r_kt_tab.meta.get("crypto_recipe")

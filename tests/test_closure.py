@@ -2002,6 +2002,97 @@ def test_resolved_ips_rejects_canonicalized_legacy_private_failure(monkeypatch) 
     assert closure_sources._resolved_ips(endpoint) == []
 
 
+def test_resolved_ips_merges_hit_dns_records_a_and_aaaa_and_gates_non_hit(monkeypatch) -> None:
+    """_resolved_ips 须合并 dns 与 dns_records（A/AAAA）命中记录，剔除非公网/阻断节点与非 hit 残留。"""
+    from tests.doc_addresses import is_documentation_address
+
+    orig_norm = closure_sources._normalized_public_ip
+    monkeypatch.setattr(
+        closure_sources,
+        "_normalized_public_ip",
+        lambda value: str(value).strip().lower() if is_documentation_address(str(value).strip()) else orig_norm(value),
+    )
+    ep = _endpoint(
+        "dual.example.test",
+        kind="domain",
+        enrichment={
+            "source_status": {
+                "dns": {"status": "hit"},
+                "dns_records": {"status": "hit"},
+            },
+            "dns": {"ips": ["198.51.100.11"]},
+            "dns_records": {
+                "views": [
+                    {
+                        "resolver": "alidns",
+                        "status": "hit",
+                        "rcode": 0,
+                        "records": [
+                            {"type": 1, "ttl": 60, "data": "203.0.113.8"},
+                            {"type": 28, "ttl": 60, "data": "2001:db8::1111"},
+                            {"type": 28, "ttl": 60, "data": "fe80::1"},
+                        ],
+                    },
+                    {
+                        "resolver": "failed_view",
+                        "status": "failed",
+                        "rcode": 2,
+                        "records": [{"type": 1, "ttl": 60, "data": "192.0.2.9"}],
+                    },
+                ]
+            },
+        },
+    )
+    resolved = closure_sources._resolved_ips(ep)
+    assert resolved == ["198.51.100.11", "2001:db8::1111", "203.0.113.8"]
+    assert ep.enrichment["resolved_ip_selection"]["excluded_nonpublic"] == 1
+
+    # dns=no_record 但 dns_records=hit（如多视角被动/权威 AAAA 命中）仍可正常提取；反之非 hit 一律拒止。
+    v6_only = _endpoint(
+        "v6-records.example.test",
+        kind="domain",
+        enrichment={
+            "source_status": {
+                "dns": {"status": "no_record"},
+                "dns_records": {"status": "hit"},
+            },
+            "dns_records": {
+                "views": [
+                    {
+                        "resolver": "google",
+                        "status": "hit",
+                        "rcode": 0,
+                        "records": [{"type": 28, "ttl": 120, "data": "2001:db8::1001"}],
+                    }
+                ]
+            },
+        },
+    )
+    assert closure_sources._resolved_ips(v6_only) == ["2001:db8::1001"]
+
+    stale_records = _endpoint(
+        "stale-records.example.test",
+        kind="domain",
+        enrichment={
+            "source_status": {
+                "dns": {"status": "no_record"},
+                "dns_records": {"status": "failed"},
+            },
+            "dns_records": {
+                "views": [
+                    {
+                        "resolver": "google",
+                        "status": "hit",
+                        "rcode": 0,
+                        "records": [{"type": 28, "ttl": 120, "data": "2001:db8::1001"}],
+                    }
+                ]
+            },
+        },
+    )
+    assert closure_sources._resolved_ips(stale_records) == []
+
+
 def test_runtime_lead_with_port_suffix_receives_closure_writeback() -> None:
     """★回归：pcap 实测后端的 Lead 值带 ``:port/proto``，Endpoint 是裸 IP。
 

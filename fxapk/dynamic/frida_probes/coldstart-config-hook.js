@@ -28,6 +28,34 @@ function _emitConfigBody(req, resp, bytes) {
     } catch (_) {}
 }
 
+// Per-thread re-entrancy depth guard so inspection on thread A never drops concurrent thread B.
+var _inHookDepthByTid = Object.create(null);
+function _currentTidKey() {
+    try {
+        if (typeof Process !== 'undefined' && Process && typeof Process.getCurrentThreadId === 'function') {
+            return String(Process.getCurrentThreadId());
+        }
+    } catch (_) {}
+    try {
+        var Thread = Java.use('java.lang.Thread');
+        return String(Thread.currentThread().getId());
+    } catch (_) {}
+    return '0';
+}
+function _enterHook() {
+    var k = _currentTidKey();
+    _inHookDepthByTid[k] = (_inHookDepthByTid[k] || 0) + 1;
+    return k;
+}
+function _leaveHook(k) {
+    var cur = (_inHookDepthByTid[k] || 0) - 1;
+    if (cur <= 0) delete _inHookDepthByTid[k];
+    else _inHookDepthByTid[k] = cur;
+}
+function _isInHook() {
+    return (_inHookDepthByTid[_currentTidKey()] || 0) > 0;
+}
+
 // ---- 通用工具：bytes -> hex / base64 / 安全预览 ----
 function _hex(bytes) {
     try {
@@ -130,10 +158,11 @@ Java.perform(function () {
             console.log('[coldstart][http] OkHttp3 RealCall 未找到(试了 ' + candidates.join(' / ') + ')，可能非OkHttp栈，看下面 URLConnection / socket 兜底');
             return;
         }
-        var Buffer;
+        var Buffer = null;
         try { Buffer = Java.use('okio.Buffer'); }
-        catch (e) { console.log('[coldstart][http] okio.Buffer 不可用，跳过 OkHttp 段: ' + e); return; }
+        catch (e) { console.log('[coldstart][http] okio.Buffer 不可用，跳过请求体读取但继续挂响应链: ' + e); }
         function _reqBody(req) {
+            if (!Buffer) return null;
             try {
                 var body = req.body();
                 if (body === null) return null;
@@ -142,11 +171,33 @@ Java.perform(function () {
                 return buf.readByteArray();
             } catch (e) { return null; }
         }
-        // execute()/enqueue() 都走 getResponseWithInterceptorChain；hook execute() 同步取响应最稳。
-        var ok = _hookMethod(RealCall, 'execute', [], function () {
-            var resp = this.execute();
+        // 优先挂 getResponseWithInterceptorChain($okhttp) 覆盖异步 enqueue() 与同步 execute()；
+        // 仅当两名称均不存在（如裁剪类或精简桩）时回退 execute()。
+        var methodCandidates = [
+            'getResponseWithInterceptorChain$okhttp',
+            'getResponseWithInterceptorChain',
+            'execute',
+        ];
+        var targetMethod = null;
+        for (var mIdx = 0; mIdx < methodCandidates.length; mIdx++) {
+            if (RealCall[methodCandidates[mIdx]]) {
+                targetMethod = methodCandidates[mIdx];
+                break;
+            }
+        }
+        if (!targetMethod) {
+            console.log('[coldstart][http] OkHttp3 ' + usedClass + ' 未找到响应拦截点，跳过');
+            return;
+        }
+        var ok = _hookMethod(RealCall, targetMethod, [], function () {
+            var resp = this[targetMethod].apply(this, arguments);
+            if (!resp || _isInHook()) return resp;
+            var _tid = _enterHook();
             try {
-                var req = this.request();
+                var req = (typeof resp.request === 'function')
+                    ? resp.request()
+                    : (typeof this.request === 'function' ? this.request() : null);
+                if (!req) return resp;
                 var url = '' + req.url();
                 var method = '' + req.method();
                 if (_note('url', method + ' ' + url)) {
@@ -172,9 +223,10 @@ Java.perform(function () {
                     }
                 } catch (e2) { _emitConfigBody(req, resp, null); console.log('[coldstart][http]   resp-body skip: ' + e2); }
             } catch (e) { console.log('[coldstart][http] inspect skip: ' + e); }
+            finally { _leaveHook(_tid); }
             return resp;
         }, 'coldstart][http');
-        if (ok) console.log('[coldstart][http] OkHttp3 ' + usedClass + '.execute hooked');
+        if (ok) console.log('[coldstart][http] OkHttp3 ' + usedClass + '.' + targetMethod + ' hooked');
     })();
 
     // ============ B. 出站请求：java.net.URL / HttpURLConnection 兜底 ============

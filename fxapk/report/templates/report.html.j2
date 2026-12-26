@@ -1419,6 +1419,29 @@
     {% endif %}
   </section>
 
+  {% if network_leads.review %}
+  <section id="review-domains">
+    <h2><span class="num">③+</span> 🔎 待复核网络端点 <span class="muted" style="font-size:13px;font-weight:400">（域名 / IP 中「待人工复核」或因证据准入 / 作用域降档的候选；保留原始出处供人工核验，不与主控调证标的混列）</span></h2>
+    <table class="lead-table">
+      <thead>
+        <tr>
+          <th class="c-val">域名 / IP</th>
+          <th>调证建议</th>
+          <th class="c-subj">登记/资源主体（非运营者认定）</th>
+          <th class="c-who">向谁调取</th>
+          <th>拟调字段 / 证据边界</th>
+          <th>归属富化</th>
+          <th>取证依据（APK 内位置）</th>
+          <th>置信度</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for lead in network_leads.review %}{{ net_lead_row(lead) }}{% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+
   {#- ============ ★ 境外或辖区未知的基础设施与 Origin 候选（overseas_targets 仅为已命中 Shodan/CT 的 profile-only 列表） ============ -#}
   {% set overseas_candidate_total = overseas_target_coverage.get("candidate_hosts_total", 0) %}
   {% set overseas_profiled = overseas_target_coverage.get("profiled_hosts", 0) %}

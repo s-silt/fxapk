@@ -1292,3 +1292,38 @@ def test_saved_java_cleanup_gap_reconciles_report_views(kind: str, expected: str
     assert set(corpus["blocked_claims"]) == claims
     assert (reason in V.java_coverage_observation(raw)["reason_codes"]) == (expected == V.VIS_PARTIAL)
     assert meta == original
+
+
+def test_crypto_recipe_coverage_gaps_mark_resource_partial_and_produce_gap() -> None:
+    """crypto_recipe 覆盖度 meta 键须进入 resource inputs_seen，将资源面降为 partial 并产出 gap。"""
+    from fxapk.core import gap_production, recognition_contract as rc
+
+    for gap_key, gap_val in (
+        ("crypto_recipe_oversize_skipped", 2),
+        ("crypto_recipe_content_truncated", 1),
+        ("crypto_recipe_budget_exhausted", True),
+    ):
+        vis = V.assess(
+            _report(
+                dex_available=True,
+                resource_files_scanned=5,
+                **{gap_key: gap_val},
+            )
+        )
+        res_src = vis["sources"]["resource"]
+        assert res_src["visibility"] == V.VIS_PARTIAL
+        assert gap_key in res_src["inputs_seen"]
+        assert "static_endpoint_exhaustive" in vis["blocked_claims"]
+        assert "no_hardcoded_credential" in vis["blocked_claims"]
+        gaps = gap_production.build_visibility_gaps(
+            vis,
+            question_id="question-sha256:" + "ab" * 32,
+            producer=rc.ProducerRef(
+                kind=rc.ProducerKind.SYSTEM,
+                producer_id="fxapk.pipeline",
+                version="test-1",
+                artifact_digest=None,
+                configuration_digest=None,
+            ),
+        )
+        assert any("resource_visibility_partial" in g.reason_codes for g in gaps)
