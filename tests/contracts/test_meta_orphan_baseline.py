@@ -15,7 +15,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.contracts import meta_orphans
+import pytest
+
+from tests.contracts import meta_orphans, meta_scan
+
+pytestmark = pytest.mark.heavy(seconds=60, group="meta-scan")
 
 
 # --- 主契约：基线 ↔ 现实 双向严格相等 ----------------------------------------
@@ -29,7 +33,9 @@ def test_orphan_baseline_matches_reality_both_ways() -> None:
     ★不要为了变绿无脑重生成基线——每条差异都必须有人看过并说得出为什么。
     """
     root = Path(__file__).resolve().parents[2]
-    current, written = meta_orphans.compute_orphans_by_category(root)
+    current, written = meta_orphans.compute_orphans_by_category(
+        root, scan=meta_scan.shared_repository_scan(root),
+    )
     baseline = meta_orphans.load_baseline()
 
     problems = meta_orphans.diff_categories_against_baseline(current, baseline, written)

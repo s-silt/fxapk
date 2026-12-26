@@ -15,11 +15,13 @@ import pytest
 
 from tests.contracts import meta_scan
 
+pytestmark = pytest.mark.heavy(seconds=60, group="meta-scan")
+
 
 @pytest.fixture(scope="module")
 def _repository_snapshot() -> meta_scan.ScanResult:
     """One fixed-checkout scan per worker; mutable-root tests bypass this fixture."""
-    return meta_scan.scan_repository(Path(__file__).resolve().parents[2])
+    return meta_scan.shared_repository_scan(Path(__file__).resolve().parents[2])
 
 
 @pytest.fixture

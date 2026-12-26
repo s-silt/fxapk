@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -756,6 +757,21 @@ def scan_repository(root: Path, *, prod_dir: str = "fxapk",
                     bucket = res.test_consumed if is_test else res.production_consumed
                     bucket.setdefault(a.key, []).append(a)
     return res
+
+
+_SHARED_SCANS: dict[Path, ScanResult] = {}
+
+
+def shared_repository_scan(root: Path) -> ScanResult:
+    """同一测试进程内对同一仓库根只真扫一次，每次返回独立的深拷贝。
+
+    全仓扫描单次约 50 秒，三份契约测试（扫描器自检、孤儿基线、形状契约）读的是同一棵
+    源码树、同一个结果；会话内源码树不变，共享结果与各自重扫逐字节相同。
+    :func:`scan_repository` 本身保持每次真扫（改了文件就要看见），共享只在这里。
+    """
+    if root not in _SHARED_SCANS:
+        _SHARED_SCANS[root] = scan_repository(root)
+    return deepcopy(_SHARED_SCANS[root])
 
 
 def _strip_inert_template_regions(text: str) -> str:

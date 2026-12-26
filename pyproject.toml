@@ -87,6 +87,8 @@ markers = [
     # FXAPK_TEST_APK=<样本路径> 时运行；普通工作树即使存有本地 APK 也保持 skip。
     "slow: 重型/慢测试（真实 APK + 进程池真 spawn）",
     "real_adb_path: 需要 tools.adb_path 的真实行为（退出 conftest 的 _no_real_adb 夹具）",
+    # 只影响 --dist worksteal 下的执行顺序（见 tests/conftest.py 的 pytest_collection_modifyitems），不跳过、不改判定。
+    "heavy(seconds, group=None): 长耗时用例的预估秒数；同 group 的用例排进同一进程",
 ]
 
 [tool.ruff]

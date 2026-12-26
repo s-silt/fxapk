@@ -53,8 +53,12 @@ _README = [
 _CATEGORIES = ("signal", "record", "coverage")
 
 
-def compute_orphans(root: Path) -> tuple[dict[str, list[str]], set[str]]:
+def compute_orphans(
+    root: Path, *, scan: meta_scan.ScanResult | None = None,
+) -> tuple[dict[str, list[str]], set[str]]:
     """返回 ``(孤儿键 → 排序后的写入文件列表, 全部生产写入键)``。
+
+    ``scan`` 是 ``root`` 的 :func:`meta_scan.scan_repository` 结果；省略时现扫。
 
     第二项含族标记，供比对层区分「孤儿被解决」（键还在写、有人读了）
     与「键被删除」（不再被生产代码写入）——两者要更新基线的方向相同，
@@ -77,7 +81,7 @@ def compute_orphans(root: Path) -> tuple[dict[str, list[str]], set[str]]:
       （``test_analyzer_unresolved_writes_match_reviewed_baseline``），
       全仓动态点的冻结留给下一轮。
     """
-    res = meta_scan.scan_repository(root)
+    res = meta_scan.scan_repository(root) if scan is None else scan
     tpl_root = root / "fxapk"
     tpl_keys = set(meta_scan.scan_templates(tpl_root)) if tpl_root.is_dir() else set()
 
@@ -147,10 +151,10 @@ def declared_categories(root: Path) -> dict[str, str]:
 
 
 def compute_orphans_by_category(
-    root: Path,
+    root: Path, *, scan: meta_scan.ScanResult | None = None,
 ) -> tuple[dict[str, dict[str, list[str]]], set[str]]:
-    """按显式声明拆分孤儿；键名不参与类别判断。"""
-    orphans, written = compute_orphans(root)
+    """按显式声明拆分孤儿；键名不参与类别判断。``scan`` 见 :func:`compute_orphans`。"""
+    orphans, written = compute_orphans(root, scan=scan)
     categories = declared_categories(root)
     missing = sorted(set(orphans) - set(categories))
     assert not missing, f"孤儿键缺类别声明：{missing!r}"

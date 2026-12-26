@@ -1038,6 +1038,7 @@ def test_no_split_join_evasion_templates_in_this_file() -> None:
 _REPO_ROOT = _THIS_FILE.parent.parent
 
 
+@pytest.mark.heavy(seconds=45)
 def test_tracked_apkscan_and_tests_have_zero_default_blocking() -> None:
     """★git 跟踪的 ``fxapk/`` + ``tests/`` 默认阻断项必须恒为 **0**。
 
@@ -1172,6 +1173,7 @@ def test_cli_tracked_mode_requires_a_path() -> None:
     assert _run_cli("--tracked").exit_code == 2
 
 
+@pytest.mark.heavy(seconds=45)
 def test_cli_tracked_mode_on_this_repo_is_green() -> None:
     """★与 CI 全树门禁同一条命令：跟踪的 fxapk/ + tests/ 必须 exit 0。"""
     result = _run_cli("--tracked", "--path", "fxapk", "--path", "tests")

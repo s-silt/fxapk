@@ -168,6 +168,7 @@ def _build_sdist(dist_dir: Path) -> Path:
 
 
 @pytest.mark.slow
+@pytest.mark.heavy(seconds=45)
 def test_wheel_version_consistent(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """wheel 安装后 importlib.metadata 版本 == fxapk.__version__。
 
@@ -215,6 +216,7 @@ def test_wheel_version_consistent(tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.slow
+@pytest.mark.heavy(seconds=100)
 def test_sdist_version_consistent(tmp_path: Any) -> None:
     """sdist 安装后 pyproject 版本 == importlib.metadata == __version__。
 
@@ -272,6 +274,7 @@ def test_sdist_version_consistent(tmp_path: Any) -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.heavy(seconds=18)
 def test_editable_version_consistent(tmp_path: Any) -> None:
     """pip install -e . 后三者一致：pyproject == importlib.metadata == __version__。
 
