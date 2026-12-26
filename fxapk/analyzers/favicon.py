@@ -33,7 +33,7 @@ from fxapk.core.models import (
     LeadCategory,
 )
 from fxapk.core.registry import BaseAnalyzer
-from fxapk.dynamic.fingerprint import favicon_hash
+from fxapk.network.fingerprints import favicon_hash
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext

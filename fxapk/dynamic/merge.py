@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 import errno
-import json
+import json as json
 import logging
 import math
 import os
@@ -38,11 +38,11 @@ from uuid import uuid4
 from fxapk.dynamic.capture_provenance import (
     capture_scope, scoped_evidence, scoped_event_refs, retain_observations, project_observations, validate_ledger, append_capture_ref, sync_endpoint_refs,
 )
-from fxapk.dynamic.event_origin import RuntimePayload, bind_event, bind_evidence, index_events, preserve_origin
-from fxapk.dynamic.runtime_input import RuntimeReadFailure, input_receipt, read_runtime_input
+from fxapk.dynamic.event_origin import RuntimePayload, bind_event as bind_event, bind_evidence, index_events, preserve_origin
+from fxapk.dynamic.runtime_input import RuntimeReadFailure, input_receipt, read_runtime_input as read_runtime_input
 from fxapk.core.observations import evidence_identity
 from fxapk.core import infra, pipeline
-from fxapk.core.textutil import host_from_url
+from fxapk.core.textutil import host_from_url as host_from_url
 from fxapk.core.coverage_lattice import INPUT_GAP_RANK, STEP_GAP_RANK, StageReceipt
 from fxapk.core.coverage_lattice import join as coverage_join
 from fxapk.core.models import (
@@ -59,6 +59,60 @@ from fxapk.core.models import (
     seal_base_advice,
 )
 from fxapk.dynamic._merge_decrypt import _parse_envelope as _parse_envelope
+from fxapk.dynamic._merge_envelopes import (
+    _load_runtime_messages as _load_runtime_messages,
+    _decrypt_with_candidates as _decrypt_with_candidates,
+    _load_events_field as _load_events_field,
+    _load_crypto_events as _load_crypto_events,
+    _merge_recipe_meta as _merge_recipe_meta,
+    _endpoints_from_plaintext as _endpoints_from_plaintext,
+)
+from fxapk.dynamic._merge_dead_drop import (
+    _DEAD_DROP_SECONDARY_NOTE as _DEAD_DROP_SECONDARY_NOTE,
+    _DEAD_DROP_COMMAND_NOTE as _DEAD_DROP_COMMAND_NOTE,
+    _DEAD_DROP_TIMING_NOTE as _DEAD_DROP_TIMING_NOTE,
+    _new_domains_in_response as _new_domains_in_response,
+    _unique_secondaries as _unique_secondaries,
+    _mark_secondary_c2_leads as _mark_secondary_c2_leads,
+    _note_command_domains as _note_command_domains,
+    _prioritize_secondary_c2 as _prioritize_secondary_c2,
+    _WALK_JSON_STRINGS_MAX_DEPTH as _WALK_JSON_STRINGS_MAX_DEPTH,
+    _walk_json_strings as _walk_json_strings,
+    _host_of_url as _host_of_url,
+)
+from fxapk.dynamic._merge_databases import (
+    _VICTIM_DATA_COMPLIANCE_NOTE as _VICTIM_DATA_COMPLIANCE_NOTE,
+    _VICTIM_DATA_TIMING_NOTE as _VICTIM_DATA_TIMING_NOTE,
+    _VICTIM_DATA_MANUAL_PLAYBOOK as _VICTIM_DATA_MANUAL_PLAYBOOK,
+    _FALLBACK_CARVE_TABLES as _FALLBACK_CARVE_TABLES,
+    _FALLBACK_CARVE_COLUMNS as _FALLBACK_CARVE_COLUMNS,
+    _DB_SYSTEM_TABLES as _DB_SYSTEM_TABLES,
+    _DB_MAX_TABLES as _DB_MAX_TABLES,
+    _DB_MAX_ROWS as _DB_MAX_ROWS,
+    _DB_MAX_VALUES_PER_COL as _DB_MAX_VALUES_PER_COL,
+    _DB_VALUE_MAX as _DB_VALUE_MAX,
+    _DB_PHONE_RE as _DB_PHONE_RE,
+    _is_carve_table as _is_carve_table,
+    _is_carve_column as _is_carve_column,
+    _mask_db_value as _mask_db_value,
+    _path_log_tag as _path_log_tag,
+    _sha256_of_file as _sha256_of_file,
+    _trusted_plain_db_path as _trusted_plain_db_path,
+    _carve_plain_db as _carve_plain_db,
+    _sql_quote_ident as _sql_quote_ident,
+    _carve_table as _carve_table,
+    _add_victim_data_leads as _add_victim_data_leads,
+    _db_where_to_request as _db_where_to_request,
+    _PRIMARY_USER_DB_PATH_RE as _PRIMARY_USER_DB_PATH_RE,
+    _PREFIXED_LOCAL_DB_RE as _PREFIXED_LOCAL_DB_RE,
+    _is_plain_sqlite_event as _is_plain_sqlite_event,
+    _add_db_plain_unpulled_lead as _add_db_plain_unpulled_lead,
+    _add_db_degraded_lead as _add_db_degraded_lead,
+)
+from fxapk.dynamic._merge_ebpf import (
+    _correlate_ebpf_with_pcap as _correlate_ebpf_with_pcap,
+    _carry_ebpf_sticky as _carry_ebpf_sticky,
+)
 
 META_WRITE_OWNER = "dynamic.merge"
 META_WRITE_CATEGORIES = {
@@ -687,55 +741,12 @@ def decrypt_runtime_messages(report: Report, runtime_report_path: str, *,
     return stats
 
 
-def _load_runtime_messages(runtime_report_path: str) -> list[dict[str, Any]]:
-    """读 runtime_report.json 的 messages 数组；缺文件/坏 JSON/无字段 → []（不抛）。
-
-    经 :func:`_read_runtime_payload` 拿解析结果——在 merge_and_rerender 的缓存作用域内，
-    同一路径只读+解析一次（解析失败已由 reader 记 exception，此处不重复记）。
-    """
-    payload = _read_runtime_payload(runtime_report_path)
-    if isinstance(payload, RuntimeReadFailure):
-        return []
-    raw = payload.get("messages") if isinstance(payload, dict) else None
-    if not isinstance(raw, list):
-        return []
-    return [bind_event(payload, "messages", i, m) for i, m in enumerate(raw) if isinstance(m, dict)]
 
 
-def _decrypt_with_candidates(
-    appcrypto: Any, data: str, candidates: list[Any], timestamp: Any
-) -> str | None:
-    """逐个候选配方尝试解密信封，返回首个解出的明文；全失败 → None（不抛）。
-
-    候选按优先级排列（实测合并配方在前、纯静态兜底在后）：实测优先但绝不回归静态——
-    实测配方解不出时自动落到静态配方，避免「实测覆盖把本可成功的静态解密拉成全失败」。
-    """
-    for recipe in candidates:
-        plain = appcrypto.decrypt_envelope(data, recipe, timestamp)
-        if plain is not None:
-            return plain
-    return None
 
 
-def _load_events_field(runtime_report_path: str, field: str) -> list[dict[str, Any]]:
-    """读 runtime_report.json 里某个事件数组字段（crypto_events/jsbridge_events/…）。
-
-    缺文件/坏 JSON/无字段/旧版报告无该字段 → []（向后兼容，不抛）。经
-    :func:`_read_runtime_payload` 共享单次解析——merge 作用域内同路径只读一次（解析失败
-    已由 reader 记 exception，此处不重复记）。
-    """
-    payload = _read_runtime_payload(runtime_report_path)
-    if isinstance(payload, RuntimeReadFailure):
-        return []
-    raw = payload.get(field) if isinstance(payload, dict) else None
-    if not isinstance(raw, list):
-        return []
-    return [bind_event(payload, field, i, e) for i, e in enumerate(raw) if isinstance(e, dict)]
 
 
-def _load_crypto_events(runtime_report_path: str) -> list[dict[str, Any]]:
-    """读 runtime_report.json 的 crypto_events 数组（P0 运行时密钥 hook 产出）。"""
-    return _load_events_field(runtime_report_path, "crypto_events")
 
 
 def merge_runtime_sessions(report: Report, runtime_report_path: str) -> dict[str, int]:
@@ -1210,56 +1221,15 @@ def _confirm_sensitive_api_findings(report: Report, api_hints: list[str], event_
 # 产 VICTIM_DATA Lead（含合规脱敏与 SHA256 留存）。导出失败降级事件（key_only）→ 产带人工
 # 解密 playbook 的 Lead，不崩、不假成功。
 
-# Lead.notes / 日志的合规提示（横切硬要求：含受害人高敏个人信息，按办案合规留存处置）。
-_VICTIM_DATA_COMPLIANCE_NOTE = (
-    "运行时从落地库导出，含受害人/高敏个人信息（IM 账号/手机号/订单/商户号/话术），已脱敏截断；"
-    "原 .plain.db 已算 SHA256 留存（取证完整性）；按办案合规要求留存处置，不得外泄全文。"
-)
 
-# 时序依赖诚实标注（核验坑）：sqlcipher_export 需库已被 app 打开，launch-only 抓不全。
-_VICTIM_DATA_TIMING_NOTE = (
-    "时序提示：落地库导出依赖 app 运行时已打开该库，launch-only 抓不全未触发的库——"
-    "建议配合人工操作（登录/收消息/下单）触发后重抓。"
-)
 
-# 导出失败降级（key_only）时的人工解密 playbook（写进 Lead.notes，不崩、不假成功）。
-_VICTIM_DATA_MANUAL_PLAYBOOK = (
-    "自动导出失败（SQLCipher v3/v4 KDF 不匹配或库未就绪），已降级为仅回传库路径 + 密钥。"
-    "人工解密：sqlcipher <db> 后 PRAGMA key=\"x'<keyhex>'\"（raw key）或 PRAGMA key='<key>'；"
-    "v3 库先 PRAGMA cipher_compatibility = 3; 再 .dump / sqlcipher_export 导明文。"
-)
 
 #: db_carve 启发式规则惰性缓存。
 _DB_CARVE_RULES_CACHE: dict[str, Any] | None = None
 
-#: 兜底表名关键词（rules/db_carve.yaml 不可用时用，保守圈高物证价值表）。
-_FALLBACK_CARVE_TABLES: tuple[str, ...] = (
-    "account", "user", "member", "contact", "friend", "message", "msg", "chat",
-    "conversation", "order", "recharge", "deposit", "withdraw", "pay", "wallet",
-    "bank", "customer",
-)
-#: 兜底列名关键词。
-_FALLBACK_CARVE_COLUMNS: tuple[str, ...] = (
-    "phone", "mobile", "tel", "account", "username", "nickname", "im", "uid",
-    "openid", "wechat", "qq", "telegram", "whatsapp", "email", "idcard", "card",
-    "bank", "mchid", "merchant", "token", "amount", "money", "balance", "content",
-    "remark", "url", "domain", "host",
-)
 
-# 系统/sqlite 自身表（绝不抠，避免噪音）。
-_DB_SYSTEM_TABLES: frozenset[str] = frozenset(
-    {"android_metadata", "sqlite_sequence", "sqlite_master", "room_master_table"}
-)
 
-# 单值/单库抠值上限（保守，宁缺毋滥，避免把每行都当线索刷爆报告）。
-_DB_MAX_TABLES = 40
-_DB_MAX_ROWS = 50
-_DB_MAX_VALUES_PER_COL = 20
-# 抠出的单值脱敏后截断上限（不留全文聊天/话术）。
-_DB_VALUE_MAX = 80
 
-# 手机号打码（与 cryptohook 同口径：前 3 后 4 保留，中间 ****）。
-_DB_PHONE_RE = re.compile(r"(?<!\d)(1\d{2})(\d{4})(\d{4})(?!\d)")
 
 
 def _load_db_carve_rules() -> dict[str, Any]:
@@ -1290,95 +1260,16 @@ def _load_db_carve_rules() -> dict[str, Any]:
     return _DB_CARVE_RULES_CACHE
 
 
-def _is_carve_table(table: str) -> bool:
-    """表名是否命中物证价值关键词（子串、小写）；系统表一律排除。"""
-    if not isinstance(table, str) or not table:
-        return False
-    low = table.strip().lower()
-    if low in _DB_SYSTEM_TABLES or low.startswith("sqlite_"):
-        return False
-    keywords = _load_db_carve_rules()["tables"]
-    return any(tok in low for tok in keywords)
 
 
-def _is_carve_column(column: str) -> bool:
-    """列名是否命中可调证关键词（子串、小写）。"""
-    if not isinstance(column, str) or not column:
-        return False
-    low = column.strip().lower()
-    if low == "id":  # 主键自增 id 无物证价值，显式排除
-        return False
-    keywords = _load_db_carve_rules()["columns"]
-    return any(tok in low for tok in keywords)
 
 
-def _mask_db_value(value: str) -> str:
-    """落地库抠出的值脱敏：手机号中间打码 + 截断（不留全文聊天/话术）。绝不抛。"""
-    try:
-        masked = _DB_PHONE_RE.sub(lambda m: f"{m.group(1)}****{m.group(3)}", value)
-    except Exception:  # noqa: BLE001
-        logger.exception("[merge] db 值脱敏异常")
-        masked = value
-    masked = masked.strip()
-    return masked[:_DB_VALUE_MAX]
 
 
-def _path_log_tag(path: Any) -> str:
-    """路径的单向短哈希：日志里可关联同一文件，又不落盘目录结构/用户名等敏感成分
-    （CodeQL py/clear-text-logging-sensitive-data：设备侧路径属不可信输入）。"""
-    import hashlib
-
-    try:
-        return hashlib.sha256(str(path).encode("utf-8", "replace")).hexdigest()[:12]
-    except Exception:  # noqa: BLE001 — 打标失败不阻断日志
-        return "?"
 
 
-def _sha256_of_file(path: Any) -> str:
-    """算文件 SHA256（取证完整性留存）；失败 → 空串（不抛）。"""
-    import hashlib
-    from pathlib import Path
-
-    try:
-        h = hashlib.sha256()
-        with Path(path).open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        logger.exception("[merge] 计算 .plain.db SHA256 失败：%s", _path_log_tag(path))
-        return ""
 
 
-def _trusted_plain_db_path(plain_path: str, runtime_report_path: str) -> Path | None:
-    r"""``plain_path`` 只允许解析到本 run ``out/dump_db/`` 内的常规文件，否则 None。
-
-    ``plain_path`` 来自设备侧 Frida 事件（不可信）：不设防时 ``\\attacker\share\x``
-    这类 UNC 路径会让分析机向攻击者服务器发起 NTLM 认证（登录哈希外泄），或打开任意
-    本地文件。UNC（``\\``/``//``）、drive-relative（``C:foo``）在触碰文件系统前先拒；
-    随后 ``resolve``（跟随符号链接）要求**直接**位于 runtime_report.json 同级
-    ``dump_db/`` 目录内且为常规文件。
-    """
-    raw = plain_path.strip()
-    if not raw:
-        return None
-    # UNC 与 Windows 设备路径（\\.\ \\?\ 同属 \\ 前缀）在 resolve 前拒掉。
-    if raw.startswith(("\\\\", "//")):
-        return None
-    # drive-relative（C:foo / C:）不是绝对路径，先显式拒掉再交给 is_absolute 复核。
-    if re.match(r"^[A-Za-z]:($|[^/\\])", raw):
-        return None
-    try:
-        candidate = Path(raw)
-        if not candidate.is_absolute():
-            return None
-        dump_db = (Path(runtime_report_path).resolve().parent / "dump_db").resolve()
-        resolved = candidate.resolve()
-        if resolved.parent != dump_db or not resolved.is_file():
-            return None
-        return resolved
-    except (OSError, ValueError):
-        return None
 
 
 def merge_runtime_databases(report: Report, runtime_report_path: str) -> dict[str, int]:
@@ -1487,241 +1378,22 @@ def merge_runtime_databases(report: Report, runtime_report_path: str) -> dict[st
     return stats
 
 
-def _carve_plain_db(plain_path: str) -> list[tuple[str, str, str]]:
-    """用标准库 sqlite3 **只读**打开 .plain.db，按 db_carve 启发式抠 (table, column, value)。
-
-    返回脱敏/截断后的 (table, column, masked_value) 列表（去重、限量）。坏库/缺文件/锁/任何
-    异常 → []（单库失败不影响其它，绝不抛）。
-    """
-    import sqlite3
-    from pathlib import Path
-
-    out: list[tuple[str, str, str]] = []
-    p = Path(plain_path)
-    if not p.exists() or not p.is_file():
-        logger.info("[merge] .plain.db 不存在，跳过：%s", _path_log_tag(plain_path))
-        return out
-    conn: Any = None
-    try:
-        # 只读打开（uri mode=ro），避免误改物证库。
-        conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=2.0)
-        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [str(r[0]) for r in cur.fetchall() if r and r[0]]
-        seen: set[tuple[str, str, str]] = set()
-        tcount = 0
-        for table in tables:
-            if tcount >= _DB_MAX_TABLES:
-                break
-            if not _is_carve_table(table):
-                continue
-            tcount += 1
-            _carve_table(cur, table, out, seen)
-    except sqlite3.DatabaseError:
-        # 非 sqlite / 损坏 / 加密未解 → 单库失败，不影响其它。
-        logger.exception("[merge] sqlite 读取落地库失败（坏库/非 sqlite），跳过：%s", _path_log_tag(plain_path))
-        return out
-    except Exception:  # noqa: BLE001 — 单库任何异常都不应中断整体
-        logger.exception("[merge] 读取落地库异常，跳过：%s", _path_log_tag(plain_path))
-        return out
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                logger.debug("[merge] 关闭 sqlite 连接失败（忽略）", exc_info=True)
-    return out
 
 
-def _sql_quote_ident(name: str) -> str:
-    """SQL 标识符引用：内嵌双引号按 SQL 规则成对转义（表名/列名来自库自身，防注入）。"""
-    return '"' + name.replace('"', '""') + '"'
 
 
-def _carve_table(
-    cur: Any, table: str, out: list[tuple[str, str, str]], seen: set[tuple[str, str, str]]
-) -> None:
-    """抠单表命中关键词的列值（限行/限值、脱敏截断）。单表失败只记日志、不抛。"""
-    import sqlite3
-
-    try:
-        # 表名/列名取自 sqlite_master（库自身，不可信），用 _sql_quote_ident 防御特殊字符。
-        cur.execute(f"PRAGMA table_info({_sql_quote_ident(table)})")
-        cols_info = cur.fetchall()
-        carve_cols = [str(c[1]) for c in cols_info if c and len(c) > 1 and _is_carve_column(str(c[1]))]
-        if not carve_cols:
-            return
-        col_list = ", ".join(_sql_quote_ident(c) for c in carve_cols)
-        cur.execute(f"SELECT {col_list} FROM {_sql_quote_ident(table)} LIMIT {_DB_MAX_ROWS}")
-        rows = cur.fetchall()
-        per_col_count: dict[str, int] = {}
-        for row in rows:
-            for col, raw in zip(carve_cols, row):
-                if raw is None:
-                    continue
-                value = str(raw).strip()
-                if not value:
-                    continue
-                if per_col_count.get(col, 0) >= _DB_MAX_VALUES_PER_COL:
-                    continue
-                masked = _mask_db_value(value)
-                key = (table, col, masked)
-                if key in seen:
-                    continue
-                seen.add(key)
-                per_col_count[col] = per_col_count.get(col, 0) + 1
-                out.append((table, col, masked))
-    except sqlite3.DatabaseError:
-        logger.warning("[merge] 抠表失败（坏表/列），跳过：%s", table, exc_info=True)
-    except Exception:  # noqa: BLE001 — 单表失败不影响其它表
-        logger.exception("[merge] 抠表异常，跳过：%s", table)
 
 
-def _add_victim_data_leads(
-    report: Report,
-    db_path: str,
-    carved: list[tuple[str, str, str]],
-    existing: set[tuple[str, str]],
-) -> int:
-    """把抠出的 (table, column, masked_value) 产成 VICTIM_DATA Lead，去重 append，返回新增数。"""
-    db_name = db_path.rsplit("/", 1)[-1] if db_path else "db"
-    added = 0
-    for table, column, value in carved:
-        lead_value = f"DB:{db_name}/{table}.{column}={value}"
-        key = (LeadCategory.VICTIM_DATA.value, lead_value)
-        if key in existing:
-            append_capture_ref(report, LeadCategory.VICTIM_DATA, lead_value,
-                scoped_evidence(source=_RUNTIME_SOURCE, location=db_path, snippet=f"{table}.{column}={value}"[:200]))
-            continue
-        existing.add(key)
-        report.leads.append(
-            Lead(
-                category=LeadCategory.VICTIM_DATA,
-                value=lead_value,
-                where_to_request=_db_where_to_request(column),
-                confidence=Confidence.HIGH,
-                advice="建议调证",
-                source_refs=[
-                    scoped_evidence(
-                        source=_RUNTIME_SOURCE,
-                        location=db_path,
-                        snippet=f"{table}.{column}={value}"[:200],
-                    )
-                ],
-                notes=f"{_VICTIM_DATA_COMPLIANCE_NOTE} {_VICTIM_DATA_TIMING_NOTE}",
-            )
-        )
-        added += 1
-    return added
 
 
-def _db_where_to_request(column: str) -> str:
-    """按列语义给 where_to_request：手机号→运营商；商户号→支付机构；IM 账号→平台。"""
-    low = column.lower()
-    if any(tok in low for tok in ("phone", "mobile", "tel")):
-        return "凭手机号向运营商调取号主实名/开户信息与通话记录（受害人/上下线身份核实）。"
-    if any(tok in low for tok in ("mchid", "merchant", "mch")):
-        return "凭商户号向第三方支付/收单机构调取商户实名与结算主体（资金归集落点）。"
-    if any(tok in low for tok in ("im", "wechat", "qq", "telegram", "whatsapp", "openid", "uid")):
-        return "凭 IM 账号向对应平台调取账号实名、注册手机/IP 与登录记录（定位对接人/上线）。"
-    if any(tok in low for tok in ("card", "bank")):
-        return "凭卡号向开户银行调取户名/开户行/流水（资金流向）。"
-    return "向落地库归属平台调取该字段对应主体实名与关联信息（受害人/对接人物证）。"
 
 
-#: 主用户普通存储（/data/data 与其别名 /data/user/0）下的应用数据库路径，捕获安全文件名。
-_PRIMARY_USER_DB_PATH_RE = re.compile(
-    r"/data/(?:data|user/0)/[A-Za-z0-9_.]+/databases/([A-Za-z0-9_.\-]+\.db)"
-)
-#: 回拉时为其余用户/设备加密存储加的本地前缀；形似该前缀的同名文件归属不明，不参与裸名回退。
-_PREFIXED_LOCAL_DB_RE = re.compile(r"(?:u|de)\d+_")
 
 
-def _is_plain_sqlite_event(ev: dict[str, Any]) -> bool:
-    """无密钥且来源为 Android 平台 ``SQLiteDatabase``（非 SQLCipher）的明文库打开事件。"""
-    where_low = str(ev.get("where") or "").lower()
-    return (
-        not ev.get("key")
-        and "sqlcipher" not in where_low
-        and "zetetic" not in where_low
-        and "sqlite" in where_low
-    )
 
 
-def _add_db_plain_unpulled_lead(
-    report: Report, db_path: str, existing: set[tuple[str, str]], event: dict[str, Any] | None = None
-) -> int:
-    """平台明文 SQLite 库已观测到打开但未回拉落地文件：产待核 VICTIM_DATA Lead（不冒充加密库）。"""
-    db_name = db_path.rsplit("/", 1)[-1] if db_path else "db"
-    lead_value = f"DB(明文库未回拉):{db_name}"
-    snippet = "平台明文 SQLite 库，未回拉落地文件（无 root/非 debuggable 或路径不可达）"
-    dedup = (LeadCategory.VICTIM_DATA.value, lead_value)
-    if dedup in existing:
-        append_capture_ref(report, LeadCategory.VICTIM_DATA, lead_value,
-            scoped_evidence(source=_RUNTIME_SOURCE, location=db_path, snippet=snippet, runtime_event=event))
-        return 0
-    existing.add(dedup)
-    report.leads.append(
-        Lead(
-            category=LeadCategory.VICTIM_DATA,
-            value=lead_value,
-            where_to_request="回拉该明文库后凭库内 IM 账号/手机号/商户号向对应平台/运营商/支付机构核查。",
-            confidence=Confidence.MEDIUM,
-            advice="待核",
-            source_refs=[
-                scoped_evidence(
-                    source=_RUNTIME_SOURCE,
-                    location=db_path,
-                    snippet=snippet,
-                    runtime_event=event,
-                )
-            ],
-            notes=f"{_VICTIM_DATA_COMPLIANCE_NOTE} {_VICTIM_DATA_TIMING_NOTE}",
-        )
-    )
-    return 1
 
 
-def _add_db_degraded_lead(
-    report: Report, db_path: str, key: str, existing: set[tuple[str, str]], event: dict[str, Any] | None = None
-) -> int:
-    """SQLCipher 导出失败降级（key_only）：产带人工解密 playbook 的 VICTIM_DATA Lead，去重 append。"""
-    db_name = db_path.rsplit("/", 1)[-1] if db_path else "db"
-    lead_value = f"DB(加密未导出):{db_name}"
-    dedup = (LeadCategory.VICTIM_DATA.value, lead_value)
-    export_note = ("未尝试导出（避免干扰应用）" if event and event.get("export_status") == "not_attempted_non_interference"
-                   else "未取得明文导出")
-    if dedup in existing:
-        old_hint = f"（密钥已截断留存：{key}）" if key else ""
-        append_capture_ref(report, LeadCategory.VICTIM_DATA, lead_value,
-            scoped_evidence(source=_RUNTIME_SOURCE, location=db_path,
-                            snippet=f"SQLCipher 加密库，{export_note}{old_hint}"[:200], runtime_event=event))
-        return 0
-    existing.add(dedup)
-    key_hint = f"（密钥已截断留存：{key}）" if key else ""
-    report.leads.append(
-        Lead(
-            category=LeadCategory.VICTIM_DATA,
-            value=lead_value,
-            where_to_request="解密后凭库内 IM 账号/手机号/商户号向对应平台/运营商/支付机构调证。",
-            confidence=Confidence.MEDIUM,
-            advice="待核",
-            source_refs=[
-                scoped_evidence(
-                    source=_RUNTIME_SOURCE,
-                    location=db_path,
-                    snippet=f"SQLCipher 加密库，{export_note}{key_hint}"[:200],
-                    runtime_event=event,
-                )
-            ],
-            notes=(
-                f"{_VICTIM_DATA_MANUAL_PLAYBOOK} {_VICTIM_DATA_COMPLIANCE_NOTE} "
-                f"{_VICTIM_DATA_TIMING_NOTE}"
-            ),
-        )
-    )
-    return 1
 
 
 # ---------------------------------------------------------------------------
@@ -2271,21 +1943,6 @@ def _add_remote_control_finding(
 # ★ 诚实标注（核验坑）：本功能依赖抓包窗口真触发了命令域名的回包（需人工操作 app 登录/拉配置）；
 # launch-only 抓不到登录后接口 → 二级 C2 需配合人工操作触发命令域名回包（写进 Lead.notes）。
 
-# Lead.notes 模板：二级下发关系（标明经回包关系分析浮出、非直连命令域名）。
-_DEAD_DROP_SECONDARY_NOTE = (
-    "二级下发，经回包关系分析浮出，非直连命令域名——由命令域名 {cmd} 的回包 JSON 携带，"
-    "疑似 dead-drop 二级真实 C2（伪装命令域名先合规探测、真后端只在运行时回包出现）。"
-)
-# Lead.notes 模板：命令域名标与二级 C2 的关系。
-_DEAD_DROP_COMMAND_NOTE = (
-    "命令域名（dead-drop 一级）：其回包 JSON 携带了疑似二级真实 C2（{secondaries}）；"
-    "本域名可能仅作伪装/合规探测，真交易后端走二级下发地址。"
-)
-# 诚实标注：launch-only 抓不全（横切硬要求，写进二级 C2 Lead.notes）。
-_DEAD_DROP_TIMING_NOTE = (
-    "时序提示：依赖抓包窗口真触发了命令域名回包，launch-only 抓不全——"
-    "二级 C2 需配合人工操作（登录/拉配置）触发命令域名回包后重抓。"
-)
 
 
 def resolve_dead_drop_c2(report: Report, runtime_report_path: str) -> dict[str, int]:
@@ -2384,172 +2041,16 @@ def resolve_dead_drop_c2(report: Report, runtime_report_path: str) -> dict[str, 
     return stats
 
 
-def _new_domains_in_response(resp_body: str, cmd_host: str) -> list[str]:
-    """从明文响应体抽出与命令域名（请求 host）不同的新域名（http(s) URL host）。去重保序。"""
-    req = (cmd_host or "").strip().lower().rstrip(".")
-    found: list[str] = []
-    seen: set[str] = set()
-    for m in _PLAINTEXT_URL_RE.finditer(resp_body):
-        raw = m.group(0).rstrip(".,;)\"'")
-        host = _host_of_url(raw)
-        if not host:
-            continue
-        host = host.strip().lower().rstrip(".")
-        if not host or host == req or host in seen:
-            continue
-        seen.add(host)
-        found.append(host)
-    return found
 
 
-def _unique_secondaries(relations: dict[str, list[str]]) -> list[str]:
-    """汇总所有命令域名回包里浮出的二级 C2 域名（跨命令域名去重保序）。"""
-    out: list[str] = []
-    seen: set[str] = set()
-    for secs in relations.values():
-        for d in secs:
-            if d not in seen:
-                seen.add(d)
-                out.append(d)
-    return out
 
 
-def _mark_secondary_c2_leads(
-    report: Report, relations: dict[str, list[str]], runtime_seen: set[str]
-) -> int:
-    """给浮出的二级 C2 域名 Lead 标 secondary（notes + 高可信），**不改 advice**。返回标记数。
-
-    每个二级 C2 找到对应 DOMAIN Lead（merge_runtime_endpoints 已产/已有）：追加二级下发 notes
-    + launch-only 诚实标注；若该域名在 dead-drop 端点**并入前**就已是运行时端点（``runtime_seen``
-    快照，真实连过）→ 升 Confidence.HIGH。advice 一律不动（终判归 infra 分级，避免误杀/误升）。
-
-    Args:
-        runtime_seen: **并入前**的运行时端点 value 快照（由调用方在 merge_runtime_endpoints 之前
-            取好传入）。绝不在此就地重算——dead-drop 自身派生端点 source 也 startswith("runtime")，
-            并入后再算会把每个二级 C2 恒判 is_runtime_seen → 恒升 HIGH（时序 bug）。
-    """
-    # 二级 C2 → 携带它的命令域名集合（用于 notes 标关系）。
-    carriers: dict[str, list[str]] = {}
-    for cmd, secs in relations.items():
-        for d in secs:
-            carriers.setdefault(d, [])
-            if cmd and cmd not in carriers[d]:
-                carriers[d].append(cmd)
-
-    existing_keys = {(l.category.value, l.value) for l in report.leads}
-    marked = 0
-    for domain, cmds in carriers.items():
-        lead = next(
-            (l for l in report.leads
-             if l.category == LeadCategory.DOMAIN and l.value == domain),
-            None,
-        )
-        if lead is None:
-            # 二级 C2 已并端点但无 Lead（如它本就已是 runtime 端点，merge_runtime_endpoints
-            # 视其为"已覆盖"而不产 Lead）→ 补一条最小 DOMAIN Lead，advice 走 infra（不强升）。
-            advice, _reason = infra.classify_domain(domain)
-            lead = Lead(
-                category=LeadCategory.DOMAIN,
-                value=domain,
-                confidence=Confidence.MEDIUM,
-                advice=advice,
-                source_refs=[
-                    scoped_evidence(
-                        # 内容推导值 → runtime-derived（不授 observed-contact，见 _RUNTIME_DERIVED_SOURCE）。
-                        source=_RUNTIME_DERIVED_SOURCE,
-                        location="runtime-deaddrop",
-                        snippet=f"回包关系分析浮出二级 C2：{domain}",
-                    )
-                ],
-            )
-            key = (LeadCategory.DOMAIN.value, domain)
-            if key not in existing_keys:
-                existing_keys.add(key)
-                report.leads.append(lead)
-        cmd_label = "、".join(cmds) if cmds else "（未知命令域名）"
-        note = _DEAD_DROP_SECONDARY_NOTE.format(cmd=cmd_label)
-        # 追加二级下发关系 + 诚实标注（保留原 notes，幂等：已标过不重复）。
-        if "二级下发" not in lead.notes:
-            lead.notes = f"{lead.notes}；{note} {_DEAD_DROP_TIMING_NOTE}".lstrip("；")
-        # 二级 C2 在 dead-drop 端点并入前就已被运行时实连（runtime_seen 快照）→ 高可信（不改 advice）。
-        if domain in runtime_seen:
-            lead.confidence = Confidence.HIGH
-        marked += 1
-    return marked
 
 
-def _note_command_domains(report: Report, relations: dict[str, list[str]]) -> int:
-    """命令域名（发起请求那个）保留并在 notes 标与二级 C2 的关系。返回标注的命令域名数。
-
-    命令域名 Lead 若不存在（其端点可能未被并入）→ 产一条最小 DOMAIN Lead（advice 由 infra 判）。
-    **不改 advice 终判**：命令域名 advice 仍由 infra 分级决定。
-    """
-    existing_keys = {(l.category.value, l.value) for l in report.leads}
-    noted = 0
-    for cmd, secs in relations.items():
-        if not cmd or not secs:
-            continue
-        lead = next(
-            (l for l in report.leads
-             if l.category == LeadCategory.DOMAIN and l.value == cmd),
-            None,
-        )
-        if lead is None:
-            # 命令域名没有现成 Lead：补一条最小 DOMAIN Lead（advice 走 infra，不强升）。
-            advice, _reason = infra.classify_domain(cmd)
-            lead = Lead(
-                category=LeadCategory.DOMAIN,
-                value=cmd,
-                confidence=Confidence.MEDIUM,
-                advice=advice,
-                source_refs=[
-                    scoped_evidence(
-                        source=_RUNTIME_SOURCE,
-                        location="runtime-deaddrop",
-                        snippet=f"命令域名（dead-drop 一级）：{cmd}",
-                    )
-                ],
-            )
-            key = (LeadCategory.DOMAIN.value, cmd)
-            if key not in existing_keys:
-                existing_keys.add(key)
-                report.leads.append(lead)
-        note = _DEAD_DROP_COMMAND_NOTE.format(secondaries="、".join(secs))
-        if "命令域名（dead-drop 一级）" not in lead.notes:
-            lead.notes = f"{lead.notes}；{note}".lstrip("；")
-        noted += 1
-    return noted
 
 
-def _prioritize_secondary_c2(report: Report, secondary_domains: list[str]) -> None:
-    """调高二级 C2 排序：把浮出的 secondary C2 Lead 稳定前移到线索清单最前（优先级）。
-
-    稳定排序：secondary C2 之间保持原相对顺序，其余 Lead 亦保持原相对顺序——只把 secondary
-    整体提到前面，不打乱其它线索。dead-drop 只调排序、不改 advice/类别。
-    """
-    sec_set = set(secondary_domains)
-    front = [
-        l for l in report.leads
-        if l.category == LeadCategory.DOMAIN and l.value in sec_set
-    ]
-    rest = [l for l in report.leads if l not in front]
-    report.leads[:] = front + rest
 
 
-def _merge_recipe_meta(
-    static_meta: Any, live_meta: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """把运行时实测配方浅合并到静态配方上（实测非空字段覆盖静态）；都没有 → None。
-
-    语义：实测拿到的字段（权威 key、恒定 iv）覆盖静态推断；实测没把握的字段（如变化的
-    iv 未设 iv_derive）保留静态值——避免无依据地改写静态推断、或把单次 iv 误当 fixed。
-    """
-    base: dict[str, Any] = dict(static_meta) if isinstance(static_meta, dict) else {}
-    if isinstance(live_meta, dict):
-        for key, val in live_meta.items():
-            if val not in (None, ""):
-                base[key] = val
-    return base or None
 
 
 def _recipe_brief(meta: dict[str, Any]) -> str:
@@ -2562,114 +2063,12 @@ def _recipe_brief(meta: dict[str, Any]) -> str:
     )
 
 
-def _endpoints_from_plaintext(plaintext: str, source_url: str) -> list[Endpoint]:
-    """从解密后的明文（合法 JSON 优先）抽端点：http(s) URL / /api 风格路径 / webName 关联域名。
-
-    产 Endpoint(source="runtime-decrypted")。明文非 JSON 时退化为在文本上跑正则。
-    """
-    location = source_url or "runtime-decrypted"
-    found: dict[str, Endpoint] = {}
-
-    def _add(value: str, kind: str, snippet: str) -> None:
-        value = value.strip()
-        if not value or value in found:
-            return
-        found[value] = Endpoint(
-            value=value,
-            kind=kind,
-            evidences=[
-                scoped_evidence(source=_RUNTIME_DECRYPTED_SOURCE, location=location, snippet=snippet[:200])
-            ],
-            is_cleartext=value.lower().startswith("http://"),
-        )
-
-    # 优先把明文当 JSON 递归收集字符串值（精确，能抓到 webName 等）。
-    # ★RecursionError 与 ValueError 同等对待：服务端可下发数千层嵌套 JSON，
-    #   json.loads / 递归遍历都会撞递归上限——逃逸会让整个解密合并阶段被跳过
-    #   （已解出的端点不再合并、runtime_decrypt_stats 不写入）。
-    text_values: list[str] = []
-    web_name = ""
-    try:
-        obj = json.loads(plaintext)
-    except (ValueError, RecursionError):
-        text_values = [plaintext]
-    else:
-        pairs, walk_truncated = _walk_json_strings(obj)
-        for key, val in pairs:
-            text_values.append(val)
-            if key.lower() == "webname" and val:
-                web_name = val
-        if walk_truncated:
-            # ★深度截断的分支可能藏端点：原文并入扫描文本走正则兜底，
-            #   与 json.loads 失败的降级路径行为一致（257~990 层静默丢端点的修复）。
-            text_values.append(plaintext)
-
-    haystack = "\n".join(text_values) if text_values else plaintext
-
-    for m in _PLAINTEXT_URL_RE.finditer(haystack):
-        raw = m.group(0).rstrip(".,;)\"'")
-        _add(raw, "url", raw)
-        host = _host_of_url(raw)
-        if host:
-            _add(host, "domain", raw)
-    for m in _PLAINTEXT_PATH_RE.finditer(haystack):
-        _add(m.group(1), "path", m.group(1))
-
-    if web_name:
-        # webName（冒充对象）本身不是端点，但作为线索片段附在第一个端点证据里更有价值；
-        # 这里仅记日志，端点抽取已覆盖明文里的真实地址。
-        logger.info("[merge] 解密明文含 webName（冒充对象）：%s", web_name)
-
-    return list(found.values())
 
 
-#: ``_walk_json_strings`` 迭代遍历的深度上限（与 cryptohook._walk_strings 同口径）：
-#: 更深分支直接跳过——深到这里的结构对端点抽取无意义，且递归实现会撞
-#: RecursionError 让整个解密合并阶段被跳过。
-_WALK_JSON_STRINGS_MAX_DEPTH = 256
 
 
-def _walk_json_strings(obj: Any, key: str = "") -> tuple[list[tuple[str, str]], bool]:
-    """迭代收集 JSON 里的 (key, str_value) 对（与 cryptohook._walk_strings 同范式）。
-
-    ★不用递归：攻击者可在明文里放几百层嵌套 JSON。显式栈 + 深度上限，子节点
-    逆序入栈以保持与递归版一致的 DFS 产出顺序。
-
-    返回 ``(pairs, truncated)``：``truncated`` 表示有分支因超深度上限被跳过——
-    调用方须把原文并入降级扫描，避免深层端点静默丢失。
-    """
-    out: list[tuple[str, str]] = []
-    truncated = False
-    stack: list[tuple[Any, str, int]] = [(obj, key, 0)]
-    while stack:
-        node, k, depth = stack.pop()
-        if isinstance(node, dict):
-            if depth >= _WALK_JSON_STRINGS_MAX_DEPTH:
-                truncated = True
-                continue
-            for ck, cv in reversed(list(node.items())):
-                stack.append((cv, str(ck), depth + 1))
-        elif isinstance(node, list):
-            if depth >= _WALK_JSON_STRINGS_MAX_DEPTH:
-                truncated = True
-                continue
-            for item in reversed(node):
-                stack.append((item, k, depth + 1))
-        elif isinstance(node, str):
-            out.append((k, node))
-    return out, truncated
 
 
-def _host_of_url(url: str) -> str:
-    """从 URL 取 host（不含端口/路径）。解析失败 → 空串。"""
-    from urllib.parse import urlsplit
-
-    try:
-        netloc = urlsplit(url).netloc
-    except ValueError:
-        return ""
-    host = netloc.split("@")[-1].split(":")[0]
-    return host if "." in host else ""
 
 
 def merge_config_addressing(report: Report, runtime_report_path: str) -> dict[str, int]:
@@ -2745,119 +2144,6 @@ def _validate_ebpf_report_binding(report: Report, provenance: object) -> str | N
     return None
 
 
-def _correlate_ebpf_with_pcap(
-    result: Any,
-    provenance: Any,
-    *,
-    pcap_remotes: Any = None,
-    base_sockets: Any = None,
-) -> dict[str, Any]:
-    """Read-only 5-tuple + UID + window correlation between eBPF events and PCAP/socket tables.
-
-    Never mutates ``base_sockets`` or ``pcap_remotes``.
-    """
-    from fxapk.dynamic.ebpf_ingest import _canon_proto, _is_excluded_non_business_remote
-
-    target_uid = int(provenance.target_uid)
-    skew = max(float(getattr(provenance, "clock_skew_tolerance_s", 2.0)), 2.0)
-
-    # Index eBPF target tuples: (proto, local_port, remote_ip, remote_port) -> list[ts]
-    ebpf_by_tuple: dict[tuple[str, int, str, int], list[float]] = {}
-    competing_tuples: set[tuple[str, int, str, int]] = set()
-    for ev in getattr(result, "accepted_events", ()):
-        proto = _canon_proto(getattr(ev, "proto", None))
-        lport = getattr(ev, "local_port", None)
-        rip = getattr(ev, "remote_ip", None)
-        rport = getattr(ev, "remote_port", None)
-        if proto is None or lport is None or rip is None or rport is None:
-            continue
-        if _is_excluded_non_business_remote(str(rip), int(rport)):
-            continue
-        key = (proto, int(lport), str(rip), int(rport))
-        if getattr(ev, "uid", None) == target_uid:
-            ebpf_by_tuple.setdefault(key, []).append(float(ev.ts))
-        else:
-            competing_tuples.add(key)
-
-    # Read-only inspection of base_sockets (never mutate caller's table).
-    socket_uids_by_tuple: dict[tuple[str, int, str, int], set[int]] = {}
-    raw_entries = getattr(base_sockets, "entries", None)
-    if raw_entries is None and isinstance(base_sockets, (list, tuple)):
-        raw_entries = base_sockets
-    if isinstance(raw_entries, (list, tuple)):
-        for entry in raw_entries:
-            proto = _canon_proto(getattr(entry, "proto", None))
-            lport = getattr(entry, "local_port", None)
-            rip = getattr(entry, "remote_ip", None)
-            rport = getattr(entry, "remote_port", None)
-            uid = getattr(entry, "uid", None)
-            if proto is None or lport is None or rip is None or rport is None or type(uid) is not int:
-                continue
-            socket_uids_by_tuple.setdefault((proto, int(lport), str(rip), int(rport)), set()).add(uid)
-
-    correlated_remotes: set[str] = set()
-    correlated_tuples = 0
-    if isinstance(pcap_remotes, (list, tuple)):
-        for remote in pcap_remotes:
-            if isinstance(remote, Mapping):
-                proto = _canon_proto(str(remote.get("proto") or "tcp").lower())
-                rip = str(remote.get("ip") or remote.get("remote_ip") or "")
-                rport = remote.get("port") if "port" in remote else remote.get("remote_port")
-                conns = remote.get("connections") or remote.get("conns") or []
-            else:
-                proto = _canon_proto(str(getattr(remote, "proto", "tcp") or "tcp").lower())
-                rip = str(getattr(remote, "ip", None) or getattr(remote, "remote_ip", None) or "")
-                rport = getattr(remote, "port", None)
-                if rport is None:
-                    rport = getattr(remote, "remote_port", None)
-                conns = getattr(remote, "connections", None) or getattr(remote, "conns", None) or []
-            if not proto or not rip or type(rport) is not int:
-                continue
-            if _is_excluded_non_business_remote(rip, rport):
-                continue
-            for conn in conns:
-                lport = conn.get("local_port") if isinstance(conn, Mapping) else getattr(conn, "local_port", None)
-                first_ts = conn.get("first_ts") if isinstance(conn, Mapping) else getattr(conn, "first_ts", None)
-                last_ts = conn.get("last_ts") if isinstance(conn, Mapping) else getattr(conn, "last_ts", None)
-                if type(lport) is not int:
-                    continue
-                key = (proto, lport, rip, rport)
-                if key in competing_tuples or key not in ebpf_by_tuple:
-                    continue
-                sock_uids = socket_uids_by_tuple.get(key)
-                if sock_uids is not None and sock_uids != {target_uid}:
-                    continue
-                ts_list = ebpf_by_tuple[key]
-                time_ok = True
-                if isinstance(first_ts, (int, float)) and isinstance(last_ts, (int, float)):
-                    lo = float(first_ts) - skew
-                    hi = float(last_ts) + skew
-                    time_ok = any(lo <= ts <= hi for ts in ts_list)
-                if time_ok:
-                    correlated_tuples += 1
-                    correlated_remotes.add(f"{proto}/{rip}:{rport}")
-    elif base_sockets is not None:
-        for key, sock_uids in socket_uids_by_tuple.items():
-            if key in ebpf_by_tuple and key not in competing_tuples and sock_uids == {target_uid}:
-                correlated_tuples += 1
-                correlated_remotes.add(f"{key[0]}/{key[2]}:{key[3]}")
-
-    matched = sorted(correlated_remotes)[:200]
-    if matched:
-        return {
-            "pcap_ebpf_used": True,
-            "pcap_correlation_status": "correlated",
-            "pcap_correlation_reason": "ebpf_pcap_5tuple_uid_correlated",
-            "pcap_correlated_count": correlated_tuples,
-            "pcap_correlated_remotes": matched,
-        }
-    return {
-        "pcap_ebpf_used": False,
-        "pcap_correlation_status": "no_match",
-        "pcap_correlation_reason": "ebpf_pcap_no_matching_5tuple",
-        "pcap_correlated_count": 0,
-        "pcap_correlated_remotes": [],
-    }
 
 
 _EBPF_STICKY_RANK = {"wrapper": 1, "unknown": 2}
@@ -2879,17 +2165,6 @@ def _prior_ebpf_sticky(report: Report) -> tuple[str, str]:
     )
 
 
-def _carry_ebpf_sticky(receipt: dict[str, Any], prior: tuple[str, str]) -> None:
-    """把上一份回执的粘滞对带入新回执（新回执没有同等或更严的值时写入并置 ``sticky_carried``）。"""
-    prior_which, prior_variant = prior
-    if prior_which:
-        current = str(receipt.get("sticky_capture_apk_identity_which") or "")
-        if _EBPF_STICKY_RANK.get(current, 0) < _EBPF_STICKY_RANK[prior_which]:
-            receipt["sticky_capture_apk_identity_which"] = prior_which
-            receipt["sticky_carried"] = True
-    if prior_variant and receipt.get("sticky_runtime_variant") != prior_variant:
-        receipt["sticky_runtime_variant"] = prior_variant
-        receipt["sticky_carried"] = True
 
 
 def merge_ebpf_events(

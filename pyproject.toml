@@ -107,6 +107,7 @@ ignore = ["E741"]
 include = ["fxapk"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
+strict = ["fxapk/core/hub.py"]
 # 第三方依赖（androguard 等）无类型存根，缺存根不算错。
 reportMissingModuleSource = false
 # ★本地与 CI 看同一个依赖环境：不写这两行时 pyright 回落到 PATH 上的解释器（本机是装了
