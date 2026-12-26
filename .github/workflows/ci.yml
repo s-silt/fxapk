@@ -182,7 +182,7 @@ jobs:
     steps:
       # Microsoft Defender real-time protection scans every file the suite creates on hosted Windows
       # runners; excluding the workspace, temp and tool-cache paths removes that per-file cost without
-      # skipping any test (https://learn.microsoft.com/powershell/module/defender/add-mppreference).
+      # skipping any test (https://learn.microsoft.com/powershell/module/defender/add-mppreference).  leak-scan: allow 官方文档链接
       - name: Exclude workspace and temp from Defender real-time scan (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
