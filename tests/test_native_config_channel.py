@@ -155,3 +155,25 @@ def test_never_raises_on_unreadable_library() -> None:
         _Broken({"lib/arm64-v8a/libgojni.so": _go_lib()})
     )
     assert result.error is None
+    assert result.meta.get("native_config_channel_read_failed") == 1
+
+
+def test_native_config_channel_list_and_oversize_coverage(monkeypatch) -> None:
+    import fxapk.analyzers.native_config_channel as ncc
+
+    class _ListFail(_Ctx):
+        def list_files(self) -> list[str]:
+            raise RuntimeError("list fail")
+
+        def native_libs(self) -> list[str]:
+            raise RuntimeError("native list fail")
+
+    r_list = NativeConfigChannelAnalyzer().analyze(_ListFail({}))  # type: ignore[arg-type]
+    assert r_list.meta.get("native_config_channel_list_failed") is True
+
+    monkeypatch.setattr(ncc, "_MAX_LIB_BYTES", 32)
+    r_over = NativeConfigChannelAnalyzer().analyze(  # type: ignore[arg-type]
+        _Ctx({"lib/arm64-v8a/libhuge.so": b"\x7fELF" + b"\x00" * 128})
+    )
+    assert r_over.meta.get("native_config_channel_oversize_skipped") == 1
+

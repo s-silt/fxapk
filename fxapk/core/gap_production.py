@@ -4,6 +4,7 @@ from typing import Any, Final, Mapping, NoReturn
 
 from fxapk.core import recognition_codec as codec
 from fxapk.core import recognition_contract as rc
+from fxapk.core.visibility import _CLAIM_REQUIREMENTS as _SHARED_CLAIM_REQUIREMENTS
 
 
 GAP_PRODUCTION_VERSION: Final = "gap-prod-v1"
@@ -34,16 +35,8 @@ _VISIBILITY_LEVELS: Final = frozenset(
     }
 )
 
-# 与 visibility._CLAIM_REQUIREMENTS 同源的生产侧副本。
-_CLAIM_REQUIREMENTS: Final[dict[str, tuple[str, ...]]] = {
-    "static_endpoint_exhaustive": ("manifest", "dex", "java", "native", "resource"),
-    "no_contact_harvesting": ("dex",),
-    "no_sms_interception": ("dex",),
-    "no_remote_config": ("dex", "resource"),
-    "config_chain_complete": ("dex", "resource"),
-    "no_hardcoded_credential": ("dex", "java", "native", "resource"),
-    "runtime_contact_observed": ("runtime",),
-}
+# 与 visibility._CLAIM_REQUIREMENTS 保持单一真源引用，消除生产侧副本漂移风险。
+_CLAIM_REQUIREMENTS: Final[dict[str, tuple[str, ...]]] = dict(_SHARED_CLAIM_REQUIREMENTS)
 
 _OBSERVATION_TYPES: Final[dict[str, str]] = {
     "manifest": "manifest_surface",

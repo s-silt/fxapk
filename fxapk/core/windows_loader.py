@@ -74,6 +74,11 @@ _ZIP_UNSAFE_REASONS = frozenset({
     "name_mismatch", "path_traversal", "internal_prefix", "symlink",
     "unsupported_member_type", "duplicate_member",
 })
+#: 仅因体积/总量预算被排除的 ZIP 成员原因。read_failed / member_size_mismatch 等完整性
+#: 异常绝不在此列，隔离回读后也不得冲销其缺口计数。
+_ZIP_BUDGET_NOTE_REASONS = frozenset({
+    "total_budget", "member_too_large", "kept_budget", "lnk_omitted",
+})
 _PACKER_SECTION_PREFIXES = (
     "upx", ".upx", ".aspack", ".adata", ".vmp", "vmp", ".themida", ".enigma",
     ".mpress", ".petite", ".nsp", ".packed", ".fsg", ".pecompact", "pec", ".wwpack", ".y0da",
@@ -152,6 +157,13 @@ _CONTROL_INDEX_KEYS = (
     "zip_excluded_declared",
     "sideload_candidate_count",
     "shortcut_parse_failed",
+)
+#: 隔离回读用的 ZIP 排除成员摘要索引键。它们在基线索引编码完成之后按“装得下才写”追加，
+#: 绝不挤占基线索引原有内容（PE 元数据、成员清单等的取舍与没有这些键时完全一致）。
+_ZIP_READBACK_INDEX_KEYS = (
+    "zip_budget_excluded_count",
+    "zip_budget_excluded_tokens",
+    "zip_other_excluded_tokens",
 )
 _ASAR_SKIP_WARN_PREFIXES = (
     "asar_unsafe_path:",
@@ -269,6 +281,13 @@ def _collect_suspicious_imports(res: pe_static.PeParseResult) -> list[str]:
 
 def _encode_bundle(summary: dict[str, Any]) -> bytes:
     body = dict(summary)
+    readback: dict[str, Any] = {}
+    for rkey in _ZIP_READBACK_INDEX_KEYS:
+        raw_extra = body.pop(rkey, None)
+        if isinstance(raw_extra, list):
+            readback[rkey] = [s for s in cast("list[Any]", raw_extra) if isinstance(s, str)]
+        elif type(raw_extra) is int and raw_extra > 0:
+            readback[rkey] = raw_extra
     control: dict[str, Any] = {}
     for ckey in _CONTROL_INDEX_KEYS:
         raw_val = body.pop(ckey, None)
@@ -334,6 +353,20 @@ def _encode_bundle(summary: dict[str, Any]) -> bytes:
                 "omitted": "bundle_json_cap",
                 "omitted_keys": ["*"],
             })
+    if readback:
+        base = cast("dict[str, Any]", json.loads(data.decode("utf-8")))
+        base_excluded = base.get("zip_excluded_count")
+        # 摘要索引只在基线索引仍带排除计数时追加（冲销以该计数为前提）：先连同成员名清单一起写；
+        # 装不下时用摘要取代清单（摘要覆盖全部已声明的排除成员，清单只是其截断子集）；再装不下就不写。
+        if type(base_excluded) is int and base_excluded > 0:
+            for drop_names in (False, True):
+                candidate = dict(base)
+                if drop_names:
+                    candidate.pop("zip_excluded_declared", None)
+                candidate.update(readback)
+                encoded = dump(candidate)
+                if len(encoded) <= MAX_BUNDLE_JSON_BYTES:
+                    return encoded
     return data
 
 
@@ -826,6 +859,11 @@ def _is_text_win(rel: str) -> bool:
     low = rel.replace("\\", "/").lower()
     base = low.rsplit("/", 1)[-1]
     return base == ".env" or base.startswith(".env.") or low.endswith(_WIN_TEXT_SUFFIXES)
+
+
+def zip_member_token(rel: str) -> str:
+    """ZIP 成员名的定长摘要，供排除成员摘要索引使用（索引不存成员名，条数受 MAX_ZIP_MEMBERS 约束）。"""
+    return hashlib.sha256(rel.encode("utf-8", "replace")).hexdigest()[:32]
 
 
 def _reconcile_asar_unpacked(
@@ -1483,6 +1521,21 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                 )
                 if zip_excl_decl:
                     out.summary["zip_excluded_declared"] = zip_excl_decl[:4096]
+                    # 完整摘要索引（不截断，每成员一个定长摘要，条数受 MAX_ZIP_MEMBERS 约束）：预算排除成员
+                    # 可在隔离回读后冲销缺口；其余（完整性异常等）成员只用于去重，绝不冲销。
+                    zip_budget_tokens = sorted(
+                        zip_member_token(k) for k in zip_excl_decl
+                        if bundle.notes.get(k) in _ZIP_BUDGET_NOTE_REASONS
+                    )
+                    if zip_budget_tokens:
+                        out.summary["zip_budget_excluded_count"] = len(zip_budget_tokens)
+                        out.summary["zip_budget_excluded_tokens"] = zip_budget_tokens
+                        zip_other_tokens = sorted(
+                            zip_member_token(k) for k in zip_excl_decl
+                            if bundle.notes.get(k) not in _ZIP_BUDGET_NOTE_REASONS
+                        )
+                        if zip_other_tokens:
+                            out.summary["zip_other_excluded_tokens"] = zip_other_tokens
         except ApkParseError:
             raise
         except ios_loader._ZIP_ERRORS as exc:

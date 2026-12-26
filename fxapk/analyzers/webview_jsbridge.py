@@ -31,10 +31,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fxapk.analyzers._common import PREFIX_READ_HARD_CAP_BYTES
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import collect_dex_strings as _collect_dex_strings
-from fxapk.analyzers._common import collect_file_paths as _collect_file_paths
 from fxapk.analyzers._common import parse_severity as _severity_from
+from fxapk.analyzers._common import read_member_bounded
 from fxapk.analyzers._common import str_or_empty as _str_or_empty
 from fxapk.analyzers._common import truncate as _truncate
 from fxapk.core.models import (
@@ -56,11 +57,11 @@ logger = logging.getLogger(__name__)
 _RULES_NAME = "webview_jsbridge"
 _MAX_DEX_STRINGS = 1_000_000
 
-# 资源扫描上限：避免极端样本读太多/太大文件。
+# 资源扫描上限：避免极端样本读太多/太大文件（4MB 前缀扫描阈值 + 64MB 有界解压硬顶防膨胀炸弹）。
 _MAX_RESOURCE_FILES = 500
 _MAX_RESOURCE_BYTES = 4 * 1024 * 1024
-# 全部资源累计读入预算（字节）：达此停止读剩余文件。单文件上限 4MB×500 文件≈2GB 无累计封顶会 OOM，
-# 补累计预算对齐 backend_credential/wallet_secret 的 _MAX_TOTAL_RESOURCE_BYTES 范式。
+_MAX_DECODE_RESOURCE_BYTES = PREFIX_READ_HARD_CAP_BYTES
+# 全部资源累计读入预算（字节）：达此停止读剩余文件。
 _MAX_TOTAL_RESOURCE_BYTES = 64 * 1024 * 1024
 _RESOURCE_SUFFIXES = (".js", ".html", ".htm")
 _SNIPPET_MAX = 200
@@ -99,10 +100,12 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
         'webview_signals': 'signal',
         # H5 资源面覆盖缺口：桥接调用常散布在整份 bundle 里，被截断/丢弃的部分有没有桥接
         # 本次分析并不知道——空信号必须能区分「确实没有 JSBridge」与「没扫全」。
-        'webview_jsbridge_files_truncated': 'coverage',
-        'webview_jsbridge_read_failed': 'coverage',
-        'webview_jsbridge_content_truncated': 'coverage',
         'webview_jsbridge_budget_exhausted': 'coverage',
+        'webview_jsbridge_content_truncated': 'coverage',
+        'webview_jsbridge_files_truncated': 'coverage',
+        'webview_jsbridge_list_failed': 'coverage',
+        'webview_jsbridge_oversize_skipped': 'coverage',
+        'webview_jsbridge_read_failed': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
     # 待定：明细可能只是留档，也可能应直接驱动 Finding；先按信号报警。
@@ -130,10 +133,14 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
             self._collect_resource_texts(ctx, resource_coverage) if need_resources else []
         )
         # 覆盖缺口落 meta：键名写字面量，meta_scan 契约要求写入静态可核。
+        if resource_coverage.get("list_failed"):
+            result.meta["webview_jsbridge_list_failed"] = True
         if resource_coverage.get("files_truncated"):
             result.meta["webview_jsbridge_files_truncated"] = resource_coverage["files_truncated"]
         if resource_coverage.get("read_failed"):
             result.meta["webview_jsbridge_read_failed"] = resource_coverage["read_failed"]
+        if resource_coverage.get("oversize_skipped"):
+            result.meta["webview_jsbridge_oversize_skipped"] = resource_coverage["oversize_skipped"]
         if resource_coverage.get("content_truncated"):
             result.meta["webview_jsbridge_content_truncated"] = resource_coverage["content_truncated"]
         if resource_coverage.get("budget_exhausted"):
@@ -175,29 +182,40 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
         本次分析根本不知道——空结果与「确实没有 JSBridge」必须能区分。
         """
         out: list[tuple[str, str]] = []
-        paths = [p for p in _collect_file_paths(ctx, self.name) if _is_h5_resource(p)]
         cov = coverage if coverage is not None else {}
-        # ★文件数上限是个**静默切片**：超过 500 个 H5 资源时，多出来的连循环都进不去、
-        #   既无日志也无痕迹。这是本文件最隐蔽的一处覆盖缺口。
+        try:
+            raw_paths = list(ctx.list_files())
+        except Exception:  # noqa: BLE001 — list_files 失败不应阻断 DEX 侧信号
+            cov["list_failed"] = 1
+            logger.exception("[%s] 获取文件列表失败", self.name)
+            raw_paths = []
+        paths = [p for p in raw_paths if isinstance(p, str) and _is_h5_resource(p)]
         if len(paths) > _MAX_RESOURCE_FILES:
             cov["files_truncated"] = len(paths) - _MAX_RESOURCE_FILES
         total_bytes = 0
         for path in paths[:_MAX_RESOURCE_FILES]:
-            # ★累计预算：达上限即停止读剩余资源（防 500×4MB≈2GB 累计撑爆内存）。
             if total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
                 cov["budget_exhausted"] = 1
                 logger.info("[%s] 累计读入达上限 %d 字节，跳过剩余资源", self.name, _MAX_TOTAL_RESOURCE_BYTES)
                 break
-            try:
-                raw = ctx.read_file(path)
-            except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
-                cov["read_failed"] = cov.get("read_failed", 0) + 1
-                logger.exception("[%s] 读取资源失败，跳过：%s", self.name, path)
+            raw, gap, consumed = read_member_bounded(
+                ctx, self.name, path, max_bytes=_MAX_DECODE_RESOURCE_BYTES
+            )
+            if gap is not None:
+                total_bytes += min(consumed, _MAX_RESOURCE_BYTES)
+            if gap == "oversize_skipped":
+                cov["oversize_skipped"] = cov.get("oversize_skipped", 0) + 1
                 continue
-            if not isinstance(raw, (bytes, bytearray)) or not raw:
+            if gap == "budget_exhausted":
+                cov["budget_exhausted"] = 1
+                break
+            if gap == "read_failed":
+                cov["read_failed"] = cov.get("read_failed", 0) + 1
+                continue
+            if not raw:
                 continue
             if len(raw) > _MAX_RESOURCE_BYTES:
-                # 截断前段继续扫（不是整个跳过）→ 记 content_truncated 而非 oversize_skipped。
+                # 4MB~64MB 截断前段继续扫 → 记 content_truncated；>64MB 已在解压前记 oversize_skipped。
                 cov["content_truncated"] = cov.get("content_truncated", 0) + 1
                 logger.debug(
                     "[%s] 资源超 %d 字节，截断前段扫描（尾部桥接调用可能漏）：%s",
@@ -206,10 +224,11 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
                     path,
                 )
                 raw = bytes(raw[:_MAX_RESOURCE_BYTES])
-            total_bytes += len(raw)  # 累计已读（截断后）字节，供上方预算判断
+            total_bytes += len(raw)
             try:
                 out.append((path, bytes(raw).decode("utf-8", errors="ignore")))
             except Exception:  # noqa: BLE001 — errors=ignore 几乎不抛，仅防御
+                cov["read_failed"] = cov.get("read_failed", 0) + 1
                 logger.exception("[%s] 资源解码失败，跳过：%s", self.name, path)
         return out
 

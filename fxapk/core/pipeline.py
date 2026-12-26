@@ -339,10 +339,18 @@ def _init_pipeline_state(ctx: "AnalysisContext", config: AnalysisConfig) -> _Pip
     )
 
 
+#: 非 Android 证据来源回查的子串扫描预算：单个分析器结果内允许的采样记录比对次数，相当于对
+#: 2 万条采样记录做 2,000 次全量扫描。精确匹配不占预算；用尽后其余证据按兜底来源标注。
+_NON_ANDROID_LOOKUP_SCAN_BUDGET = 40_000_000
+
+
 def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> None:
     """Rewrite generic ``source='dex'`` labels emitted by shared analyzers on iOS/Windows."""
     from fxapk.analyzers._common import record_evidence_source
 
+    scan_budget = _NON_ANDROID_LOOKUP_SCAN_BUDGET
+    scan_budget_exhausted = False
+    scan_cache: dict[str, tuple[str, str] | None] = {}
     index_built = False
     fallback_src = "native"
     fallback_loc = "binary_strings"
@@ -385,6 +393,7 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             fallback_loc = "unresolved_static_strings"
 
     def _lookup(text: str) -> tuple[str, str] | None:
+        nonlocal scan_budget, scan_budget_exhausted
         cleaned = text.strip()
         if not cleaned:
             return None
@@ -392,17 +401,22 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             return exact_map[cleaned]
         if len(cleaned) < 8:
             return None
-        matched_src: str | None = None
-        matched_loc: str | None = None
+        if cleaned in scan_cache:
+            return scan_cache[cleaned]
+        if scan_budget < len(sample_records):
+            scan_budget_exhausted = True
+            return None
+        scan_budget -= len(sample_records)
+        matched: tuple[str, str] | None = None
         for val, r_src, r_loc in sample_records:
             if cleaned in val:
-                if matched_src is None:
-                    matched_src, matched_loc = r_src, r_loc
-                elif matched_src != r_src:
-                    return None
-        if matched_src is not None and matched_loc is not None:
-            return matched_src, matched_loc
-        return None
+                if matched is None:
+                    matched = (r_src, r_loc)
+                elif matched[0] != r_src:
+                    matched = None
+                    break
+        scan_cache[cleaned] = matched
+        return matched
 
     def _fix(ev: Any) -> None:
         if getattr(ev, "source", None) != "dex":
@@ -438,6 +452,12 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
     for finding in result.findings:
         for ev in finding.evidences:
             _fix(ev)
+    if scan_budget_exhausted:
+        logger.warning(
+            "非 Android 证据来源回查达到上限（%d 次记录比对），其余证据按兜底来源标注：%s",
+            _NON_ANDROID_LOOKUP_SCAN_BUDGET,
+            getattr(result, "analyzer", ""),
+        )
 
 
 def _merge_file_read_gaps(meta: dict, raw_gaps: object) -> None:
@@ -762,9 +782,15 @@ def _stage_remote_config_fetch(state: _PipelineState) -> None:
             "远程配置候选 %d 个超过单轮抓取上限 %d，剩余 %d 个本轮不下载",
             len(candidates), _MAX_REMOTE_CONFIG_FETCHES, skipped_fetch,
         )
+    else:
+        meta.pop("remote_config_fetch_capped", None)
     new_endpoints: list[Endpoint] = []
     artifacts = [_fetch_decode_one(getattr(lead, "value", ""), recipe, new_endpoints, archive_dir)
                  for lead in fetchable]
+    if skipped_fetch:
+        for art in artifacts:
+            existing_gaps = [g for g in (art.get("gaps") or []) if isinstance(g, str)]
+            art["gaps"] = sorted({*existing_gaps, "budget_exhausted"})
     meta["remote_config_artifacts"] = artifacts
     meta["remote_config_fetched"] = sum(1 for a in artifacts if a.get("decoded"))
     meta["remote_config_archived"] = sum(1 for a in artifacts if a.get("stored_path"))
@@ -1326,6 +1352,13 @@ def _stage_network_attribution(state: _PipelineState) -> None:
         state.meta["network_attribution"] = blob
 
 
+def _control_chain_extra_gaps(meta: dict) -> tuple[str, ...]:
+    capped = meta.get("remote_config_fetch_capped")
+    if isinstance(capped, int) and not isinstance(capped, bool) and capped > 0:
+        return ("budget_exhausted",)
+    return ()
+
+
 def _stage_control_chain(state: _PipelineState) -> None:
     """附加视图：把 config-chain 各段拼成**单一控制链对象**写 meta["control_chains"]——远程配置对象 →
     加密配方 → 解码 → 后端域名/IP + 五层归因（→ IDC）。纯从报告已有数据（remote_config_artifacts +
@@ -1356,6 +1389,7 @@ def _stage_control_chain(state: _PipelineState) -> None:
         state.meta.get("remote_config_artifacts"),
         state.meta.get("crypto_recipe"),
         state.endpoints,
+        extra_gaps=_control_chain_extra_gaps(state.meta),
     )
     if chains:
         state.meta["control_chains"] = chains
@@ -1628,7 +1662,12 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
     if "control_chains" in meta:
         artifacts = meta.get("remote_config_artifacts")
         if isinstance(artifacts, list) and artifacts:
-            chains = build_control_chains(artifacts, meta.get("crypto_recipe"), report.endpoints)
+            chains = build_control_chains(
+                artifacts,
+                meta.get("crypto_recipe"),
+                report.endpoints,
+                extra_gaps=_control_chain_extra_gaps(meta),
+            )
             if chains:
                 meta["control_chains"] = chains
             else:

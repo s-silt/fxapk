@@ -587,3 +587,154 @@ def test_deferred_marking_is_idempotent(drop_http: _CountingHttp) -> None:
     enrich_selected_targets([endpoint], discover_enrichers(), include_case_close=False)
 
     assert endpoint.enrichment["source_status"]["ripestat_bgp"] == first
+
+
+# --------------------------------------------------------------------------- #
+# 结案路径：解析 IP 成批并发富化
+# --------------------------------------------------------------------------- #
+def _domain_with_resolved_ips(ips: list[str]) -> Endpoint:
+    domain = Endpoint(value="batch.example", kind="domain", is_suspicious=True)
+    domain.enrichment["dns"] = {"ips": list(ips)}
+    domain.enrichment["source_status"] = {"dns": {"status": "hit"}}
+    return domain
+
+
+def _resolved_ip_probe(name: str, on_enrich: Any = None) -> Any:
+    import threading
+
+    from fxapk.core.models import EnrichmentResult
+    from fxapk.core.registry import BaseEnricher
+
+    class _Probe(BaseEnricher):
+        applies_to = ["ip"]
+
+        def __init__(self) -> None:
+            self.name = name
+            self.calls: list[str] = []
+            self._lock = threading.Lock()
+
+        def enrich(self, ep: Endpoint) -> EnrichmentResult:
+            with self._lock:
+                self.calls.append(ep.value)
+            if on_enrich is not None:
+                on_enrich(ep)
+            return EnrichmentResult(provider=self.name, ok=True, data={"probed": ep.value})
+
+    return _Probe()
+
+
+@pytest.mark.parametrize("with_budget", [False, True], ids=["no_budget", "ample_budget"])
+def test_resolved_ips_are_enriched_as_one_concurrent_batch(
+    monkeypatch: pytest.MonkeyPatch, with_budget: bool
+) -> None:
+    """★同一域名的解析 IP 成批并发富化：全部地址同时在途才放行，逐个串行会卡在栅栏上。
+
+    运行预算容得下全部计划调用时同样并发，且每个地址只富化一次（重复与等价写法不重复调用）。
+    """
+    import threading
+
+    from fxapk.core.closure import ClosureConfig
+    from fxapk.core.closure import sources as closure_sources
+    from fxapk.core.closure.sources import _enrich_resolved_ips
+    from fxapk.core.enrichment_budget import EnrichmentBudget
+
+    monkeypatch.setattr(closure_sources, "_normalized_public_ip", lambda value: str(value).strip())
+    ips = [f"198.51.100.{index}" for index in range(10, 16)]
+    barrier = threading.Barrier(len(ips), timeout=5)
+    probe = _resolved_ip_probe("probe_batch", lambda _ep: barrier.wait())
+    budget = EnrichmentBudget(total=len(ips)) if with_budget else None
+    config = ClosureConfig(online=True, max_source_calls=len(ips) if with_budget else None)
+    domain = _domain_with_resolved_ips([*reversed(ips), ips[0], f" {ips[1]} "])
+
+    _enrich_resolved_ips(domain, [probe], config, budget=budget)
+
+    assert sorted(probe.calls) == ips
+    resolved = domain.enrichment["resolved_ip_enrichment"]
+    assert list(resolved) == ips
+    for ip in ips:
+        assert resolved[ip]["probe_batch"]["probed"] == ip
+        assert resolved[ip]["source_status"]["probe_batch"]["status"] == "hit"
+    if budget is not None:
+        assert budget.snapshot()["admitted"] == len(ips)
+
+
+def test_resolved_ip_batch_keeps_sorted_admission_when_run_budget_is_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★运行预算容不下全部计划调用时逐地址顺序准入：被预算挡下的总是排在后面的地址。
+
+    第一个地址的富化故意放慢——并发执行时预算会先被其它地址用掉，结果随之改变。
+    """
+    import time
+
+    from fxapk.core.closure import ClosureConfig
+    from fxapk.core.closure import sources as closure_sources
+    from fxapk.core.closure.sources import _enrich_resolved_ips
+    from fxapk.core.enrichment_budget import EnrichmentBudget
+
+    monkeypatch.setattr(closure_sources, "_normalized_public_ip", lambda value: str(value).strip())
+    ips = [f"198.51.100.{index}" for index in range(20, 25)]
+
+    def _slow_first(ep: Endpoint) -> None:
+        if ep.value == ips[0]:
+            time.sleep(0.3)
+
+    first, second = _resolved_ip_probe("probe_a", _slow_first), _resolved_ip_probe("probe_b")
+    budget = EnrichmentBudget(total=5)
+    domain = _domain_with_resolved_ips(list(reversed(ips)))
+
+    _enrich_resolved_ips(
+        domain, [first, second], ClosureConfig(online=True, max_source_calls=5), budget=budget
+    )
+
+    assert first.calls == ips[:3]
+    assert second.calls == ips[:2]
+    exhausted = {"status": "skipped", "reason": "run_source_budget_exhausted"}
+    resolved = domain.enrichment["resolved_ip_enrichment"]
+    assert resolved[ips[2]]["source_status"]["probe_b"] == exhausted
+    for ip in ips[3:]:
+        assert resolved[ip]["source_status"]["probe_a"] == exhausted
+        assert resolved[ip]["source_status"]["probe_b"] == exhausted
+    assert budget.snapshot()["admitted"] == 5
+
+
+def test_resolved_ip_batch_never_reruns_terminal_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """★成批不等于对每个地址跑全部富化源：已有终态结果的源在该地址上不重跑、原结果保留。"""
+    from fxapk.core.closure import ClosureConfig
+    from fxapk.core.closure import sources as closure_sources
+    from fxapk.core.closure.sources import _enrich_resolved_ips
+
+    monkeypatch.setattr(closure_sources, "_normalized_public_ip", lambda value: str(value).strip())
+    ips = ["198.51.100.30", "198.51.100.31", "198.51.100.32"]
+    first, second = _resolved_ip_probe("probe_a"), _resolved_ip_probe("probe_b")
+    domain = _domain_with_resolved_ips(ips)
+    domain.enrichment["resolved_ip_enrichment"] = {
+        ips[1]: {"probe_a": {"probed": "cached"}, "source_status": {"probe_a": {"status": "hit"}}},
+    }
+
+    _enrich_resolved_ips(domain, [first, second], ClosureConfig(online=True))
+
+    assert sorted(first.calls) == [ips[0], ips[2]]
+    assert sorted(second.calls) == ips
+    resolved = domain.enrichment["resolved_ip_enrichment"]
+    assert resolved[ips[1]]["probe_a"] == {"probed": "cached"}
+    assert resolved[ips[1]]["probe_b"]["probed"] == ips[1]
+    assert resolved[ips[0]]["probe_a"]["probed"] == ips[0]
+
+
+def test_run_budget_coverage_counts_total_and_provider_limits() -> None:
+    """★并发与否的判据：运行预算（总量与单源上限）必须容得下全部计划调用，已用掉的额度要扣除。"""
+    from fxapk.core.closure.sources import _run_budget_covers
+    from fxapk.core.enrichment_budget import EnrichmentBudget
+
+    assert _run_budget_covers(None, {"probe_a": 99}) is True
+    total = EnrichmentBudget(total=3)
+    assert _run_budget_covers(total, {"probe_a": 2, "probe_b": 1}) is True
+    assert _run_budget_covers(total, {"probe_a": 2, "probe_b": 2}) is False
+    assert total.admit("probe_a") is True
+    assert _run_budget_covers(total, {"probe_a": 2, "probe_b": 1}) is False
+    per_provider = EnrichmentBudget(providers={"probe_a": 2})
+    assert _run_budget_covers(per_provider, {"probe_a": 2, "probe_b": 50}) is True
+    assert _run_budget_covers(per_provider, {"probe_a": 3}) is False
+    assert per_provider.admit("probe_a") is True
+    assert _run_budget_covers(per_provider, {"probe_a": 2}) is False

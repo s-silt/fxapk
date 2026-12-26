@@ -76,3 +76,33 @@ def test_assess_markers_pure_function():
     assert hits["sdk"] == ["httpdns.aliyuncs.com"]
     assert hits["resolver"] == ["doh.pub"]
     assert assess_markers("") == {"protocol": [], "sdk": [], "resolver": []}
+
+
+def test_dns_bypass_and_native_obfuscation_record_native_coverage_gaps(monkeypatch):
+    """A39：dns_bypass 与 native_obfuscation 在 .so 超单库上限或累计预算时必须写入对应覆盖度 meta 键。"""
+    import fxapk.analyzers.dns_bypass as db_mod
+    import fxapk.analyzers.native_obfuscation as no_mod
+    from fxapk.analyzers.native_obfuscation import NativeObfuscationAnalyzer
+
+    monkeypatch.setattr(db_mod, "_MAX_SO_BYTES", 32)
+    monkeypatch.setattr(no_mod, "_MAX_LIB_BYTES", 32)
+    ctx = FakeContext(
+        files={
+            "lib/arm64-v8a/liboversize.so": b"\x7fELF" + (b"A" * 64),
+        }
+    )
+    db_res = DnsBypassAnalyzer().analyze(ctx)
+    no_res = NativeObfuscationAnalyzer().analyze(ctx)
+    assert db_res.meta.get("dns_bypass_oversize_skipped") == 1
+    assert no_res.meta.get("native_obfuscation_oversize_skipped") == 1
+
+def test_dns_bypass_scans_all_native_libs_without_count_cap():
+    """A39：不设 .so 数量上限，排序后最后一个库里的协议标记也须命中，且不出现 files_truncated。"""
+    from fxapk.analyzers.dns_bypass import _PROTOCOL_MARKERS
+
+    marker = _PROTOCOL_MARKERS[0]
+    files = {f"lib/arm64-v8a/lib{i:03d}.so": b"\x7fELF" + b"\x00" * 16 for i in range(130)}
+    files["lib/arm64-v8a/lib129.so"] = b"\x7fELF\x00" + marker.encode() + b"\x00"
+    result = _analyze(files=files)
+    assert result.meta["dns_bypass"]["protocol"] == [marker]
+    assert "dns_bypass_files_truncated" not in result.meta
