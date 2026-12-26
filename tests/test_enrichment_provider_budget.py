@@ -132,3 +132,107 @@ def test_provider_allocation_is_stable_and_round_robins_sources():
     assert allocations[0] == allocations[1]
     assert "independent.example.test" in allocations[0]
     assert len(allocations[0]) == 2
+
+
+@pytest.mark.parametrize(
+    ("data", "error", "expected_status"),
+    [
+        ({"_source_status": "no_record"}, None, "no_record"),
+        ({"_source_status": "disabled"}, None, "disabled"),
+        ({"_source_status": "skipped"}, None, "skipped"),
+        ({}, "no_record", "no_record"),
+        ({}, None, "failed"),
+        ({"value": "stale"}, "boom", "failed"),
+    ],
+)
+def test_non_hit_source_status_not_flipped_to_failed_when_not_ok(
+    data: dict[str, object], error: str | None, expected_status: str
+) -> None:
+    class _FixedSource(BaseEnricher):
+        name = "dns_like"
+        applies_to = ["domain"]
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            return EnrichmentResult(provider=self.name, ok=False, data=dict(data), error=error or "")
+
+    ep = Endpoint(kind="domain", value="absent.example.test")
+    enrich_selected_targets([ep], [_FixedSource()], include_case_close=True)
+    assert ep.enrichment["source_status"]["dns_like"]["status"] == expected_status
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_provider_budget_exhausted_retires_stale_top_level_payload(close: bool) -> None:
+    from fxapk.core.enrichment import mark_enrichment_unexecuted
+
+    source = SyntheticSource()
+    ep = Endpoint(
+        kind="domain",
+        value="cached.example.test",
+        enrichment={
+            source.name: {"value": "stale"},
+            "source_status": {source.name: {"status": "hit"}},
+        },
+    )
+    enrich_selected_targets([ep], [source], include_case_close=close, provider_limits={source.name: 0})
+    assert source.name not in ep.enrichment
+    assert ep.enrichment["source_status"][source.name] == {
+        "status": "skipped",
+        "reason": "provider_budget_exhausted",
+    }
+    assert any(
+        item.get("provider") == source.name
+        and item.get("invalidated_because") == "provider_budget_exhausted"
+        for item in ep.enrichment.get("enrichment_history", [])
+    )
+
+    ep2 = Endpoint(
+        kind="domain",
+        value="unmarked.example.test",
+        enrichment={source.name: {"value": "stale2"}},
+    )
+    mark_enrichment_unexecuted([ep2], [source], status="skipped", reason="provider_budget_exhausted")
+    assert source.name not in ep2.enrichment
+    assert ep2.enrichment["source_status"][source.name]["reason"] == "provider_budget_exhausted"
+
+
+def test_configured_helpers_agree_on_product_check_and_credential_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core.batch_enrich import _is_configured
+    from fxapk.core.closure.sources import _source_is_configured
+    from fxapk.core.enrichment import _provider_configured, provider_is_configured
+
+    class _Slotted(BaseEnricher):
+        name = "quake"
+        applies_to = ["ip"]
+        required_env = ("FXAPK_QUAKE_KEY", "FXAPK_QUAKE_KEY2")
+        requires_product_check = False
+        explicitly_selected = False
+        credential_slot = 2
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            return EnrichmentResult(provider=self.name, ok=True, data={})
+
+    monkeypatch.setenv("FXAPK_QUAKE_KEY", "SYNTHETIC_1")
+    monkeypatch.delenv("FXAPK_QUAKE_KEY2", raising=False)
+    adapter = _Slotted()
+    for fn in (provider_is_configured, _provider_configured, _source_is_configured):
+        assert fn(adapter) is False
+    assert _is_configured(adapter, {"FXAPK_QUAKE_KEY": "SYNTHETIC_1"}) is False
+
+    monkeypatch.setenv("FXAPK_QUAKE_KEY2", "SYNTHETIC_2")
+    for fn in (provider_is_configured, _provider_configured, _source_is_configured):
+        assert fn(adapter) is True
+    assert _is_configured(adapter, {"FXAPK_QUAKE_KEY2": "SYNTHETIC_2"}) is True
+
+    for bad_slot in (-1, 3, True, False, "2", 1.5, None):
+        adapter.credential_slot = bad_slot  # type: ignore[assignment]
+        assert provider_is_configured(adapter) is False
+    adapter.credential_slot = 0  # 0 = 首个已配置（对齐 commands/enrich.py:198）
+    assert provider_is_configured(adapter) is True
+    adapter.requires_product_check = True
+    for fn in (provider_is_configured, _provider_configured, _source_is_configured):
+        assert fn(adapter) is False
+    adapter.explicitly_selected = True
+    for fn in (provider_is_configured, _provider_configured, _source_is_configured):
+        assert fn(adapter) is True

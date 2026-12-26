@@ -133,67 +133,79 @@ def supplement_report(report_path: Path, config_path: Path, out_dir: Path) -> di
     except OSError as exc:
         logger.exception("[supplement-web] output directory rejected")
         raise SupplementRefusal("output_rejected") from exc
-    prior_evidence = {
-        id(evidence)
-        for collection in (endpoints, leads, findings)
-        for item in collection
-        for evidence in _typed_evidence(item)
-    }
-    closure_before = _clone(meta.get("closure"))
-    runtime_before = _clone(meta.get("web_supplement_runtime"))
-    plan_before = meta.get("web_observation_plan")
-    state = SimpleNamespace(
-        config=AnalysisConfig(
-            online=False,
-            out_dir=str(out_dir),
-            web_supplement=str(config_path),
-        ),
-        platform=_platform(meta),
-        meta=meta,
-        endpoints=endpoints,
-        leads=leads,
-        findings=findings,
-    )
-    before_endpoint_count = len(endpoints)
-    before_lead_count = len(leads)
     try:
-        apply_static(state)
-    except Exception as exc:
-        logger.exception("[supplement-web] supplement stage failed")
-        raise SupplementRefusal("parse_failed") from exc
-    restore_held_endpoints(state)
-    _grade_new_leads(state.leads, prior_leads)
-    _grade_new_findings(state.findings, prior_findings)
-    if closure_before != meta.get("closure"):
-        if closure_before is None:
-            meta.pop("closure", None)
-        else:
-            meta["closure"] = closure_before
-    if runtime_before != meta.get("web_supplement_runtime"):
-        if runtime_before is None:
-            meta.pop("web_supplement_runtime", None)
-        else:
-            meta["web_supplement_runtime"] = runtime_before
-    _keep_unknown_plan_fields(meta, plan_before)
-    _write_collections(
-        payload,
-        state,
-        endpoint_rows,
-        lead_rows,
-        finding_rows,
-        prior_evidence,
-        endpoint_map,
-        lead_map,
-        finding_map,
-    )
-    _place_trees(out_dir, verified_files)
-    _place_prior_snapshots(out_dir, prior_snapshots)
-    _place_native_history(out_dir, native_files)
-    for relative, blob in dex_receipts.items():
-        _create_or_same(out_dir / Path(relative), blob)
-    snapshot = _snapshot_input(out_dir, original, report_path)
-    meta["supplement_web_input"] = snapshot
-    written = _emit(payload, state, out_dir)
+        prior_evidence = {
+            id(evidence)
+            for collection in (endpoints, leads, findings)
+            for item in collection
+            for evidence in _typed_evidence(item)
+        }
+        closure_before = _clone(meta.get("closure"))
+        runtime_before = _clone(meta.get("web_supplement_runtime"))
+        plan_before = meta.get("web_observation_plan")
+        state = SimpleNamespace(
+            config=AnalysisConfig(
+                online=False,
+                out_dir=str(out_dir),
+                web_supplement=str(config_path),
+            ),
+            platform=_platform(meta),
+            meta=meta,
+            endpoints=endpoints,
+            leads=leads,
+            findings=findings,
+        )
+        before_endpoint_count = len(endpoints)
+        before_lead_count = len(leads)
+        try:
+            apply_static(state)
+        except SupplementRefusal:
+            raise
+        except Exception as exc:
+            logger.exception("[supplement-web] supplement stage failed")
+            raise SupplementRefusal("parse_failed") from exc
+        restore_held_endpoints(state)
+        _grade_new_leads(state.leads, prior_leads)
+        _grade_new_findings(state.findings, prior_findings)
+        if closure_before != meta.get("closure"):
+            if closure_before is None:
+                meta.pop("closure", None)
+            else:
+                meta["closure"] = closure_before
+        if runtime_before != meta.get("web_supplement_runtime"):
+            if runtime_before is None:
+                meta.pop("web_supplement_runtime", None)
+            else:
+                meta["web_supplement_runtime"] = runtime_before
+        _keep_unknown_plan_fields(meta, plan_before)
+        _write_collections(
+            payload,
+            state,
+            endpoint_rows,
+            lead_rows,
+            finding_rows,
+            prior_evidence,
+            endpoint_map,
+            lead_map,
+            finding_map,
+        )
+        _place_trees(out_dir, verified_files)
+        _place_prior_snapshots(out_dir, prior_snapshots)
+        _place_native_history(out_dir, native_files)
+        for relative, blob in dex_receipts.items():
+            _create_or_same(out_dir / Path(relative), blob)
+        snapshot = _snapshot_input(out_dir, original)
+        meta["supplement_web_input"] = snapshot
+        written = _emit(payload, state, out_dir)
+    except SupplementRefusal:
+        try:
+            out_dir.rmdir()
+        except OSError as cleanup_exc:
+            logger.debug(
+                "[supplement-web] retained non-empty or unremovable out_dir on refusal: %s",
+                type(cleanup_exc).__name__,
+            )
+        raise
     status, reason = _receipt_status(meta)
     exit_code = _exit_code(status, reason)
     return {
@@ -1234,7 +1246,7 @@ def _place_prior_snapshots(out_dir: Path, prepared: list[tuple[str, bytes]]) -> 
         _create_or_same(out_dir / "input_report" / digest / "report.json", blob)
 
 
-def _snapshot_input(out_dir: Path, original: bytes, report_path: Path) -> dict[str, Any]:
+def _snapshot_input(out_dir: Path, original: bytes) -> dict[str, Any]:
     digest = hashlib.sha256(original).hexdigest()
     relative = f"input_report/{digest}/report.json"
     _create_or_same(out_dir / "input_report" / digest / "report.json", original)
@@ -1242,16 +1254,7 @@ def _snapshot_input(out_dir: Path, original: bytes, report_path: Path) -> dict[s
         "sha256": digest,
         "relative_path": relative,
         "byte_length": len(original),
-        "source_report_absolute": _absolute_input(report_path),
-        "source_artifact_base": _absolute_input(report_path.parent),
     }
-
-
-def _absolute_input(path: Path) -> str:
-    resolved = _safe_resolve(path)
-    if not resolved.is_absolute():
-        raise SupplementRefusal("link_escape")
-    return str(resolved)
 
 
 def _emit(payload: dict[str, Any], state: SimpleNamespace, out_dir: Path) -> Path:

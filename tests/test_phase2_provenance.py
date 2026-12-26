@@ -219,3 +219,136 @@ def test_inventory_binds_loaded_report_bytes_to_verified_manifest(tmp_path: Path
     inventory = module.build_inventory(case_dir)
     assert "report_snapshot_hash_mismatch" in {issue.code for issue in inventory.issues}
     assert not inventory.packages and not inventory.candidates
+
+
+def test_b1_7_phase1_provenance_candidate_id_and_inventory_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1-7: Phase1Provenance optional candidate_id round-trips, verifies against report, and resolves in audit_coverage."""
+    from fxapk.core.phase2.inventory import audit_coverage, build_inventory
+
+    root = tmp_path / "handoff"
+    case_dir = root / "cases" / "synthetic"
+    package = write_verified_package(
+        case_dir,
+        "pkg",
+        case_id="CASE-SYN",
+        leads=[
+            {
+                "category": "DOMAIN",
+                "value": "api.example.test",
+                "source_refs": [{"evidence_id": "ab" * 8, "scope": "case_evidence"}],
+            },
+            {
+                "category": "DOMAIN",
+                "value": "other.example.test",
+                "source_refs": [{"evidence_id": "cd" * 8, "scope": "case_evidence"}],
+            },
+        ],
+    )
+    monkeypatch.setenv(HANDOFF_ROOT_ENV, str(root))
+
+    inv = build_inventory(case_dir)
+    assert not inv.issues
+    target_cand = next(c for c in inv.candidates if c.evidence_id == "ab" * 8)
+    other_cand = next(c for c in inv.candidates if c.evidence_id == "cd" * 8)
+
+    # 1. Legacy 5-key provenance omits candidate_id when None.
+    five_key = provenance_for_evidence(package / "case-package.json", "ab" * 8)
+    assert five_key.candidate_id is None
+    assert "candidate_id" not in five_key.to_dict()
+    assert Phase1Provenance.from_dict(five_key.to_dict()) == five_key
+
+    # 2. 6-key provenance verifies candidate_id against report and round-trips.
+    six_key = provenance_for_evidence(
+        package / "case-package.json", "ab" * 8, candidate_id=target_cand.candidate_id
+    )
+    six_dict = six_key.to_dict()
+    assert six_dict["candidate_id"] == target_cand.candidate_id
+    assert Phase1Provenance.from_dict(six_dict) == six_key
+
+    # 3. Mismatched or malformed candidate_id is rejected.
+    with pytest.raises(ProvenanceError):
+        provenance_for_evidence(
+            package / "case-package.json", "ab" * 8, candidate_id=other_cand.candidate_id
+        )
+    for bad_cid in ("", None, 123, "p1:not-hex", "p2:" + "a" * 64):
+        bad_payload = {**five_key.to_dict(), "candidate_id": bad_cid}
+        with pytest.raises(ProvenanceError):
+            Phase1Provenance.from_dict(bad_payload)
+
+    # 4. audit_coverage accepts clue with 6-key Phase1Provenance while keeping 8-key coverage strict,
+    #    and rejects malformed candidate_id instead of falling through to legacy 5-tuple.
+    snapshot = {
+        "schema_version": "1.0",
+        "case_id": inv.case_id,
+        "inventory_fingerprint": inv.fingerprint,
+        "entries": [
+            {
+                "candidate_id": target_cand.candidate_id,
+                "disposition": "accepted_clue",
+                "clue_id": "CLUE-1",
+                "provenance": target_cand.provenance_dict(),
+            },
+            {
+                "candidate_id": other_cand.candidate_id,
+                "disposition": "excluded_with_reason",
+                "reason": "synthetic non-target",
+            },
+        ],
+    }
+    audit_ok = audit_coverage(
+        inv,
+        snapshot,
+        [{"case_id": inv.case_id, "clue_id": "CLUE-1", "origin": "phase1", "phase1_provenance": six_dict}],
+    )
+    assert audit_ok.ok, audit_ok.blockers
+
+    audit_bad = audit_coverage(
+        inv,
+        snapshot,
+        [
+            {
+                "case_id": inv.case_id,
+                "clue_id": "CLUE-1",
+                "origin": "phase1",
+                "phase1_provenance": {**five_key.to_dict(), "candidate_id": ""},
+            }
+        ],
+    )
+    assert not audit_bad.ok
+    assert any(b.code == "malformed_candidate_id" for b in audit_bad.blockers)
+
+    # 5. Post-verification TOCTOU replacement of report.json is rejected by registered digest check.
+    from fxapk.core.phase2 import provenance as prov_mod
+
+    real_verify = prov_mod.verify_case_package
+    report_file = package / "report.json"
+    original_report = report_file.read_bytes()
+
+    def swap_after_verify(manifest_path: str | Path) -> dict[str, object]:
+        res = real_verify(manifest_path)
+        mutated = json.loads(original_report.decode("utf-8"))
+        mutated["leads"][0]["value"] = "tampered.example.test"
+        report_file.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(prov_mod, "verify_case_package", swap_after_verify)
+        with pytest.raises(ProvenanceError):
+            provenance_for_evidence(
+                package / "case-package.json", "ab" * 8, candidate_id=target_cand.candidate_id
+            )
+    report_file.write_bytes(original_report)
+
+    # 6. Mismatched package_id between verification receipt and canonical manifest snapshot is rejected.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            prov_mod,
+            "verify_case_package",
+            lambda _manifest: {"status": "verified", "package_id": "f" * 64},
+        )
+        with pytest.raises(ProvenanceError):
+            provenance_for_evidence(
+                package / "case-package.json", "ab" * 8, candidate_id=target_cand.candidate_id
+            )

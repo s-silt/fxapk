@@ -42,7 +42,18 @@ _WORKER_BOOTSTRAP = (
     "sys.path.insert(0, root); del root; "
     "from fxapk.core.offline_review.worker import main; main()"
 )
-_WORKER_ENV_ALLOWLIST: tuple[str, ...] = ("SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR")
+_WORKER_ENV_ALLOWLIST: tuple[str, ...] = (
+    "SystemRoot",
+    "WINDIR",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "PATH",
+    "PATHEXT",
+    "JAVA_HOME",
+    "HOME",
+    "USERPROFILE",
+)
 
 
 def _worker_env() -> dict[str, str]:

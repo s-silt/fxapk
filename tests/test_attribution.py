@@ -1343,3 +1343,211 @@ def test_validate_verified_service_operator_and_newer_dv_issuers() -> None:
     })
     assert forged_attr["service_operator"]["name"] is None
     assert forged_attr["service_operator"]["source"] is None
+
+
+def test_b1_3_is_edge_layer_predicate_and_dual_path_isolation() -> None:
+    from fxapk.core.subpoena_return import _refresh_endpoint_attribution
+
+    assert A.is_edge_layer(None) is False
+    assert A.is_edge_layer({"name": None, "tier": "direct", "inherited_from_domain": False}) is False
+    assert A.is_edge_layer({"name": "Cloudflare"}) is True
+    assert A.is_edge_layer({"name": None, "tier": "clustered"}) is True
+    assert A.is_edge_layer({"name": None, "inherited_from_domain": True}) is True
+
+    icp_enrichment: dict[str, Any] = {
+        "source_status": {
+            "icp": {"status": "hit"},
+            "dns": {"status": "hit"},
+        },
+        "icp": {"subject": "示例运营科技有限公司", "license_no": "浙ICP备2026000099号"},
+        "dns": {"ips": ["198.51.100.10", "198.51.100.20"]},
+        "resolved_ip_enrichment": {
+            "198.51.100.10": {
+                "asn": {"asn": 64510, "org": "Origin Host LLC"},
+            },
+            "198.51.100.20": {
+                "asn": {"asn": 13335, "org": "Cloudflare, Inc."},
+                "response_headers": {"headers": {"cf-ray": "12345-NRT"}},
+                "dns": {"cname": ["edge.example.test.cdn.cloudflare.net"]},  # leak-scan: allow edge 指纹后缀是被测判据本身，非泄漏；域名主体已用 example.test
+            },
+        },
+    }
+    built = _endpoint_attribution("domain", "direct.example.test", icp_enrichment)
+    by_ip = {row["ip"]: row for row in built["ips"]}
+    assert by_ip["198.51.100.10"]["service_operator"]["name"] == "示例运营科技有限公司"
+    assert A.is_edge_layer(by_ip["198.51.100.20"]["edge_provider"]) is True
+    assert by_ip["198.51.100.20"]["service_operator"]["name"] is None
+
+    ep: dict[str, Any] = {
+        "kind": "domain",
+        "value": "direct.example.test",
+        "enrichment": {
+            "source_status": {"icp": {"status": "hit"}},
+            "icp": {"subject": "示例运营科技有限公司", "license_no": "浙ICP备2026000099号"},
+            "attribution": {
+                "ips": [
+                    {
+                        "ip": "198.51.100.10",
+                        "edge_provider": {"name": None, "tier": "direct", "inherited_from_domain": False},
+                        "service_operator": {"name": None, "source": None},
+                    },
+                    {
+                        "ip": "198.51.100.20",
+                        "edge_provider": {"name": None, "tier": "clustered"},
+                        "service_operator": {"name": None, "source": None},
+                    },
+                    {
+                        "ip": "198.51.100.30",
+                        "edge_provider": {"name": None, "inherited_from_domain": True},
+                        "service_operator": {"name": "陈旧错误继承运营方", "source": "icp_filing"},
+                    },
+                ],
+            },
+        },
+    }
+    _refresh_endpoint_attribution(ep)
+    refreshed = {row["ip"]: row for row in ep["enrichment"]["attribution"]["ips"]}
+    assert refreshed["198.51.100.10"]["service_operator"]["name"] == "示例运营科技有限公司"
+    assert refreshed["198.51.100.20"]["service_operator"]["name"] is None
+    assert refreshed["198.51.100.30"]["service_operator"]["name"] is None
+    assert refreshed["198.51.100.30"]["service_operator"]["confidence"] == A.CONF_UNKNOWN
+
+    ip_ep: dict[str, Any] = {
+        "kind": "ip",
+        "value": "198.51.100.55",
+        "enrichment": {
+            "source_status": {"icp": {"status": "hit"}},
+            "icp": {"subject": "独立IP运营有限公司", "license_no": "浙ICP备2026000088号"},
+            "attribution": {
+                "ips": [
+                    {
+                        "ip": "198.51.100.55",
+                        "edge_provider": {"name": "Cloudflare"},
+                        "service_operator": {"name": None, "source": None},
+                    },
+                ],
+            },
+        },
+    }
+    _refresh_endpoint_attribution(ip_ep)
+    assert ip_ep["enrichment"]["attribution"]["ips"][0]["service_operator"]["name"] == "独立IP运营有限公司"
+
+
+def test_b1_3_cert_operator_rejects_non_hit_unverified_and_self_signed() -> None:
+    cert_sha = "b" * 64
+    valid_tls: dict[str, Any] = {
+        "tls_verified": True,
+        "certificate_sha256": cert_sha,
+        "certificate_subject": {
+            "organization": "Verified Corp Ltd.",
+            "common_name": "biz.example.test",
+            "country": "US",
+            "state": "CA",
+        },
+        "certificate_issuer": {
+            "organization": "DigiCert Inc",
+            "common_name": "DigiCert Global G2 TLS RSA SHA256 2020 CA1",
+        },
+        "certificate_san": ["biz.example.test"],
+        "certificate_policy_oids": ["2.23.140.1.2.2"],
+    }
+    assert A.resolve_service_operator(
+        {"source_status": {"tls": {"status": "hit"}}, "tls": valid_tls},
+        host="biz.example.test",
+    )["name"] == "Verified Corp Ltd."
+
+    assert A.resolve_service_operator(
+        {"source_status": {"tls": {"status": "failed"}}, "tls": valid_tls},
+        host="biz.example.test",
+    )["name"] is None
+
+    unverified_tls = {**valid_tls, "tls_verified": False}
+    assert A.resolve_service_operator(
+        {"source_status": {"tls": {"status": "hit"}}, "tls": unverified_tls},
+        host="biz.example.test",
+    )["name"] is None
+
+    self_signed_alias_tls = {
+        **valid_tls,
+        "certificate_issuer": {
+            "O": "  verified   corp\tltd. ",
+            "commonName": "BIZ.EXAMPLE.TEST",
+            "countryName": "us",
+            "S": "ca",
+            "emailAddress": "ops@example.test",
+        },
+        "certificate_subject": {
+            **valid_tls["certificate_subject"],
+            "email": "OPS@example.test",
+        },
+    }
+    assert A.resolve_service_operator(
+        {"source_status": {"tls": {"status": "hit"}}, "tls": self_signed_alias_tls},
+        host="biz.example.test",
+    )["name"] is None
+
+    # Non-hit or omitted-from-source_status TLS inside resolved_ip_enrichment must not revive
+    # as service_operator after _licensed_attribution_enrichment drops source_status.
+    child_tls_built = _endpoint_attribution(
+        "domain",
+        "biz.example.test",
+        {
+            "source_status": {"dns": {"status": "hit"}},
+            "dns": {"ips": ["198.51.100.44", "198.51.100.45"]},
+            "resolved_ip_enrichment": {
+                "198.51.100.44": {
+                    "source_status": {"tls": {"status": "failed"}},
+                    "tls": {**valid_tls, "sni": "biz.example.test"},
+                },
+                "198.51.100.45": {
+                    "source_status": {"asn": {"status": "hit"}},
+                    "asn": {"asn": 64514, "org": "Passive TLS Net"},
+                    "tls": {**valid_tls, "sni": "biz.example.test"},
+                },
+            },
+        },
+    )
+    assert all(row["service_operator"]["name"] is None for row in child_tls_built["ips"])
+
+
+def test_b1_3_assemble_target_closure_binds_child_runtime_to_remote_endpoints() -> None:
+    from fxapk.core.closure.layers import assemble_target_closure
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    ep = Endpoint(
+        value="app.example.test",
+        kind="domain",
+        is_suspicious=True,
+        evidences=[
+            Evidence(
+                source="runtime-net",
+                location="pcap:flow-1",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+        enrichment={
+            "runtime": {
+                "target_attributed": True,
+                "has_payload": True,
+                "remote_endpoints": ["198.51.100.11:443", "[2001:db8:0::22]:8443"],
+            },
+            "resolved_ip_enrichment": {
+                "198.51.100.11": {"asn": {"asn": 64511, "org": "Connected Net"}},
+                "2001:db8::22": {"asn": {"asn": 64512, "org": "Connected V6 Net"}},
+                "198.51.100.11%bogus": {"asn": {"asn": 64515, "org": "Invalid Suffix Net"}},
+                "198.51.100.99": {
+                    "asn": {"asn": 64513, "org": "Uncontacted Net"},
+                    "runtime": {"target_attributed": True, "has_payload": True},
+                },
+            },
+        },
+    )
+    closure = assemble_target_closure(ep)
+    resolved = {
+        str(item["value"]): cast(dict[str, Any], item["layers"])["runtime_evidence"]["status"]
+        for item in cast(list[dict[str, Any]], closure["resolved_ip_targets"])
+    }
+    assert resolved["198.51.100.11"] == "complete"
+    assert resolved["2001:db8::22"] == "complete"
+    assert resolved["198.51.100.11%bogus"] != "complete"
+    assert resolved["198.51.100.99"] != "complete"

@@ -180,7 +180,7 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
         seen_where.add(lead.where_to_request)
         seen_evidence.add(tuple(lead.evidence_to_obtain))
 
-        # 原始值仅留存在 Lead.value 与 Evidence.snippet；notes/subject/where/evidence 绝不泄露原始值
+        # 原始值仅留存在 Lead.value；Evidence.snippet/notes/subject/where/evidence 绝不泄露原始值
         meta_blob = json.dumps(
             {
                 "subject": lead.subject,
@@ -193,7 +193,8 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
         assert placeholder not in meta_blob
         assert placeholder[:6] not in meta_blob
         assert placeholder[-6:] not in meta_blob
-        assert any(placeholder in ev.snippet for ev in lead.source_refs)
+        assert lead.source_refs
+        assert all(ev.snippet.startswith("[REDACTED]") and placeholder not in ev.snippet for ev in lead.source_refs)
 
         lead_dict = {
             "category": lead.category.value,
@@ -332,9 +333,9 @@ def test_grouped_cloud_key_keeps_every_source_occurrence_across_reanalysis() -> 
     }
     hit_val = f"qiniu:qiniu_secret_key={same_val}"
     expected_refs = [
-        ("resource", "assets/a/cloud.json", f"{hit_val} #1"),
-        ("resource", "assets/b/cloud.json", f"{hit_val} #1"),
-        ("resource", "assets/b/cloud.json", f"{hit_val} #2"),
+        ("resource", "assets/a/cloud.json", "[REDACTED] #1"),
+        ("resource", "assets/b/cloud.json", "[REDACTED] #1"),
+        ("resource", "assets/b/cloud.json", "[REDACTED] #2"),
     ]
 
     def refs(lead: Lead) -> list[tuple[str, str, str]]:
@@ -736,8 +737,8 @@ def test_capped_refs_deterministic_across_member_order(monkeypatch: pytest.Monke
     data = {p: t.encode("utf-8") for p, t in contents.items()}
     hit = f"qiniu:qiniu_secret_key={shared_val}"
     expected = [
-        ("resource", "assets/a/cloud.json", f"{hit} #1"),
-        ("resource", "assets/a/cloud.json", f"{hit} #2"),
+        ("resource", "assets/a/cloud.json", "[REDACTED] #1"),
+        ("resource", "assets/a/cloud.json", "[REDACTED] #2"),
     ]
     for order in (sorted(contents), sorted(contents, reverse=True)):
         result = BackendCredentialAnalyzer().analyze(_Ctx(files=order, contents=data))
@@ -902,13 +903,13 @@ def test_json_duplicate_exact_fields_preserve_sources() -> None:
     upyun_c = f"upyun:upyun_secret_key={val_c}"
     assert set(by_val) == {qiniu_a, qiniu_b, upyun_c}
     assert [(ev.source, ev.location, ev.snippet) for ev in by_val[qiniu_a].source_refs] == [
-        ("resource", "assets/config/dup.json", f"{qiniu_a} #1"),
+        ("resource", "assets/config/dup.json", "[REDACTED] #1"),
     ]
     assert [(ev.source, ev.location, ev.snippet) for ev in by_val[qiniu_b].source_refs] == [
-        ("resource", "assets/config/dup.json", f"{qiniu_b} #1"),
+        ("resource", "assets/config/dup.json", "[REDACTED] #1"),
     ]
     assert [(ev.source, ev.location, ev.snippet) for ev in by_val[upyun_c].source_refs] == [
-        ("resource", "assets/config/dup.json", f"{upyun_c} #1"),
+        ("resource", "assets/config/dup.json", "[REDACTED] #1"),
     ]
     notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (val_a, val_b, val_c):
@@ -937,7 +938,8 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     assert "dex_strings_truncated" not in dex_only.meta
     assert "backend_credential_budget_exhausted" not in dex_only.meta
     [dex_lead] = dex_only.leads
-    assert [e.snippet for e in dex_lead.source_refs] == [f"{qiniu_hit} #{n}" for n in range(1, 65)]
+    assert dex_lead.value == qiniu_hit
+    assert [e.snippet for e in dex_lead.source_refs] == [f"[REDACTED] #{n}" for n in range(1, 65)]
     assert f"{_REFS_CAPPED}：仅列确定性排序最小的 64 条" in dex_lead.notes
 
     # 仅资源：单文件 65 次（未达候选上限）不记资源预算；另一组不受影响
@@ -965,7 +967,7 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     [mixed_lead] = mixed.leads
     sources = [e.source for e in mixed_lead.source_refs]
     assert sources == ["dex"] * 40 + ["resource"] * 24
-    assert mixed_lead.source_refs[-1].snippet == f"{qiniu_hit} #24"
+    assert mixed_lead.source_refs[-1].snippet == "[REDACTED] #24"
     assert _REFS_CAPPED in mixed_lead.notes
 
     notes_blob = json.dumps(
@@ -1061,10 +1063,10 @@ def test_ini_continuation_lines_and_multiline_values_are_not_literals() -> None:
     assert set(by_val) == {qiniu_a, qiniu_b, agora_hit}
     # 重复实际选项不同原始值各自保留
     assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_a].source_refs] == [
-        ("resource", "assets/config/cloud.ini", f"{qiniu_a} #1"),
+        ("resource", "assets/config/cloud.ini", "[REDACTED] #1"),
     ]
     assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_b].source_refs] == [
-        ("resource", "assets/config/cloud.ini", f"{qiniu_b} #1"),
+        ("resource", "assets/config/cloud.ini", "[REDACTED] #1"),
     ]
     assert [e.location for e in by_val[agora_hit].source_refs] == ["assets/config/sectioned_cont.txt"]
     assert "backend_credential_budget_exhausted" not in result.meta
@@ -1371,7 +1373,8 @@ def test_cloud_recognition_gated_to_android_platform(monkeypatch: pytest.MonkeyP
     )
     for decoy in (_PLATFORM_JSON_DECOY, _PLATFORM_TOML_DECOY, _PLATFORM_DEX_DECOY):
         assert decoy not in blob
-    assert "[REDACTED]" not in blob
+    assert all(e.snippet == "[REDACTED]" for lead in web.leads for e in lead.source_refs)
+    assert all("[REDACTED]" not in lead.value for lead in web.leads)
 
 
 def test_android_empty_cloud_rules_do_not_enumerate_cloud_only_reads(monkeypatch: pytest.MonkeyPatch) -> None:

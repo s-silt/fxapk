@@ -128,11 +128,19 @@ def observe_http(request: dict[str, Any], *, max_bytes: int, timeout: float) -> 
                 if len(body) + len(der) >= max_bytes:
                     row["body_complete"] = response.length == 0
                     break
-            declared = header_map.get("content-length")
-            if declared is not None and (not declared.isdigit() or int(declared) != len(body)):
+            from fxapk.core.origin_check import is_identity_content_encoding, parse_content_length_headers
+
+            declared_len, cl_valid = parse_content_length_headers(headers)
+            if not cl_valid or (declared_len is not None and declared_len != len(body)):
                 row["body_complete"] = False
-        row["representation_complete"] = (request["method"] == "GET" and row["body_complete"]
-                                            and header_map.get("content-encoding", "identity").lower() == "identity")
+            encoding_ok = is_identity_content_encoding(headers)
+        else:
+            from fxapk.core.origin_check import is_identity_content_encoding
+
+            encoding_ok = is_identity_content_encoding(headers)
+        row["representation_complete"] = (
+            request["method"] == "GET" and bool(row["body_complete"]) and encoding_ok
+        )
         row["outcome"] = "redirect_not_followed" if 300 <= response.status < 400 else "observed"
     except (OSError, ValueError, http.client.HTTPException) as exc:
         row["error_type"] = type(exc).__name__
@@ -148,7 +156,9 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
     from fxapk.core.origin_check import (
         _candidate_edge_observation,
         _header_or_host_signals,
+        _representation_header_signals,
         _verified_cert_fields,
+        is_identity_content_encoding,
         is_shared_cdn_or_platform_cert,
         san_matches_host,
     )
@@ -159,8 +169,16 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
         "origin_status": "not_confirmed",
         "matched_signals": [],
     }
-    if (len(rows) != 2 or any(r.get("outcome") != "observed" or r.get("body_complete") is not True
-                              or r.get("representation_complete") is not True for r in rows)):
+    if (
+        len(rows) != 2
+        or any(
+            r.get("outcome") != "observed"
+            or r.get("body_complete") is not True
+            or r.get("representation_complete") is not True
+            or not is_identity_content_encoding(r.get("response_headers"))
+            for r in rows
+        )
+    ):
         return result
     a, b = rows
     keys = ("sni", "port", "request_target", "method") + (("peer_ip",) if check == "host-compare" else ("host_header",))
@@ -182,7 +200,17 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
         type(r.get("http_status")) is int and 200 <= r["http_status"] < 300 and r["http_status"] != 206
         for r in rows
     ):
-        body_match = a.get("body_sha256") == b.get("body_sha256") and bool(a.get("body_bytes", 1))
+        a_bytes, b_bytes = a.get("body_bytes"), b.get("body_bytes")
+        a_sha = a.get("body_sha256")
+        body_match = (
+            type(a_bytes) is int
+            and a_bytes > 0
+            and type(b_bytes) is int
+            and a_bytes == b_bytes
+            and isinstance(a_sha, str)
+            and bool(a_sha)
+            and a_sha == b.get("body_sha256")
+        )
         result["outcome"] = "resource_bytes_match" if body_match else "resource_bytes_differ"
         if not a.get("peer_ip") or not b.get("peer_ip") or a.get("peer_ip") == b.get("peer_ip"):
             return result
@@ -231,17 +259,19 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
                         tls_signals.append("tls_cert_fingerprint_match")
                 if san_matches_host(str(a.get("sni") or a.get("host_header") or ""), b_sans_list):
                     tls_signals.append("tls_san_covers_reference_host")
+        repr_header_signals = _representation_header_signals(a, b)
         header_signals = _header_or_host_signals(a, b)
         matched_signals: list[str] = []
         if body_match:
             matched_signals.append("body_sha256_match")
+            matched_signals.extend(repr_header_signals)
         matched_signals.extend(tls_signals)
         matched_signals.extend(header_signals)
         signal_count = int(body_match) + int(bool(tls_signals)) + int(bool(header_signals))
         result["matched_signals"] = matched_signals
-        if signal_count >= 2:
+        if body_match and signal_count >= 2:
             result["origin_status"] = "confirmed"
-        elif signal_count == 1:
+        elif signal_count >= 1:
             result["origin_status"] = "candidate_matched"
         else:
             result["origin_status"] = "mismatch"

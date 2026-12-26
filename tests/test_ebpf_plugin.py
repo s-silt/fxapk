@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import random
+import re
 import socket
 import statistics
 import struct
@@ -1007,10 +1008,14 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
         zf.writestr("lib/arm64-v8a/libssl.so", arm64_elf)
 
     invocations: list[list[str]] = []
+    registered_names: list[str] = []
 
     def fake_run_owned(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
         invocations.append(list(argv))
         joined = " ".join(argv)
+        reg_m = re.search(r"p:(fxapk_[0-9a-f]{12}_10234_\d+)", joined)
+        if reg_m is not None and reg_m.group(1) not in registered_names:
+            registered_names.append(reg_m.group(1))
         if "pm path" in joined:
             return proctree.OwnedRun(0, "package:/data/app/com.example.synthetic/base.apk\n", "", False, True, True, False, ())
         if "pidof com.example.synthetic" in joined:
@@ -1027,11 +1032,13 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
                 "00000000:00000000 00:00000000 00000000 10234 0 99\n"
             )
             return proctree.OwnedRun(0, line, "", False, True, True, False, ())
-        if "cat /sys/kernel/tracing/trace" in joined:
+        if "cat /sys/kernel/tracing/instances/fxapk_" in joined and "/trace" in joined:
+            p0 = registered_names[0] if len(registered_names) > 0 else "fxapk_000000000000_10234_0"
+            p1 = registered_names[1] if len(registered_names) > 1 else "fxapk_000000000000_10234_1"
             trace = (
-                "app-1234 [000] .... 100.000: fxapk_10234_0: (0x1000) len=256\n"
-                "other-9999 [000] .... 100.200: fxapk_10234_0: (0x1000) len=777\n"
-                "app-1234 [000] .... 100.500: fxapk_10234_1: (0x1004) len=512\n"
+                f"app-1234 [000] .... 100.000: {p0}: (0x1000) len=256\n"
+                f"other-9999 [000] .... 100.200: {p0}: (0x1000) len=777\n"
+                f"app-1234 [000] .... 100.500: {p1}: (0x1004) len=512\n"
             )
             return proctree.OwnedRun(0, trace, "", False, True, True, False, ())
         return proctree.OwnedRun(0, "", "", False, True, True, False, ())
@@ -1065,6 +1072,9 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
     assert res.exit_code == 0, res.output
     receipt = json.loads(res.stdout)
     assert receipt["status"] == "ok"
+    assert receipt["closure_status_effect"] == "none"
+    assert receipt["trace_instance"].startswith("/sys/kernel/tracing/instances/fxapk_")
+    assert receipt["gaps"] == []
     assert receipt["plaintext_free"] is True
     assert receipt["registered_probes"]
     assert set(receipt["registered_probes"]) == set(receipt["unregistered_probes"])
@@ -1073,11 +1083,25 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
     assert receipt["dropped_non_target_pid_hits"] == 1
     assert out_jsonl.is_file()
     # 验证注册带 arm64 len=%x2 fetcharg 且注册/finally 卸载均使用 list-argv。
+    joined_cmds = [" ".join(cmd) for cmd in invocations]
     assert all(isinstance(cmd, list) and cmd[0] == "adb" for cmd in invocations)
-    assert any("uprobe_events" in " ".join(cmd) and "p:fxapk_" in " ".join(cmd) and "len=%x2" in " ".join(cmd) for cmd in invocations)
-    assert any("uprobe_events" in " ".join(cmd) and "-:fxapk_" in " ".join(cmd) for cmd in invocations)
+    assert any(f"mkdir {receipt['trace_instance']}" in c for c in joined_cmds)
+    assert any(f"rmdir {receipt['trace_instance']}" in c for c in joined_cmds)
+    assert not any(
+        "/sys/kernel/tracing/trace " in c or c.rstrip("'\"").endswith("/sys/kernel/tracing/trace")
+        or "/sys/kernel/tracing/tracing_on" in c
+        for c in joined_cmds
+    )
+    rmdir_idx = next(i for i, c in enumerate(joined_cmds) if f"rmdir {receipt['trace_instance']}" in c)
+    unreg_idx = next(i for i, c in enumerate(joined_cmds) if "-:fxapk_" in c)
+    assert rmdir_idx < unreg_idx
+    assert any("uprobe_events" in c and "p:fxapk_" in c and "len=%x2" in c for c in joined_cmds)
+    assert any("uprobe_events" in c and "-:fxapk_" in c for c in joined_cmds)
     rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert all(r.get("byte_length") != 777 for r in rows)
+    tls_rows = [r for r in rows if r.get("event_type", "").startswith("tls_")]
+    assert len(tls_rows) == 2
+    assert tls_rows[1]["ts"] - tls_rows[0]["ts"] == pytest.approx(0.5, abs=1e-4)
 
     # 符号链接/重解析点祖先目录必须拒绝（reparse_forbidden），不得创建目录或写文件！
     bad_parent = tmp_path / "symlink_ancestor"
@@ -1118,7 +1142,7 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
         joined = " ".join(argv)
         if "-:fxapk_" in joined:
             teardown_cmds.append(joined)
-        if "cat /sys/kernel/tracing/trace" in joined:
+        if "cat /sys/kernel/tracing/instances/fxapk_" in joined and "/trace" in joined:
             raise RuntimeError("simulated_mid_capture_failure")
         return fake_run_owned(argv)
 
@@ -1133,6 +1157,133 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
             duration=1,
         )
     assert teardown_cmds, "中途异常也必须在 finally 卸载所有 fxapk_* uprobe_events"
+
+    # Command timeout and rmdir/unregister failures are recorded in receipt["gaps"].
+    def flaky_teardown(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        joined = " ".join(argv)
+        if "cat /sys/kernel/tracing/instances/fxapk_" in joined and "/trace" in joined:
+            return proctree.OwnedRun(-1, "", "timeout", True, True, True, False, ())
+        if "rmdir /sys/kernel/tracing/instances/fxapk_" in joined:
+            return proctree.OwnedRun(1, "", "Device or resource busy", False, True, True, False, ())
+        if "-:fxapk_" in joined:
+            return proctree.OwnedRun(1, "", "EBUSY", False, True, True, False, ())
+        return fake_run_owned(argv)
+
+    monkeypatch.setattr(live_collector, "run_owned", flaky_teardown)
+    gap_receipt = live_collector.collect_uprobe_events(
+        serial="DEV_EBPF_1",
+        package="com.example.synthetic",
+        out=tmp_path / "gaps.jsonl",
+        apk=apk_path,
+        member="lib/arm64-v8a/libssl.so",
+        duration=1,
+    )
+    assert "command_timeout:trace_read" in gap_receipt["gaps"]
+    assert "trace_read_failed" in gap_receipt["gaps"]
+    assert any(g.startswith("instance_rmdir_failed:fxapk_") for g in gap_receipt["gaps"])
+    assert any(g.startswith("uprobe_unregister_failed:fxapk_") for g in gap_receipt["gaps"])
+
+    # Pre-probe timeout / read failures are recorded in gaps; timed-out mkdir/register that actually
+    # took effect on device are verified by nonce and torn down in finally.
+    pre_cmds: list[str] = []
+
+    def timeout_mkdir_and_proc_fail(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        joined = " ".join(argv)
+        pre_cmds.append(joined)
+        if "mkdir /sys/kernel/tracing/instances/fxapk_" in joined:
+            return proctree.OwnedRun(-1, "", "timeout", True, True, True, False, ())
+        if "test -d /sys/kernel/tracing/instances/fxapk_" in joined:
+            return proctree.OwnedRun(0, "exists\n", "", False, True, True, False, ())
+        if "cat /proc/net/udp" in joined and "udp6" not in joined:
+            return proctree.OwnedRun(1, "", "EACCES", False, True, True, False, ())
+        if "/proc/9999/status" in joined:
+            return proctree.OwnedRun(1, "", "ENOENT", False, True, True, False, ())
+        return fake_run_owned(argv)
+
+    monkeypatch.setattr(live_collector, "run_owned", timeout_mkdir_and_proc_fail)
+    mk_receipt = live_collector.collect_uprobe_events(
+        serial="DEV_EBPF_1",
+        package="com.example.synthetic",
+        out=tmp_path / "mk_timeout.jsonl",
+        apk=apk_path,
+        member="lib/arm64-v8a/libssl.so",
+        duration=1,
+    )
+    assert "command_timeout:instance_mkdir" in mk_receipt["gaps"]
+    assert "tracefs_instance_mkdir_failed" in mk_receipt["gaps"]
+    assert "proc_net_read_failed:udp" in mk_receipt["gaps"]
+    assert "proc_status_read_failed" in mk_receipt["gaps"]
+    assert any("rmdir /sys/kernel/tracing/instances/fxapk_" in c for c in pre_cmds)
+
+    reg_cmds: list[str] = []
+    timed_out_probes: list[str] = []
+
+    def timeout_register_still_present(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        joined = " ".join(argv)
+        reg_cmds.append(joined)
+        m = re.search(r"p:(fxapk_[0-9a-f]{12}_10234_0)\b", joined)
+        if m is not None and "uprobe_events" in joined and m.group(1) not in timed_out_probes:
+            timed_out_probes.append(m.group(1))
+            return proctree.OwnedRun(-1, "", "timeout", True, True, True, False, ())
+        if "cat /sys/kernel/tracing/uprobe_events" in joined:
+            lines = "".join(f"p:uprobes/{p} /data/app/x/libssl.so:0x1000\n" for p in timed_out_probes)
+            return proctree.OwnedRun(0, lines + "p:uprobes/other_run_probe /x:0x1\n", "", False, True, True, False, ())
+        return fake_run_owned(argv)
+
+    monkeypatch.setattr(live_collector, "run_owned", timeout_register_still_present)
+    reg_receipt = live_collector.collect_uprobe_events(
+        serial="DEV_EBPF_1",
+        package="com.example.synthetic",
+        out=tmp_path / "reg_timeout.jsonl",
+        apk=apk_path,
+        member="lib/arm64-v8a/libssl.so",
+        duration=1,
+    )
+    assert timed_out_probes
+    assert f"uprobe_register_failed:{timed_out_probes[0]}" in reg_receipt["gaps"]
+    assert any(f"-:{timed_out_probes[0]}" in c for c in reg_cmds)
+    assert not any("-:other_run_probe" in c for c in reg_cmds)
+
+    # Out-of-window epoch timestamps are recorded in gaps without corrupting monotonic anchoring;
+    # fetcharg registration fallback records uprobe_fetcharg_fallback:<probe> in gaps.
+    fb_probes: list[str] = []
+
+    def fetcharg_fail_and_oow_epoch(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        joined = " ".join(argv)
+        m = re.search(r"p:(fxapk_[0-9a-f]{12}_10234_\d+)", joined)
+        if m is not None and "uprobe_events" in joined and "len=%x2" in joined:
+            if m.group(1) not in fb_probes:
+                fb_probes.append(m.group(1))
+            return proctree.OwnedRun(1, "", "unsupported fetcharg", False, True, True, False, ())
+        if m is not None and "uprobe_events" in joined and m.group(1) not in fb_probes:
+            fb_probes.append(m.group(1))
+        if "cat /sys/kernel/tracing/instances/fxapk_" in joined and "/trace" in joined:
+            p0 = fb_probes[0]
+            trace = (
+                f"app-1234 [000] .... 1500000000.000: {p0}: (0x1000)\n"
+                f"AsyncTask #1-1234 [000] .... 200.000: {p0}: (0x1000)\n"
+                f"AsyncTask #1-1234 [000] .... 200.250: {p0}: (0x1000)\n"
+            )
+            return proctree.OwnedRun(0, trace, "", False, True, True, False, ())
+        return fake_run_owned(argv)
+
+    monkeypatch.setattr(live_collector, "run_owned", fetcharg_fail_and_oow_epoch)
+    fb_out = tmp_path / "fb_oow.jsonl"
+    fb_receipt = live_collector.collect_uprobe_events(
+        serial="DEV_EBPF_1",
+        package="com.example.synthetic",
+        out=fb_out,
+        apk=apk_path,
+        member="lib/arm64-v8a/libssl.so",
+        duration=1,
+    )
+    assert "trace_timestamp_out_of_window" in fb_receipt["gaps"]
+    assert any(g.startswith("uprobe_fetcharg_fallback:fxapk_") for g in fb_receipt["gaps"])
+    assert fb_receipt["registered_probes"]
+    fb_rows = [json.loads(line) for line in fb_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fb_tls = [r for r in fb_rows if r.get("event_type", "").startswith("tls_")]
+    assert len(fb_tls) == 3
+    assert fb_tls[2]["ts"] - fb_tls[1]["ts"] == pytest.approx(0.25, abs=1e-4)
 
 
 def test_locate_offsets_16kb_p_align_congruent_nonzero_vaddr_offset(

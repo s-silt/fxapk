@@ -488,3 +488,50 @@ def test_probe_target_multi_check_corroboration_confirms_origin_and_cli_reports_
         {"check": "resource", "origin_status": "not_confirmed", "reasons": ["candidate_is_cdn_edge"]},
     ]) == "not_confirmed"
 
+    # 4. B1-6: compare_http("resource") folds ETag into body_match family and never confirms when body_match=False.
+    base_row = {
+        "outcome": "observed",
+        "body_complete": True,
+        "representation_complete": True,
+        "sni": "api.example.test",
+        "port": 443,
+        "request_target": "/static.json",
+        "method": "GET",
+        "host_header": "api.example.test",
+        "http_status": 200,
+    }
+    sha_a = "1" * 64
+    sha_b = "2" * 64
+    same_body_etag = pc.compare_http("resource", [
+        {**base_row, "peer_ip": "198.51.100.10", "body_bytes": 10, "body_sha256": sha_a,
+         "response_headers": [["etag", '"v1"'], ["last-modified", "Wed, 21 Oct 2026 07:28:00 GMT"]]},
+        {**base_row, "peer_ip": "192.0.2.1", "body_bytes": 10, "body_sha256": sha_a,
+         "response_headers": [["etag", '"v1"'], ["last-modified", "Wed, 21 Oct 2026 07:28:00 GMT"]]},
+    ])
+    assert same_body_etag["origin_status"] == "candidate_matched"
+    assert "header_etag_match" in same_body_etag["matched_signals"]
+
+    diff_body_tls_obj = pc.compare_http("resource", [
+        {**base_row, "peer_ip": "198.51.100.10", "body_bytes": 10, "body_sha256": sha_a,
+         "tls_verified": True, "certificate_sha256": "a" * 64, "certificate_san": ["api.example.test"],
+         "response_headers": [["x-oss-hash-crc64ecma", "99"]]},
+        {**base_row, "peer_ip": "192.0.2.1", "body_bytes": 10, "body_sha256": sha_b,
+         "tls_verified": True, "certificate_sha256": "a" * 64, "certificate_san": ["api.example.test"],
+         "response_headers": [["x-oss-hash-crc64ecma", "99"]]},
+    ])
+    assert diff_body_tls_obj["outcome"] == "resource_bytes_differ"
+    assert diff_body_tls_obj["origin_status"] == "candidate_matched"
+    assert pt._signal_families(
+        ["body_sha256_match", "header_etag_match", "header_last_modified_match"]
+    ) == {"body"}
+    assert pt.aggregate_origin_status([
+        {"check": "tls", "origin_status": "candidate_matched", "peer_ip": "192.0.2.1", "matched_signals": ["tls_match"]},
+        {**diff_body_tls_obj, "peer_ip": "192.0.2.1"},
+    ]) == "candidate_matched"
+
+    missing_bytes = pc.compare_http("resource", [
+        {**base_row, "peer_ip": "198.51.100.10", "body_sha256": sha_a},
+        {**base_row, "peer_ip": "192.0.2.1", "body_sha256": sha_a},
+    ])
+    assert missing_bytes["outcome"] == "resource_bytes_differ"
+

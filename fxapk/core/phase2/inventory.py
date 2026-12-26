@@ -781,6 +781,26 @@ def _provenance_matches(candidate: ReviewCandidate, provenance: Mapping[str, Any
     return all(provenance.get(key) == value for key, value in expected.items())
 
 
+def _phase1_provenance_matches(
+    candidate: ReviewCandidate, provenance: Mapping[str, Any]
+) -> bool:
+    from fxapk.core.phase2.provenance import Phase1Provenance, ProvenanceError
+
+    try:
+        parsed = Phase1Provenance.from_dict(dict(provenance))
+    except ProvenanceError:
+        return False
+    if parsed.candidate_id is None:
+        return False
+    return (
+        parsed.candidate_id == candidate.candidate_id
+        and parsed.package_id == candidate.package_id
+        and parsed.manifest_sha256 == candidate.manifest_sha256
+        and parsed.report_relpath == candidate.report_relpath
+        and parsed.evidence_id == candidate.evidence_id
+    )
+
+
 def _resolve_clue_candidate(
     clue: Mapping[str, Any],
     candidates: Mapping[str, ReviewCandidate],
@@ -795,8 +815,16 @@ def _resolve_clue_candidate(
             clue_id=clue_id,
         ))
         return None
-    raw_candidate_id = provenance.get("candidate_id")
-    if isinstance(raw_candidate_id, str) and raw_candidate_id:
+    if "candidate_id" in provenance:
+        raw_candidate_id = provenance.get("candidate_id")
+        if not isinstance(raw_candidate_id, str) or not raw_candidate_id:
+            blockers.append(_coverage_issue(
+                "malformed_candidate_id",
+                "clue provenance candidate_id must be a non-empty string",
+                "regenerate the clue provenance from the immutable package",
+                clue_id=clue_id,
+            ))
+            return None
         candidate = candidates.get(raw_candidate_id)
         if candidate is None:
             blockers.append(_coverage_issue(
@@ -805,7 +833,9 @@ def _resolve_clue_candidate(
                 candidate_id=raw_candidate_id, clue_id=clue_id,
             ))
             return None
-        if not _provenance_matches(candidate, provenance):
+        if not _provenance_matches(candidate, provenance) and not _phase1_provenance_matches(
+            candidate, provenance
+        ):
             blockers.append(_coverage_issue(
                 "provenance_mismatch", "expanded clue provenance contradicts candidate",
                 "regenerate provenance from the selected candidate",

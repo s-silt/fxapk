@@ -764,3 +764,10 @@ def test_attach_scrubs_wss_userinfo_protocol_relative_relative_paths_and_lead_fi
     assert "wss://ws.example.com:8443/live" in blob
     assert "//cdn.example.com/cfg.js" in blob
     assert "apiPath=/v1/login" in blob
+    assert mod._strip_url_query("https://api.example.test/v1/login;jsessionid=JSESS777?a=1#h") == (
+        "https://api.example.test/v1/login"
+    )
+    assert "eyJ9.eyJ9.s" not in mod._strip_url_query("https://api.example.test/v1/eyJ9.eyJ9.s")
+    assert "BadPass" not in mod._strip_url_query("https://u:BadPass@[invalid/p")
+    assert mod._scrub_config_value("mch_id=MCH_KEEP_99") == "mch_id=MCH_KEEP_99"
+    assert mod._scrub_config_value("password=SecretValue99") == "password=[REDACTED]"

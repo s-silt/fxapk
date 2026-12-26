@@ -386,10 +386,7 @@ class ContactsAnalyzer(BaseAnalyzer):
                 "未验证：passive 模式未发 getMe（用接料人 token 主动触其 live bot 会在对方侧留下可观测痕迹）；"
                 "如确需在线核验请显式 --mode authorized-active。"
             )
-        return (
-            "未验证：静态分析阶段不发起网络请求；Telegram getMe 核验已迁入授权主动富化阶段"
-            "（经 pinned_transport 执行）。"
-        )
+        return _AUTHORIZED_ACTIVE_PENDING_NOTE
 
     def _maybe_getme(self, token: str, ctx: "AnalysisContext") -> str:
         """Telegram bot token 在线核验（仅限授权主动富化阶段调用，默认 OFF）。"""
@@ -410,7 +407,7 @@ class ContactsAnalyzer(BaseAnalyzer):
         """
         import json as _json
 
-        if not token or any(ch in token for ch in "/?#\\ \t\r\n"):
+        if not isinstance(token, str) or not _is_valid_bot_token(token):
             return None
         url = f"https://{_TELEGRAM_API_HOST}/bot{token}/getMe"
         session: Any = None
@@ -649,9 +646,17 @@ def _webhook_vendor(url: str) -> str | None:
     return None
 
 
+_AUTHORIZED_ACTIVE_PENDING_NOTE = (
+    "未验证：静态分析阶段不发起网络请求；待授权主动富化阶段（经 pinned_transport）执行 Telegram getMe 核验。"
+)
+_MAX_GETME_VERIFY = 8
+
+
 def enrich_telegram_bot_leads(leads: list[Lead], config: Any) -> int:
     """授权主动富化入口：仅在 ``online=True`` 且 ``authorized-active`` 下执行 getMe 核验。"""
     if not bool(getattr(config, "online", False)):
+        return 0
+    if bool(getattr(config, "enrichment_dry_run", False)):
         return 0
     if getattr(config, "mode", ANALYSIS_MODE_PASSIVE) != ANALYSIS_MODE_AUTHORIZED_ACTIVE:
         return 0
@@ -663,11 +668,20 @@ def enrich_telegram_bot_leads(leads: list[Lead], config: Any) -> int:
     for lead in leads:
         if lead.category != LeadCategory.CHANNEL or "Telegram" not in (lead.subject or ""):
             continue
+        if not isinstance(lead.value, str) or not _is_valid_bot_token(lead.value):
+            continue
         existing = lead.notes or ""
         if "getMe 在线验证" in existing:
             continue
+        cleaned = existing.replace(_AUTHORIZED_ACTIVE_PENDING_NOTE, "").strip()
+        if updated >= _MAX_GETME_VERIFY:
+            overflow_note = (
+                f"未验证：超出单轮 Telegram getMe 核验上限（{_MAX_GETME_VERIFY}），保留静态 token 线索待人工核实。"
+            )
+            lead.notes = f"{cleaned} {overflow_note}".strip()
+            continue
         verdict = analyzer._maybe_getme(lead.value, ctx_proxy)
-        lead.notes = f"{existing} {verdict}".strip()
+        lead.notes = f"{cleaned} {verdict}".strip()
         updated += 1
     return updated
 

@@ -149,8 +149,8 @@ def test_valid_32_chain_is_copied_with_command_provenance(tmp_path: Path) -> Non
         assert (out / "input_report" / digest / "report.json").read_bytes() == blob
     pointer = json.loads((out / "report.json").read_text(encoding="utf-8"))
     fresh = pointer["meta"]["supplement_web_input"]
-    assert fresh["source_report_absolute"] == str(report.resolve())
-    assert fresh["source_artifact_base"] == str(base.resolve())
+    assert "source_report_absolute" not in fresh
+    assert "source_artifact_base" not in fresh
     assert (out / fresh["relative_path"]).read_bytes() == report.read_bytes()
     assert not (out / "captures").exists()
 
@@ -171,10 +171,10 @@ def test_repeated_chain_keeps_bytes_and_source_bases(tmp_path: Path) -> None:
     assert (second / old["relative_path"]).read_bytes() == (first / old["relative_path"]).read_bytes()
     stored = json.loads((second / fresh["relative_path"]).read_bytes())
     assert stored["meta"]["supplement_web_input"] == old
-    assert old["source_report_absolute"] == str(original.resolve())
-    assert old["source_artifact_base"] == str(original.parent.resolve())
-    assert fresh["source_report_absolute"] == str((first / "report.json").resolve())
-    assert fresh["source_artifact_base"] == str(first.resolve())
+    assert "source_report_absolute" not in old
+    assert "source_artifact_base" not in old
+    assert "source_report_absolute" not in fresh
+    assert "source_artifact_base" not in fresh
     assert stored["leads"][0]["source_refs"][0]["location"] == "captures/floor.pcap"
     assert second_report["leads"][0]["source_refs"][0]["location"] == "captures/floor.pcap"
     assert not (second / "captures" / "floor.pcap").exists()

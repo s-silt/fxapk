@@ -2061,3 +2061,30 @@ def test_capture_quality_unknown_identity_cannot_be_complete() -> None:
     assert legacy["dynamic_status"] == CLOSURE_COMPLETE
     # 判据必须透传进返回体，否则闭环门二次求值时丢失（S2 踩过的空接线）
     assert unknown["capture_apk_identity_which"] == "unknown"
+
+
+def test_assemble_target_closure_unwraps_ipv4_mapped_runtime_remote_ip() -> None:
+    """Android tcp6 以 ::ffff:a.b.c.d 形态记录 IPv4 时，子 IP 实连判定必须正常匹配。"""
+    from fxapk.core.closure.layers import assemble_target_closure
+
+    ep = Endpoint(
+        value="mapped.example.test",
+        kind="domain",
+        evidences=[Evidence(source="runtime", location="capture.pcap", snippet="hit")],
+        enrichment={
+            "dns": {"ips": ["198.51.100.10", "198.51.100.20"]},
+            "runtime": {
+                "seen": True,
+                "target_attributed": True,
+                "remote_endpoints": ["[::ffff:198.51.100.10]:443"],
+            },
+            "resolved_ip_enrichment": {
+                "198.51.100.10": {"asn": {"asn": "AS64500", "org": "HostA"}},
+                "198.51.100.20": {"asn": {"asn": "AS64500", "org": "HostA"}},
+            },
+        },
+    )
+    cl = assemble_target_closure(ep)
+    by_ip = {row["value"]: row for row in cl["resolved_ip_targets"]}
+    assert by_ip["198.51.100.10"]["layers"]["runtime_evidence"]["status"] == CLOSURE_COMPLETE
+    assert by_ip["198.51.100.20"]["layers"]["runtime_evidence"]["status"] != CLOSURE_COMPLETE

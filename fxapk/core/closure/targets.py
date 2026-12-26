@@ -9,6 +9,8 @@ FOFA 命名行解析（``_FOFA_FIELDS`` / ``_parse_fofa_row``）与运行时信�
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fxapk.core import infra
@@ -38,6 +40,221 @@ _KNOWN_DOWNGRADE_SOURCES = (
     DOWNGRADE_SNI_MASQUERADE,
     DOWNGRADE_SOURCE_TIER,
 )
+_DOWNSTREAM_CLOSURE_SOURCES = frozenset({"origin-check", "subpoena-return"})
+_SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _ev_field(evidence: object, name: str, default: Any = None) -> Any:
+    return evidence.get(name, default) if isinstance(evidence, Mapping) else getattr(evidence, name, default)
+
+
+def _is_case_scope(evidence: object) -> bool:
+    raw = _ev_field(evidence, "scope")
+    val = raw.value if isinstance(raw, EvidenceScope) else raw
+    return val == EvidenceScope.CASE_EVIDENCE.value
+
+
+def _safe_match(kind: str, value: str) -> str | None:
+    try:
+        return _match_value(kind, value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _origin_check_verified(check_id: str, endpoint: Endpoint, key: tuple[str, str]) -> bool:
+    enrichment = endpoint.enrichment if isinstance(endpoint.enrichment, Mapping) else {}
+    rows = enrichment.get("origin_checks")
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("origin_status") != "confirmed" or row.get("check_id") != check_id:
+            continue
+        if "target" in row or "reference_host" in row:
+            raw_target = row.get("target")
+            raw_ref = row.get("reference_host")
+            matched = False
+            if isinstance(raw_target, str) and raw_target.strip():
+                matched = _safe_match(endpoint.kind, raw_target.strip()) == key[1]
+            if not matched and endpoint.kind == "domain" and isinstance(raw_ref, str) and raw_ref.strip():
+                matched = _safe_match("domain", raw_ref.strip()) == key[1]
+            if not matched:
+                continue
+        return True
+    return False
+
+
+def _verified_root_targets(report: Report) -> set[tuple[str, str]]:
+    """Return normalized ``(kind, match_key)`` roots backed by direct or confirmed-origin evidence."""
+    from fxapk.core import subpoena_return as sr
+
+    endpoints_by_key: dict[tuple[str, str], list[Endpoint]] = {}
+    for ep in report.endpoints:
+        sr_key = sr._normalized_target_key(ep.kind, ep.value)
+        if sr_key is not None:
+            endpoints_by_key.setdefault(sr_key, []).append(ep)
+
+    def _eligible_for_root(ref: object, matching_eps: list[Endpoint]) -> bool:
+        if not _is_case_scope(ref):
+            return False
+        src = _ev_field(ref, "source", "")
+        if src == "subpoena-return":
+            return False
+        if src != "origin-check":
+            return True
+        prov = _ev_field(ref, "provenance")
+        if not isinstance(prov, Mapping) or prov.get("verified") is not True:
+            return False
+        check_id = prov.get("check_id")
+        if not isinstance(check_id, str) or not _SHA256_LOWER_RE.fullmatch(check_id):
+            return False
+        for ep in matching_eps:
+            norm = _safe_match(ep.kind, ep.value)
+            if norm is not None and _origin_check_verified(check_id, ep, (ep.kind, norm)):
+                return True
+        return False
+
+    roots: set[tuple[str, str]] = set()
+    for sr_key, eps in endpoints_by_key.items():
+        for ep in eps:
+            eligible = [ref for ref in ep.evidences if _eligible_for_root(ref, [ep])]
+            if admitted_refs(eligible, "lead_priority"):
+                roots.add(sr_key)
+                break
+    for lead in report.leads:
+        sr_key = sr._normalized_target_key(lead.category.value, lead.value)
+        if sr_key is None or sr_key in roots:
+            continue
+        matching_eps = endpoints_by_key.get(sr_key, [])
+        eligible = [ref for ref in lead.source_refs if _eligible_for_root(ref, matching_eps)]
+        if admitted_refs(eligible, "lead_priority"):
+            roots.add(sr_key)
+    return roots
+
+
+def _verified_subpoena_entries(
+    report: Report, meta: Mapping[str, Any]
+) -> list[tuple[str, str, set[tuple[str, str]]]]:
+    """Return ``(return_id, claims_sha256, bound_target_keys)`` for verified sealed returns."""
+    from fxapk.core import subpoena_return as sr
+
+    chain_raw = meta.get(sr.CHAIN_META_KEY)
+    if not isinstance(chain_raw, Mapping):
+        return []
+    raw_returns = chain_raw.get("returns")
+    if (
+        chain_raw.get("schema_version", sr.SCHEMA_VERSION) != sr.SCHEMA_VERSION
+        or not isinstance(raw_returns, list)
+        or not raw_returns
+        or not all(isinstance(r, Mapping) for r in raw_returns)
+        or not sr._chain_within_budget(raw_returns)
+    ):
+        return []
+    raw_case = meta.get("case_id")
+    try:
+        report_case_id = sr.normalize_case_id(raw_case) if isinstance(raw_case, str) else ""
+    except ValueError:
+        report_case_id = ""
+    raw_sample = meta.get("sample_sha256")
+    report_sample_sha = str(raw_sample).lower() if sr._is_nonzero_sha256(raw_sample) else ""
+    verified = sr._verify_persisted_chain(
+        raw_returns,
+        report_case_id=report_case_id,
+        report_sample_sha=report_sample_sha,
+        root_targets=_verified_root_targets(report),
+    )
+    verified_by_id: dict[str, Mapping[str, Any]] = {}
+    for item in verified:
+        if (
+            item.get("locally_verified") is True
+            and item.get("claims_bound") is True
+            and item.get("independently_authenticated") is True
+            and item.get("review_only") is False
+        ):
+            ret_id = str(item.get("return_id") or "")
+            if ret_id:
+                verified_by_id[ret_id] = item
+
+    def _add_pair(out: set[tuple[str, str]], kind_raw: object, val_raw: object) -> None:
+        if not isinstance(kind_raw, str) or not isinstance(val_raw, str):
+            return
+        k = kind_raw.strip().lower()
+        v = val_raw.strip()
+        if k not in {"domain", "ip"} or not v:
+            return
+        norm = _safe_match(k, v)
+        if norm is not None:
+            out.add((k, norm))
+
+    def _add_origin(out: set[tuple[str, str]], block: object) -> None:
+        if not isinstance(block, Mapping):
+            return
+        _add_pair(out, block.get("kind"), block.get("value"))
+        raw_ips = block.get("ips")
+        if isinstance(raw_ips, list):
+            for ip_val in raw_ips:
+                _add_pair(out, "ip", ip_val)
+        _add_pair(out, block.get("target_kind"), block.get("target_value"))
+
+    entries: list[tuple[str, str, set[tuple[str, str]]]] = []
+    for ret_id, item in verified_by_id.items():
+        claims_sha = str(item.get("claims_sha256") or "").lower()
+        if not _SHA256_LOWER_RE.fullmatch(claims_sha):
+            continue
+        bound: set[tuple[str, str]] = set()
+        pt = item.get("parent_target")
+        if isinstance(pt, Mapping):
+            _add_pair(bound, pt.get("kind"), pt.get("value"))
+        _add_origin(bound, item.get("resolved_origin"))
+        top_op = item.get("resolved_operator")
+        if isinstance(top_op, Mapping):
+            _add_pair(bound, top_op.get("target_kind"), top_op.get("target_value"))
+        for hop in item.get("hops", []) if isinstance(item.get("hops"), list) else ():
+            if not isinstance(hop, Mapping):
+                continue
+            _add_pair(bound, hop.get("target_kind"), hop.get("target_value"))
+            _add_origin(bound, hop.get("resolved_origin"))
+            h_op = hop.get("resolved_operator")
+            if isinstance(h_op, Mapping):
+                _add_pair(bound, h_op.get("target_kind"), h_op.get("target_value"))
+        entries.append((ret_id, claims_sha, bound))
+    return entries
+
+
+def _downstream_ref_verified(
+    evidence: object,
+    *,
+    endpoint: Endpoint,
+    key: tuple[str, str],
+    get_subpoena: Callable[[], list[tuple[str, str, set[tuple[str, str]]]]],
+) -> bool:
+    source = _ev_field(evidence, "source", "")
+    if source not in _DOWNSTREAM_CLOSURE_SOURCES:
+        return True
+    provenance = _ev_field(evidence, "provenance")
+    if not isinstance(provenance, Mapping) or provenance.get("verified") is not True:
+        return False
+    if source == "origin-check":
+        check_id = provenance.get("check_id")
+        if not isinstance(check_id, str) or not _SHA256_LOWER_RE.fullmatch(check_id):
+            return False
+        return _origin_check_verified(check_id, endpoint, key)
+    claims_sha = provenance.get("claims_sha256")
+    if not isinstance(claims_sha, str) or not _SHA256_LOWER_RE.fullmatch(claims_sha):
+        return False
+    ret_id_present = "return_id" in provenance
+    ret_id = provenance.get("return_id")
+    if ret_id_present and (not isinstance(ret_id, str) or not ret_id):
+        return False
+    for entry_ret_id, entry_sha, entry_targets in get_subpoena():
+        if entry_sha != claims_sha:
+            continue
+        if ret_id_present and entry_ret_id != ret_id:
+            continue
+        if key in entry_targets:
+            return True
+    return False
 
 
 #: FOFA 数组行的字段顺序（与富化器 ``multisource.FOFA_QUERY_FIELDS`` 查询串**逐字段同序**——
@@ -232,6 +449,8 @@ def _select_targets_with_stats(report: Report, max_targets: int) -> tuple[list[E
     repack_excluded = 0
 
     lead_rank: dict[tuple[str, str], int] = {}
+    lead_admitted_refs: dict[tuple[str, str], list[Any]] = {}
+    lead_case_downstream: set[tuple[str, str]] = set()
     lead_case_evidence: set[tuple[str, str]] = set()
     # 形态存疑（Lead.shape_uncertain）的值：仍参选，但排在同档正常候选之后。
     # ★取"任一条 lead 不存疑即不存疑"：同值多条 lead 时，只要有一条是靠地址性证据立住的，
@@ -268,9 +487,27 @@ def _select_targets_with_stats(report: Report, max_targets: int) -> tuple[list[E
             continue
         key = (lead.category.value.lower(), _match_value(lead.category.value, lead.value))
         lead_rank[key] = min(lead_rank.get(key, 9), {"HIGH": 0, "MEDIUM": 1, "LOW": 2}.get(lead.confidence.value, 3))
-        if admitted_refs(lead.source_refs, "closure_candidate"):
-            lead_case_evidence.add(key)
+        for ref in lead.source_refs:
+            if _ev_field(ref, "source", "") in _DOWNSTREAM_CLOSURE_SOURCES and _is_case_scope(ref):
+                lead_case_downstream.add(key)
+                break
+        admitted = admitted_refs(lead.source_refs, "closure_candidate")
+        if admitted:
+            lead_admitted_refs.setdefault(key, []).extend(admitted)
+            if any(
+                _ev_field(ref, "source", "") not in _DOWNSTREAM_CLOSURE_SOURCES
+                for ref in admitted
+            ):
+                lead_case_evidence.add(key)
         (shape_suspect if getattr(lead, "shape_uncertain", False) else shape_ok).add(key)
+
+    subpoena_cache: list[tuple[str, str, set[tuple[str, str]]]] | None = None
+
+    def get_subpoena() -> list[tuple[str, str, set[tuple[str, str]]]]:
+        nonlocal subpoena_cache
+        if subpoena_cache is None:
+            subpoena_cache = _verified_subpoena_entries(report, meta)
+        return subpoena_cache
 
     candidates: list[tuple[Endpoint, int, bool]] = []
     scope_excluded = 0
@@ -282,11 +519,31 @@ def _select_targets_with_stats(report: Report, max_targets: int) -> tuple[list[E
         if key not in lead_rank:
             continue
         # 批量/跨案参考与旧版未说明作用域的材料可以留在报告中供复核，但不能独立占用
-        # 当前案件闭环目标名额。混合证据只要有一条 case_evidence 即可继续。
-        if not has_case_evidence(endpoint.evidences) and key not in lead_case_evidence:
-            scope_excluded += 1
+        # 闭环目标名额；origin-check / subpoena-return 必须交叉回查报告权威账本防自述伪造。
+        verified_ep_evidences: list[Any] = []
+        unverified_ep_case_downstream = False
+        for ev in endpoint.evidences:
+            if _downstream_ref_verified(ev, endpoint=endpoint, key=key, get_subpoena=get_subpoena):
+                verified_ep_evidences.append(ev)
+            elif _is_case_scope(ev):
+                unverified_ep_case_downstream = True
+        has_verified_lead = key in lead_case_evidence
+        unverified_lead_downstream = False
+        if not has_verified_lead:
+            for ref in lead_admitted_refs.get(key, ()):
+                if _downstream_ref_verified(ref, endpoint=endpoint, key=key, get_subpoena=get_subpoena):
+                    has_verified_lead = True
+                    break
+                unverified_lead_downstream = True
+            if not has_verified_lead and key in lead_case_downstream:
+                unverified_lead_downstream = True
+        if not has_case_evidence(verified_ep_evidences) and not has_verified_lead:
+            if unverified_ep_case_downstream or unverified_lead_downstream:
+                admission_excluded += 1
+            else:
+                scope_excluded += 1
             continue
-        if evaluate_usage(endpoint.evidences, "closure_candidate")["state"] != "allowed" and key not in lead_case_evidence:
+        if evaluate_usage(verified_ep_evidences, "closure_candidate")["state"] != "allowed" and not has_verified_lead:
             admission_excluded += 1
             continue
         candidates.append((endpoint, lead_rank[key], key in shape_suspect and key not in shape_ok))

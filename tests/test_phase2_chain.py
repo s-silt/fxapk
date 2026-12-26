@@ -253,3 +253,11 @@ def test_deleted_decision_ledger_is_not_an_empty_ledger(tmp_path: Path) -> None:
     assert not ledger.exists()
     assert not receipt_path.exists()
     assert coverage["decisions_sha256"] == sha256_hex(b"")
+
+
+def test_b1_7_chain_report_schema_version_matches_models() -> None:
+    from fxapk.core.models import REPORT_SCHEMA_VERSION
+    from fxapk.core.phase2.chain import SCHEMA_VERSIONS
+
+    assert SCHEMA_VERSIONS["report"] == REPORT_SCHEMA_VERSION == "1.3"
+    assert schema_document("report")["properties"]["schema_version"] == {"const": "1.3"}
