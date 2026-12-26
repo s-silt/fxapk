@@ -37,6 +37,62 @@ from fxapk.core.models import (
 )
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Under ``--dist worksteal``, start every worker's share with a balanced slice of heavy tests.
+
+    Runs last so that ``-k`` / ``--deselect`` have already removed items and the slice boundaries
+    computed here are the ones xdist will use.
+
+    worksteal first hands each of the N workers one contiguous slice of the collection, sized
+    ``remaining // workers_left``, and later steals only from the tail of a busy worker's queue
+    (https://github.com/pytest-dev/pytest-xdist/blob/v3.9.0/src/xdist/scheduler/worksteal.py).
+    A long test that sits late in a slice therefore runs alone at the end of the session. Items
+    marked ``heavy`` are packed into N buckets by declared cost (largest first, items sharing a
+    ``group`` stay together and run in one process) and each bucket opens one slice. Only the order
+    changes; the collected set is identical on every worker and in every run. Workers reset
+    ``config.option.dist`` to ``"no"`` (``setup_config`` in
+    https://github.com/pytest-dev/pytest-xdist/blob/v3.9.0/src/xdist/remote.py), so the mode is read
+    from the controller's argv that xdist forwards as ``workerinput["mainargv"]``.
+    """
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT") or 0)
+    argv = list(getattr(config, "workerinput", {}).get("mainargv") or ())
+    worksteal = "--dist=worksteal" in argv or any(
+        a == "--dist" and b == "worksteal" for a, b in zip(argv, argv[1:])
+    )
+    if workers < 2 or not worksteal:
+        return
+    units: dict[str, list[pytest.Item]] = {}
+    cost: dict[str, float] = {}
+    rest: list[pytest.Item] = []
+    for item in items:
+        mark = item.get_closest_marker("heavy")
+        if mark is None:
+            rest.append(item)
+            continue
+        key = str(mark.kwargs.get("group") or item.nodeid)
+        units.setdefault(key, []).append(item)
+        cost[key] = max(cost.get(key, 0.0), float(mark.kwargs["seconds"]))
+    if not units:
+        return
+    buckets: list[list[pytest.Item]] = [[] for _ in range(workers)]
+    load = [0.0] * workers
+    for key in sorted(units, key=lambda k: (-cost[k], k)):
+        target = min(range(workers), key=lambda i: (load[i], i))
+        buckets[target].extend(units[key])
+        load[target] += cost[key]
+    ordered: list[pytest.Item] = []
+    remaining, taken = len(items), 0
+    for index, bucket in enumerate(buckets):
+        size = remaining // (workers - index)
+        remaining -= size
+        fill = max(0, size - len(bucket))
+        ordered += bucket + rest[taken:taken + fill]
+        taken += fill
+    ordered += rest[taken:]
+    items[:] = ordered
+
+
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Move the import/collection heap out of later full collections.
 

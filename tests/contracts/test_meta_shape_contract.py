@@ -20,6 +20,8 @@ import pytest
 from tests.contracts import meta_scan
 from tests.contracts.meta_shape_scan import ShapeReport, collect_shapes, diff_shapes
 
+pytestmark = pytest.mark.heavy(seconds=60, group="meta-scan")
+
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -33,7 +35,7 @@ def _collected(key: str) -> ShapeReport:
 
 @functools.lru_cache(maxsize=None)
 def _repo_scan() -> meta_scan.ScanResult:
-    return meta_scan.scan_repository(_repo_root())
+    return meta_scan.shared_repository_scan(_repo_root())
 
 
 # --- 主契约 -----------------------------------------------------------------
