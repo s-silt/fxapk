@@ -46,8 +46,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     worksteal first hands each of the N workers one contiguous slice of the collection, sized
     ``remaining // workers_left``, and later steals only from the tail of a busy worker's queue
-    (https://pytest-xdist.readthedocs.io/en/stable/distribution.html,
-    https://github.com/pytest-dev/pytest-xdist/blob/v3.9.0/src/xdist/scheduler/worksteal.py).
+    (https://github.com/pytest-dev/pytest-xdist/blob/v3.9.0/src/xdist/scheduler/worksteal.py).
     A long test that sits late in a slice therefore runs alone at the end of the session. Items
     marked ``heavy`` are packed into N buckets by declared cost (largest first, items sharing a
     ``group`` stay together and run in one process) and each bucket opens one slice. Only the order
