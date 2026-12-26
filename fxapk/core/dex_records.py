@@ -17,7 +17,7 @@ from fxapk.core.observations import DexStringRecord
 
 @dataclass(frozen=True)
 class DecodeLimits:
-    records: int = 200_000
+    records: int = 1_000_000
     record_chars: int = 32 * 1024 * 1024
     total_chars: int = 64 * 1024 * 1024
 
@@ -86,6 +86,7 @@ def collect_dex_records(
             # Skip the remainder of this member, preserving other sources' turns.
             continue
         reserved += upper
+        charge = upper
         try:
             if isinstance(item, str):
                 value = item
@@ -94,9 +95,12 @@ def collect_dex_records(
             else:
                 value = item.get()
             if not isinstance(value, str) or len(value) > upper:
+                reserved -= upper
                 row["status"] = "partial"
                 row["reason_codes"].append("decoder_contract_violation")
                 continue
+            reserved += len(value) - upper
+            charge = len(value)
             # strings enumerates STRING_DATA_ITEM, not STRING_ID_ITEM.
             offset = getattr(item, "offset", None)
             locator = (
@@ -106,6 +110,7 @@ def collect_dex_records(
             records.append(DexStringRecord(value, provenance, locator))
             row["decoded"] += 1
         except Exception as exc:
+            reserved -= charge
             row.update(status="partial", error_type=type(exc).__name__)
             row["reason_codes"].append("string_decode_failed")
         if row.get("available_records") != row["visited"]:

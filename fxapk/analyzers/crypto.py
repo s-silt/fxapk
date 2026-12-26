@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 _RULES_NAME = "crypto"
 
 # DEX / 资源字符串扫描上限：样本字符串池可能很大，避免极端情况扫描过久。
-_MAX_STRINGS = 300_000
+_MAX_STRINGS = 1_500_000
 
 # 证据片段截断长度。
 _SNIPPET_MAX = 200

@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 _RULES_NAME = "sensitive_api"
 
 # DEX 字符串扫描上限（与 sdk_fingerprint 同口径）。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 
 # severity 降级阶梯（require_class 未命中时降一级，避免同名字符串误报当实调）。
 _DOWNGRADE = {

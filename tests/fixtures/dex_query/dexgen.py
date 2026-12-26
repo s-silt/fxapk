@@ -110,9 +110,11 @@ def build_dex(
     if len(version) != 3 or not version.isdigit():
         raise ValueError("DEX 版本必须是三位数字")
     strings: list[str] = []
+    seen: set[str] = set()
 
     def add_string(text: str) -> None:
-        if text not in strings:
+        if text not in seen:
+            seen.add(text)
             strings.append(text)
 
     def shorty_text(return_type: str, params: tuple[str, ...]) -> str:

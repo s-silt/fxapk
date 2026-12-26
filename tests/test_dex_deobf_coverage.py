@@ -2,7 +2,7 @@
 
 Functional assertions pin the deobfuscator clock (``frozen_clock``) and run on production defaults;
 the wall-clock behaviour is driven by explicit fake clocks; ``test_real_clock_*`` keep a real-time
-acceptance check on the default 250 ms budget.
+acceptance check on a 250 ms budget (the production default is larger).
 """
 
 from __future__ import annotations
@@ -348,12 +348,29 @@ def test_scan_work_grows_linearly_with_method_length(monkeypatch: pytest.MonkeyP
     assert work[1024] <= work[64] * 16 * 1.25, work
 
 
-def test_real_clock_default_budget_recovers_the_64_candidate_sample() -> None:
+def test_real_clock_250ms_budget_recovers_the_64_candidate_sample() -> None:
     raw, _ = _dex([("m", 64, _SECRET)])
-    recs, stats = deobfuscate_dex_bytes(raw)
+    recs, stats = deobfuscate_dex_bytes(raw, budget=DeobfBudget(max_wall_sec=0.250))
     assert len(recs) == 64
     assert stats["budget_exhausted"] is False
     assert _gaps(stats) == {}
+
+
+def test_default_budget_reaches_a_target_after_5000_methods(monkeypatch: pytest.MonkeyPatch) -> None:
+    cls = "Lcom/example/obf/Wide;"
+    names = [f"a{i:05d}" for i in range(5000)] + ["z"]
+    b = _MiniDexBuilder()
+    b.add_type("[B")
+    spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, name, (), "V", 0x0009, 8, 0, 0) for name in names])
+    b.add_class(spec)
+    _s, t_idx, _p, _f, _m = b.finalize_indices()
+    for method in spec.methods:
+        method.words = _loop_words(t_idx["[B"], 1) if method.name == "z" else [0x000E]
+    frozen_clock(monkeypatch)
+    recs, stats = deobfuscate_dex_bytes(b.build())
+    assert [r.value for r in recs] == [_SECRET]
+    assert stats["methods_attempted"] == 5001
+    assert "method_cap" not in str(_gaps(stats))
 
 
 def test_internal_error_is_a_counted_gap_not_a_clean_pass(monkeypatch: pytest.MonkeyPatch) -> None:

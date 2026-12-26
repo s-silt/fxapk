@@ -93,7 +93,7 @@ _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
     "登录 IP 与设备信息",
 )
 
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 _MAX_RESOURCE_FILES = 2_000
 _MAX_RESOURCE_BYTES = 512 * 1024
 # 每个类型最多产出的联系方式 Lead 数（防止极端样本刷屏）。

@@ -49,6 +49,57 @@ def test_total_budget_precedes_decoder_and_exact_count_is_complete():
     assert exact["status"] == "complete"
 
 
+def test_total_budget_charges_decoded_length_not_pre_decode_bound():
+    items = [Item(b"one"), Item(b"two"), Item(b"six")]
+    records, ledger = collect_dex_records(
+        [(SimpleNamespace(strings=items), {})], DecodeLimits(total_chars=50),
+    )
+    assert [record.value for record in records] == ["one", "two", "six"]
+    assert ledger["status"] == "complete"
+    assert ledger["reserved_chars"] == 9
+    _, tight = collect_dex_records(
+        [(SimpleNamespace(strings=[Item(b"one"), Item(b"two"), Item(b"six")]), {})], DecodeLimits(total_chars=49),
+    )
+    assert tight["decoded"] == 2 and tight["members"][0]["reason_codes"] == ["total_char_budget"]
+
+
+def test_failed_decode_releases_its_reservation():
+    class Broken(Item):
+        def get(self):
+            raise ValueError("bad")
+
+    records, ledger = collect_dex_records(
+        [(SimpleNamespace(strings=[Broken(b"xx"), Item(b"one")]), {})], DecodeLimits(total_chars=44),
+    )
+    assert [record.value for record in records] == ["one"]
+    assert ledger["reserved_chars"] == 3
+    assert ledger["members"][0]["reason_codes"] == ["string_decode_failed"]
+
+
+def test_decoder_contract_violation_releases_its_reservation():
+    class NotText(Item):
+        def get(self):
+            return 123
+
+    sources = [
+        (SimpleNamespace(strings=[NotText(b"xx")]), {"member_path": "classes.dex"}),
+        (SimpleNamespace(strings=[Item(b"one")]), {"member_path": "classes2.dex"}),
+    ]
+    records, ledger = collect_dex_records(sources, DecodeLimits(total_chars=44))
+    assert [record.value for record in records] == ["one"]
+    assert ledger["reserved_chars"] == 3
+    assert {tuple(row["reason_codes"]) for row in ledger["members"]} == {("decoder_contract_violation",), ()}
+
+
+def test_default_limits_decode_string_pools_beyond_former_200k_cap():
+    n = 250_000
+    records, ledger = collect_dex_records(
+        [(SimpleNamespace(strings=[f"Lcom/vendor/pkg/Cls{i:06d};" for i in range(n)]), {})], DecodeLimits(),
+    )
+    assert len(records) == n
+    assert ledger["status"] == "complete"
+
+
 def test_source_reordering_preserves_fair_schedule():
     sources = [
         (SimpleNamespace(strings=[Item(b"real")] * 3), {"member_path": "classes.dex"}),

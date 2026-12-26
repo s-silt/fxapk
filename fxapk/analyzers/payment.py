@@ -101,7 +101,7 @@ _DEFAULT_WHERE = "对应第三方支付 / 清算机构与结算开户银行"
 _DEFAULT_SUBJECT = "待核（疑似收款主体）"
 
 # DEX 字符串扫描上限：样本字符串池可能很大，避免极端情况扫描过久。
-_MAX_DEX_STRINGS = 200_000
+_MAX_DEX_STRINGS = 1_000_000
 # 文本资源扫描：限制读取的文件数与单文件大小，避免大体积资源拖慢。
 _MAX_RESOURCE_FILES = 2_000
 _MAX_RESOURCE_BYTES = 512 * 1024
