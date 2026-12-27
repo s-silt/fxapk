@@ -19,6 +19,7 @@ from fxapk.core.source_status import provider_payload_if_hit
 NRD_WINDOW_SECONDS = 30 * 86400
 #: 授权模式下源站核查附加的非标端口。
 AUTHORIZED_EXTRA_PORTS = (8443, 8080, 2083, 2087, 8888)
+ERROR_PAGE_PROBE_PATH = "/fxapk-origin-check-absent"
 
 
 def signing_reference_epoch(meta: Mapping[str, Any]) -> int | None:
@@ -330,7 +331,7 @@ def build_origin_check_plan(
 
     候选三类，均排除该域名当前解析到的 IP 与自身是边缘的 IP：历史解析里离线规则不认作边缘的
     IP；与该域名同 TLS 叶子公钥的 IP；与该域名当前解析节点同 HTTP 标题的 IP。授权模式下
-    逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对）。
+    逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对），以及一个不存在路径的错误页骨架比对。
     """
     from fxapk.core.closure.routing import _parent_edge_ips
 
@@ -393,7 +394,7 @@ def build_origin_check_plan(
                 "--case-id <案件编号> --source-note <候选来源说明> --out <目录>"
                 for port in ports
                 for port_part in ([""] if port == 443 else [f":{port}"])
-                for path in (["/", "/favicon.ico"] if authorized else ["/"])
+                for path in (["/", "/favicon.ico", ERROR_PAGE_PROBE_PATH] if authorized else ["/"])
             ]
             entries.append({
                 "target": value,
@@ -401,7 +402,7 @@ def build_origin_check_plan(
                 **candidates[ip],
                 "ports": ports,
                 "checks": ["tls_leaf_fingerprint", "tls_ja4s", "tls_ja4x", "body_sha256"]
-                + (["favicon_body_sha256"] if authorized else []),
+                + (["favicon_body_sha256", "error_page_skeleton_sha256"] if authorized else []),
                 "executed": False,
                 "commands": commands,
             })
