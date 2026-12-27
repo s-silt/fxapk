@@ -13,11 +13,11 @@ FILE_CEILINGS: dict[str, int] = {
     "fxapk/dynamic/capture.py": 5551,
     "fxapk/dynamic/pcap_ingest.py": 2947,
     "fxapk/dynamic/merge.py": 3048,
-    "fxapk/cli.py": 2147,
+    "fxapk/cli.py": 1995,
 }
 FUNCTION_CEILINGS: dict[str, int] = {
     "fxapk/dynamic/capture.py::_capture": 968,
-    "fxapk/cli.py::analyze": 647,
+    "fxapk/cli.py::analyze": 497,
     "fxapk/dynamic/pcap_ingest.py::merge_into_report_json": 404,
 }
 FILE_SLACK = 40

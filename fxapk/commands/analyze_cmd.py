@@ -13,12 +13,20 @@ from fxapk.core.models import (
 from fxapk.commands._shared import (
     _parse_formats,
 )
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import fxapk.cli as _facade_module
 
 logger = logging.getLogger("fxapk.cli")
+
+META_WRITE_OWNER = "commands.analyze_cmd"
+META_WRITE_CATEGORIES = {
+    'hermes_analysis': 'coverage',
+    'decode_provenance': 'coverage',
+    'visibility': 'signal',
+}
+META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
 
 if TYPE_CHECKING:
@@ -267,3 +275,175 @@ def leak_scan_cmd_impl(
     typer.echo(leakscan.format_findings(findings, strict=strict))
     if leakscan.blocking(findings, strict=strict):
         raise typer.Exit(code=1)
+
+
+def _reconcile_hermes_receipt(
+    report: Report,
+    apk: Path,
+    *,
+    ctx_platform: str,
+    effective_hermes: str,
+    hermes_explicit: bool,
+    hermes_ran_in_pipeline: bool,
+    input_identity_changed: bool,
+    split_input: bool,
+    split_receipt: Any,
+    decode_identity_verified: bool,
+) -> None:
+    """核对并补齐流水线之后的 Hermes 回执、可见性与解码溯源指针（自 ``analyze`` 原样搬出）。"""
+    if effective_hermes != "off" and ctx_platform == "ios" and input_identity_changed:
+        if "hermes_analysis" in report.meta or hermes_explicit:
+            from fxapk.commands.hermes_bridge import _base_receipt as _hermes_base_receipt_ios
+
+            report.meta["hermes_analysis"] = _hermes_base_receipt_ios(
+                status="failed",
+                reason="sample_sha256_mismatch",
+                coverage_gaps=["sample_sha256_mismatch"],
+            )
+            _invalidate_hermes_after_identity_change(report)
+            from fxapk.core.visibility import with_hermes_coverage as _with_hermes_coverage_ios
+
+            coverage_ios = report.meta.get("visibility")
+            if isinstance(coverage_ios, dict):
+                report.meta["visibility"] = _with_hermes_coverage_ios(
+                    coverage_ios, report.meta["hermes_analysis"]
+                )
+            report.meta.pop("decode_provenance", None)
+    elif effective_hermes != "off" and ctx_platform == "android":
+        from fxapk.commands.hermes_bridge import (
+            _base_receipt as _hermes_base_receipt,
+            build_decode_provenance,
+            run_offline_hermes_analysis,
+        )
+        from fxapk.core.hermes_analysis import probe_hermes_candidates, split_receipt_member_hashes
+
+        if input_identity_changed:
+            if "hermes_analysis" in report.meta or hermes_explicit:
+                report.meta["hermes_analysis"] = _hermes_base_receipt(
+                    status="failed",
+                    reason="sample_sha256_mismatch",
+                    coverage_gaps=["sample_sha256_mismatch"],
+                )
+                _invalidate_hermes_after_identity_change(report)
+        elif split_input:
+            split_receipt_hermes = report.meta.get("hermes_analysis")
+            # split 上只有带双哈希的回执可信：ok/partial 却缺 member_sha256 同样作废。
+            if isinstance(split_receipt_hermes, dict) and (
+                "member_sha256" in split_receipt_hermes
+                or split_receipt_hermes.get("status") in ("ok", "partial")
+            ):
+                raw_sources = split_receipt.get("file_sources")
+                verified_file_sources = {
+                    src.get("split_sha256")
+                    for src in (raw_sources.values() if isinstance(raw_sources, dict) else ())
+                    if isinstance(src, dict)
+                }
+                if not (
+                    split_receipt_hermes.get("container_sha256") == report.meta.get("sample_sha256")
+                    and set(split_receipt_member_hashes(split_receipt_hermes)) <= verified_file_sources
+                ):
+                    report.meta["hermes_analysis"] = _hermes_base_receipt(
+                        status="failed",
+                        reason="sample_sha256_mismatch",
+                        coverage_gaps=["sample_sha256_mismatch"],
+                    )
+                    _invalidate_hermes_after_identity_change(report)
+        elif "hermes_analysis" not in report.meta:
+            if hermes_explicit or (
+                not hermes_ran_in_pipeline and any(probe_hermes_candidates(apk, limit=1))
+            ):
+                expected_hermes_sha = report.meta.get("sample_sha256")
+                receipt = run_offline_hermes_analysis(
+                    apk,
+                    expected_sha256=expected_hermes_sha,
+                    split_input=split_input,
+                )
+                if not split_input and (
+                    (receipt.get("status") == "skipped" and receipt.get("reason") == "no_hbc_members")
+                    or receipt.get("status") == "unavailable"
+                ):
+                    from fxapk.core.hermes_analysis import (
+                        MAX_HBC_MEMBERS as _HERMES_MAX_MEMBERS,
+                        _base_metadata as _hermes_v2_metadata,
+                        _resolve_rich_inspector,
+                        scan_hermes_candidates_verified,
+                    )
+
+                    verified_candidates, scan_err = scan_hermes_candidates_verified(
+                        apk,
+                        expected_sha256=str(expected_hermes_sha or ""),
+                    )
+                    if scan_err == "sample_sha256_mismatch":
+                        receipt = _hermes_base_receipt(
+                            status="failed",
+                            reason="sample_sha256_mismatch",
+                            coverage_gaps=["sample_sha256_mismatch"],
+                        )
+                        decode_identity_verified = False
+                        report.analysis_status = "failed"
+                        report.completeness = 0.0
+                    elif scan_err is not None:
+                        prev_gaps = [
+                            g for g in receipt.get("coverage_gaps", []) if isinstance(g, str) and g
+                        ]
+                        prev_skipped = [
+                            m for m in receipt.get("skipped_members", []) if isinstance(m, str) and m
+                        ]
+                        receipt = _hermes_v2_metadata(
+                            status="failed",
+                            reason=scan_err,
+                            member_count=int(receipt.get("member_count", 0) or 0),
+                            skipped_members=prev_skipped,
+                            coverage_gaps=sorted(set(prev_gaps) | {scan_err}),
+                        )
+                    elif verified_candidates:
+                        if receipt.get("status") == "unavailable":
+                            receipt = {
+                                **receipt,
+                                "member_count": len(verified_candidates),
+                                "skipped_members": verified_candidates[:_HERMES_MAX_MEMBERS],
+                            }
+                        else:
+                            rich_inspector, plugin_err = _resolve_rich_inspector()
+                            if rich_inspector is None:
+                                receipt = _hermes_v2_metadata(
+                                    status="unavailable",
+                                    reason=plugin_err,
+                                    member_count=len(verified_candidates),
+                                    skipped_members=verified_candidates[:_HERMES_MAX_MEMBERS],
+                                    coverage_gaps=[plugin_err],
+                                )
+                report.meta["hermes_analysis"] = receipt
+
+        if "hermes_analysis" in report.meta:
+            from fxapk.core.visibility import with_hermes_coverage
+
+            coverage = report.meta.get("visibility")
+            if isinstance(coverage, dict):
+                report.meta["visibility"] = with_hermes_coverage(
+                    coverage, report.meta["hermes_analysis"]
+                )
+
+        if not decode_identity_verified:
+            report.meta.pop("decode_provenance", None)
+        else:
+            from fxapk.core.framework_decode_provenance import project_static_framework_receipts
+
+            pointers = build_decode_provenance(report.meta)
+            seen_pointers = {
+                (row["framework"], row["json_pointer"]) for row in pointers
+            }
+            for receipt in project_static_framework_receipts(report.meta):
+                if receipt["framework"] == "unity_il2cpp":
+                    continue
+                key = (receipt["framework"], receipt["receipt_pointer"])
+                if key not in seen_pointers:
+                    seen_pointers.add(key)
+                    pointers.append({
+                        "framework": receipt["framework"],
+                        "json_pointer": receipt["receipt_pointer"],
+                    })
+            if pointers:
+                report.meta["decode_provenance"] = pointers
+            else:
+                report.meta.pop("decode_provenance", None)
