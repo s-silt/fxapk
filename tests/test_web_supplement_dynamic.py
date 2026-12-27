@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -29,6 +30,7 @@ from fxapk.core.web_supplement_runtime import (
     make_capture_observer,
     static_web_arguments,
 )
+from fxapk.core import web_supplement_runtime as runtime_module
 from fxapk.core.web_supplement import project_for_digest
 from fxapk.dynamic.auto import _web_observer_factory, _window_callbacks
 from fxapk.dynamic import capture as capture_module
@@ -865,6 +867,38 @@ def test_runtime_receipt_keeps_capture_started(monkeypatch: pytest.MonkeyPatch, 
     rounds = report.meta["web_supplement_runtime"]
     assert rounds[-1]["capture_started"] is True
     assert report.meta["web_supplement"]["boundary"]["capture_started"] is True
+
+
+def test_slow_backfill_is_applied_in_finish_not_reported_as_stuck_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    verified = _verified_runtime_bundle(tmp_path)
+    plugin = _Plugin(_Proc(), tmp_path / "round-s" / "web-supplement-cdp", write_ready=True, verified=verified)
+    _install(monkeypatch, plugin)
+    monkeypatch.setattr(runtime_module, "_JOIN_GRACE_SEC", 0.05)
+    real_apply = runtime_module.apply_verified
+    applied_on: list[str] = []
+
+    def slow_apply(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        applied_on.append(threading.current_thread().name)
+        time.sleep(0.5)
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "apply_verified", slow_apply)
+    report = _report()
+    observer = CaptureWindowObserver(
+        {**_request(tmp_path), "out_dir": str(tmp_path / "round-s")},
+        report=report, publish_dir=str(tmp_path / "publish"),
+    )
+    result = overlap_web_observation(
+        interaction=None, web_observer=observer, deadline=None, window_seconds=0.3,
+    )
+    assert result is not None
+    assert result["status"] == "executed", result.get("reason")
+    assert applied_on == [threading.current_thread().name]
+    assert plugin.phases[-2:] == ["stop", "collect"]
+    assert any(ep.value == "runtime-only.example.test" for ep in report.endpoints)
+    assert report.meta["web_supplement_runtime"][-1]["observation_ms"] == result["observation_ms"]
 
 
 def test_observer_branch_records_interaction_receipt(tmp_path: Path) -> None:

@@ -5,6 +5,9 @@
 
 ## Unreleased
 
+### 动态网页补采
+- 观察窗口结束后，采集到的网页证据改为在 `finish` 中由调用线程并入报告，不再在观察线程里进行。此前本地解析超过 2 秒的停止宽限时，该轮会被误记为 `worker_not_stopped`，而端点与线索在调用方继续后才陆续写入报告，可能来不及进入报告。观察窗口与停止宽限时长不变。
+
 ### 测试与 CI
 - Windows CI 的 pytest 步骤由 624–713 秒降到 516–563 秒（合入后 master 连续 3 次，约快 15%）；用例集合、断言与 CI 门禁不变，macOS 无明显变化。
 - 新增 pytest 标记 `heavy(seconds, group)`：`--dist worksteal` 下长耗时用例分摊到各 worker 开头，同 `group` 的用例排进同一进程；`loadscope` 与串行运行的顺序不变。
