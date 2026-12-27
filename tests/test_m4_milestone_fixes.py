@@ -234,7 +234,7 @@ def test_tls_pair_clusters_enforces_cross_view_uniqueness_and_domain_edge() -> N
     assert tls_pair_clusters(endpoints) == []
 
 
-def test_split_hermes_auto_records_unscanned_gap_when_first_split_is_plain_js(tmp_path: Path) -> None:
+def test_split_hermes_auto_scans_the_hbc_split_when_first_split_is_plain_js(tmp_path: Path) -> None:
     plain_path = "assets/index.android.bundle"
     hbc_path = "assets/native.bundle"
     base_apk = _zip({plain_path: b'console.log("plain");'})
@@ -272,12 +272,13 @@ def test_split_hermes_auto_records_unscanned_gap_when_first_split_is_plain_js(tm
         hermes_analysis.run_hermes_stage(state)
     receipt = state.meta.get("hermes_analysis")
     assert isinstance(receipt, dict)
-    assert receipt["status"] == "skipped"
-    assert receipt["reason"] == "split_hermes_members_not_scanned"
-    assert "split_hermes_members_not_scanned" in receipt["coverage_gaps"]
+    assert receipt["status"] == "failed"
+    assert "split_hermes_members_not_scanned" not in receipt["coverage_gaps"]
     assert receipt["container_sha256"] == container_sha
-    assert receipt["member_sha256"] == base_sha
-    assert any(row["name"] == "hermes" for row in state.analyzer_status)
+    assert receipt["member_sha256"] == feat_sha
+    (plain,) = receipt["additional_split_members"]
+    assert (plain["member_sha256"], plain["status"], plain["reason"]) == (base_sha, "skipped", "no_hermes_candidates")
+    assert [row["name"] for row in state.analyzer_status] == ["hermes"]
 
 
 def test_windows_script_scan_cap_marks_coverage_gap_and_partial_visibility() -> None:

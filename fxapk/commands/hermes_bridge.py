@@ -439,22 +439,32 @@ def build_decode_provenance(meta: dict[str, Any]) -> list[dict[str, str]]:
     """
     pointers: list[dict[str, str]] = []
     hermes = meta.get("hermes_analysis")
-    if (
-        isinstance(hermes, dict)
-        and hermes.get("provenance") == "derived-hermes"
-        and hermes.get("host_only") is True
-        and hermes.get("runtime_observed") is False
-        and hermes.get("closure_evidence") is False
-        and hermes.get("status") in ("ok", "partial")
-    ):
-        members = hermes.get("inspected_members")
+
+    def _static_receipt(row: dict[str, Any]) -> bool:
+        return (
+            row.get("provenance") == "derived-hermes"
+            and row.get("host_only") is True
+            and row.get("runtime_observed") is False
+            and row.get("closure_evidence") is False
+            and row.get("status") in ("ok", "partial")
+        )
+
+    def _member_pointers(row: dict[str, Any], prefix: str) -> None:
+        members = row.get("inspected_members")
         if isinstance(members, list):
             for index, member in enumerate(members[:MAX_HBC_MEMBERS]):
                 if isinstance(member, dict) and member.get("status") == "ok":
                     pointers.append({
                         "framework": "hermes",
-                        "json_pointer": f"/meta/hermes_analysis/inspected_members/{index}/status",
+                        "json_pointer": f"{prefix}/inspected_members/{index}/status",
                     })
+
+    if isinstance(hermes, dict) and _static_receipt(hermes):
+        _member_pointers(hermes, "/meta/hermes_analysis")
+        extras = hermes.get("additional_split_members")
+        for pos, extra in enumerate(extras[:MAX_HBC_MEMBERS] if isinstance(extras, list) else []):
+            if isinstance(extra, dict) and _static_receipt(extra):
+                _member_pointers(extra, f"/meta/hermes_analysis/additional_split_members/{pos}")
     unity = meta.get("unity_il2cpp")
     if (
         isinstance(unity, dict)

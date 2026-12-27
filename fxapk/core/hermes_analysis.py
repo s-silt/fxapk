@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import hashlib
 import io
 import ipaddress
@@ -51,6 +51,7 @@ MAX_URL_LENGTH = 512
 MAX_FEATURE_CANDIDATES = 64
 MAX_FEATURE_LENGTH = 64
 MAX_COVERAGE_GAPS = 32
+MAX_SPLIT_HERMES_MEMBERS = 4
 DEFAULT_HERMES_TIMEOUT = 30
 _PRECHECK_DEADLINE_SECONDS = 5.0
 _READ_CHUNK_BYTES = 1 << 20
@@ -650,6 +651,15 @@ def _record_stage_outcome(
             for idx, row in enumerate(metadata.get("inspected_members") or [])
             if isinstance(row, dict) and row.get("status") == "ok"
         ]
+        for pos, extra in enumerate(metadata.get("additional_split_members") or []):
+            hermes_pointers.extend(
+                f"/meta/hermes_analysis/additional_split_members/{pos}/inspected_members/{idx}/status"
+                for idx, row in enumerate(
+                    extra.get("inspected_members") or []
+                    if isinstance(extra, dict) and extra.get("status") in ("ok", "partial") else []
+                )
+                if isinstance(row, dict) and row.get("status") == "ok"
+            )
         pointers = record_framework_decode_provenance(state.meta, "hermes", hermes_pointers)
         if pointers:
             state.meta["decode_provenance"] = pointers
@@ -903,20 +913,21 @@ def _verify_apk_identity(apk_path: Path, expected_sha256: str) -> str | None:
     return None
 
 
-def _split_hermes_member(ctx: Any) -> tuple[str, str, int] | None:
-    """Pick the split APK (container path, sha256, other holder count) that holds HBC / RN bundle members.
+def _split_hermes_members(ctx: Any) -> tuple[list[tuple[str, str]], int]:
+    """List every split APK (container path, sha256) holding HBC / RN bundle members, in scan order.
 
     Only split *archives* qualify: their outer container hash is ``sample_sha256``.
     The member hash comes from the verified ``file_sources`` table, never from disk.
+    The second value counts holders that cannot be matched to a verified ``members`` row.
     """
     report = getattr(ctx, "main_dex_report", None) or {}
     split = report.get("split_bundle")
     if not isinstance(split, dict) or split.get("input_kind") == "directory":
-        return None
+        return [], 0
     sources = split.get("file_sources")
     members = split.get("members")
     if not isinstance(sources, dict) or not isinstance(members, list):
-        return None
+        return [], 0
     holders: dict[str, str] = {}
     rank: dict[str, int] = {}
     for src in sources.values():
@@ -929,12 +940,35 @@ def _split_hermes_member(ctx: Any) -> tuple[str, str, int] | None:
             holders.setdefault(sid, str(src.get("split_sha256", "")))
             # 显式 .hbc 与默认 RN bundle 优先于其它 .bundle（后者常是普通 JS）。
             rank[sid] = min(rank.get(sid, 2), 0 if name.lower().endswith(".hbc") else 1 if name == _RN_BUNDLE else 2)
+    matched: list[tuple[str, str]] = []
+    unmatched = 0
     for split_id in sorted(holders, key=lambda sid: (rank[sid], sid)):
-        for member in members:
-            if (isinstance(member, dict) and member.get("split_id") == split_id
-                    and member.get("sha256") == holders[split_id] and isinstance(member.get("path"), str)):
-                return member["path"], holders[split_id], len(holders) - 1
-    return None
+        path = next((member["path"] for member in members
+                     if isinstance(member, dict) and member.get("split_id") == split_id
+                     and member.get("sha256") == holders[split_id] and isinstance(member.get("path"), str)), None)
+        if path is None:
+            unmatched += 1
+        else:
+            matched.append((path, holders[split_id]))
+    return matched, unmatched
+
+
+def _split_hermes_member(ctx: Any) -> tuple[str, str, int] | None:
+    """Pick the first split APK (container path, sha256, other holder count) that holds HBC / RN bundle members."""
+    members, unmatched = _split_hermes_members(ctx)
+    if not members:
+        return None
+    return members[0][0], members[0][1], len(members) - 1 + unmatched
+
+
+def split_receipt_member_hashes(receipt: Mapping[str, object]) -> list[str]:
+    """Member hashes a Split Hermes receipt claims to have scanned (empty string for a missing or invalid one)."""
+    def _hash(row: object) -> str:
+        value = row.get("member_sha256") if isinstance(row, Mapping) else None
+        return value if isinstance(value, str) else ""
+
+    extra = receipt.get("additional_split_members")
+    return [_hash(receipt), *(_hash(row) for row in (extra if isinstance(extra, list) else []))]
 
 
 def _materialize_split_member(
@@ -968,9 +1002,10 @@ def _materialize_split_member(
 def run_hermes_stage(state: Any) -> None:
     """Run offline isolated Hermes bytecode intake when HBC members exist or required.
 
-    Split archives: the split APK holding HBC members is staged to a temp file and handed to the
-    worker with ``expected_sha256`` = its ``file_sources`` member hash; the receipt and evidence
-    carry ``container_sha256`` (== ``meta.sample_sha256``) and ``member_sha256``.
+    Split archives: up to ``MAX_SPLIT_HERMES_MEMBERS`` split APKs holding HBC members are each staged to a
+    temp file and handed to the worker with ``expected_sha256`` = their ``file_sources`` member hash; the
+    receipt and evidence carry ``container_sha256`` (== ``meta.sample_sha256``) and ``member_sha256``, and
+    further scanned splits are listed under ``additional_split_members``.
     """
     mode = getattr(state.config, "hermes", "auto")
     if mode not in {"auto", "off", "required"}:
@@ -978,41 +1013,73 @@ def run_hermes_stage(state: Any) -> None:
     if state.platform != "android" or mode == "off":
         _run_hermes_stage(state)
         return
-    member = _split_hermes_member(state.ctx)
+    members, unmatched = _split_hermes_members(state.ctx)
     container = getattr(state.ctx, "_split_container_path", "")
     container_sha256 = getattr(state.ctx, "sample_sha256", "")
-    if member is None or not isinstance(container, str) or not container or not _is_valid_sha256(container_sha256):
+    if not members or not isinstance(container, str) or not container or not _is_valid_sha256(container_sha256):
         _run_hermes_stage(state)
         return
-    member_path, member_sha256, unscanned = member
-    identity = {"container_sha256": container_sha256, "member_sha256": member_sha256}
-    first_new = len(state.endpoints)
+    selected = members[:MAX_SPLIT_HERMES_MEMBERS]
+    unscanned = unmatched + len(members) - len(selected)
+    gap = "split_hermes_members_not_scanned"
     import tempfile
+    import types
 
+    runs: list[tuple[Any, dict[str, Any] | None]] = []
     with tempfile.TemporaryDirectory(prefix="fxapk-hermes-split-") as tmp:
-        staged = _materialize_split_member(Path(container), container_sha256, member_path, member_sha256, Path(tmp))
-        if isinstance(staged, str):
-            _record_stage_outcome(state, mode=mode, metadata=_base_metadata(
-                status="failed", reason=staged, coverage_gaps=[staged]))
-        else:
-            _run_hermes_stage(state, staged=(staged, member_sha256))
-    receipt = state.meta.get("hermes_analysis")
-    if receipt is None and unscanned:
-        gap = "split_hermes_members_not_scanned"
-        receipt = _base_metadata(status="skipped", reason=gap, coverage_gaps=[gap])
-        _record_stage_outcome(state, mode=mode, metadata=receipt)
-    if isinstance(receipt, dict) and unscanned:
-        # 只暂存一个分包：其余含 HBC / bundle 的分包未扫，不得报完整。
-        receipt["coverage_gaps"] = sorted({*receipt.get("coverage_gaps", []), "split_hermes_members_not_scanned"})
-        if receipt.get("status") == "ok":
-            receipt["status"] = "partial"
-    if isinstance(receipt, dict):
-        receipt.update(identity)
-    for endpoint in state.endpoints[first_new:]:
-        for ev in endpoint.evidences:
-            if ev.source == "derived-hermes" and isinstance(ev.provenance, dict):
-                ev.provenance.update(apk_sha256=container_sha256, container_sha256=container_sha256,
-                                     member_sha256=member_sha256)
+        for index, (member_path, member_sha256) in enumerate(selected):
+            scratch = types.SimpleNamespace(config=state.config, platform=state.platform, ctx=state.ctx,
+                                            meta={}, endpoints=[], analyzer_status=[])
+            member_dir = Path(tmp) / str(index)
+            member_dir.mkdir()
+            staged = _materialize_split_member(Path(container), container_sha256, member_path, member_sha256, member_dir)
+            if isinstance(staged, str):
+                receipt: dict[str, Any] | None = _base_metadata(status="failed", reason=staged, coverage_gaps=[staged])
+            else:
+                _run_hermes_stage(scratch, staged=(staged, member_sha256))
+                receipt = scratch.meta.get("hermes_analysis")
+            for endpoint in scratch.endpoints:
+                for ev in endpoint.evidences:
+                    if ev.source == "derived-hermes" and isinstance(ev.provenance, dict):
+                        ev.provenance.update(apk_sha256=container_sha256, container_sha256=container_sha256,
+                                             member_sha256=member_sha256)
+            runs.append((scratch, receipt))
+    top = next((i for i, (_scratch, receipt) in enumerate(runs) if receipt is not None), None)
+    if top is None:
+        if not unscanned:
+            return
+        metadata = _base_metadata(status="skipped", reason=gap, coverage_gaps=[gap])
+        metadata.update(container_sha256=container_sha256, member_sha256=selected[0][1])
+        _record_stage_outcome(state, mode=mode, metadata=metadata)
+        return
+    metadata = dict(runs[top][1] or {})
+    metadata.update(container_sha256=container_sha256, member_sha256=selected[top][1])
+    extras: list[dict[str, Any]] = []
+    for index, (_scratch, receipt) in enumerate(runs):
+        if index == top:
+            continue
+        row = dict(receipt) if receipt is not None else {
+            "status": "skipped", "reason": "no_hermes_candidates", "coverage_gaps": []}
+        row.update(split_member_path=selected[index][0], container_sha256=container_sha256,
+                   member_sha256=selected[index][1])
+        extras.append(row)
+    if extras:
+        metadata["additional_split_members"] = extras
+    if extras or unscanned:
+        gaps = {*metadata.get("coverage_gaps", []), *(g for row in extras for g in row.get("coverage_gaps", []))}
+        if unscanned:
+            gaps.add(gap)
+        metadata["coverage_gaps"] = sorted(gaps)[:MAX_COVERAGE_GAPS]
+        incomplete = unscanned or any(
+            row.get("status") != "ok" and row.get("reason") != "no_hermes_candidates" for row in extras)
+        if metadata.get("status") == "ok" and incomplete:
+            metadata["status"] = "partial"
+    for scratch, _receipt in runs:
+        state.endpoints.extend(scratch.endpoints)
+    for key, value in runs[top][0].meta.items():
+        if key not in ("hermes_analysis", "decode_provenance"):
+            state.meta.setdefault(key, value)
+    _record_stage_outcome(state, mode=mode, metadata=metadata)
 
 
 def _run_hermes_stage(state: Any, *, staged: tuple[Path, str] | None = None) -> None:

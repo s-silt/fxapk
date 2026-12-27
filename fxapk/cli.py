@@ -766,7 +766,7 @@ def analyze(
                 build_decode_provenance,
                 run_offline_hermes_analysis,
             )
-            from fxapk.core.hermes_analysis import probe_hermes_candidates
+            from fxapk.core.hermes_analysis import probe_hermes_candidates, split_receipt_member_hashes
 
             if input_identity_changed:
                 if "hermes_analysis" in report.meta or hermes_explicit:
@@ -791,7 +791,7 @@ def analyze(
                     }
                     if not (
                         split_receipt_hermes.get("container_sha256") == report.meta.get("sample_sha256")
-                        and split_receipt_hermes.get("member_sha256") in verified_file_sources
+                        and set(split_receipt_member_hashes(split_receipt_hermes)) <= verified_file_sources
                     ):
                         report.meta["hermes_analysis"] = _hermes_base_receipt(
                             status="failed",
