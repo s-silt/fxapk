@@ -13,6 +13,10 @@
 
 ### 报告确定性
 - 单 APK 路径的四大组件改为按名字排序。此前同一样本两次分析，`meta.all_activities`、`meta.components` 与导出组件发现的顺序可能不同（androguard 4.1 用 set 收集 manifest 节点）；内容不变，Split 路径原本就排序。
+- `meta.dex_decode_visibility` 不再包含 `deobf_elapsed_ms`，耗时改记日志。同一样本两次分析的报告现在只有 `analysis_started_at` 与 `evidence_manifest.analyzed_at` 两个时间字段不同；读取该字段的外部脚本需要调整。
+
+### DEX 字符串反混淆
+- 墙钟预算由 2 秒放宽为 10 秒，作为方法数上限（65,536）之外的兜底。此前大样本在机器有负载时可能在 2 秒处超时而一个方法都没扫完，结果取决于机器快慢；方法数、条数与候选上限不变。
 
 ### 工具
 - 新增 `tools/release_baseline_diff.py`：发版前对上一个标签离线对照真实样本，端点、线索或发现少了条目、分析器状态变差或出现新的出网尝试时退出码为 1；多出的条目只列出。用法见 `DEVELOPMENT.md`「发版基线对照」。
@@ -22,6 +26,7 @@
 - 观察线程在两次轮询之间改为等待停止信号，`finish` 发出停止后立即唤醒，不再睡满轮询间隔。此前线程恰好在睡眠中、系统又把睡眠拖长时，停止宽限可能被这段等待耗尽，该轮被误记为 `worker_not_stopped`。轮询间隔、观察窗口与停止宽限时长不变。
 
 ### 测试与 CI
+- Linux py3.12 也先以 `-n 0 -m wallclock` 串行跑耗时上限用例（覆盖率追加到同一份数据），再以 `-n logical -m "not wallclock"` 并行跑其余用例；“Verify” 步骤同样校验两阶段用例不重叠。此前这些用例在 py3.12 的并行阶段偶发超出耗时上限。
 - `wallclock` 检测器现在认同文件 helper 返回的耗时与键名含 `elapsed` 的上报字段，补标 `test_concurrency_speeds_up` 与 `test_end_to_end_load_apk_snapshot_ipc_and_pipeline`；前者此前在 Windows 并行阶段偶发超出耗时上限。阈值与断言不变。
 - 新增 Phase C 新模块的禁浮点扫描、`is_edge_layer` 与 Split 容器哈希的属性测试；`windows_pe` 的 `-EncodedCommand` 可打印率阈值改为整数运算，判定不变。
 - 新增两条只减不增的结构契约：六个门面文件与 `_capture` / `analyze` / `merge_into_report_json` 的行数上限，以及 fxapk 顶层子包之间的导入方向基线。
