@@ -689,7 +689,9 @@ def _stage_degradation_flags(state: _PipelineState) -> None:
         meta["main_dex_visibility"] = main_dex_report
     dex_decode_report = getattr(ctx, "dex_decode_report", None)
     if isinstance(dex_decode_report, dict) and dex_decode_report:
-        meta["dex_decode_visibility"] = dex_decode_report
+        if "deobf_elapsed_ms" in dex_decode_report:
+            logger.info("[dex] 字符串反混淆耗时 %s ms（仅记日志，不入报告）", dex_decode_report["deobf_elapsed_ms"])
+        meta["dex_decode_visibility"] = {k: v for k, v in dex_decode_report.items() if k != "deobf_elapsed_ms"}
     parser_execution = getattr(ctx, "parser_execution", None)
     if isinstance(parser_execution, dict) and parser_execution:
         meta["parser_execution"] = parser_execution
