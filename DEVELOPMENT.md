@@ -29,6 +29,21 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 - 分析器并行（`core/pipeline.py` + `snapshot.py`）守「串行 == 并行 逐字节一致」；set 派生顺序显式排序。逃生开关：`FXAPK_NO_PARALLEL=1`、`FXAPK_MAX_WORKERS=N`、`FXAPK_WORKER_BASE_MB`、`FXAPK_MEM_SAFETY`。
 - 合并前等 CI 绿（`gh run watch <id> --exit-status`）；不 `--no-verify`，不 force push master；未经指示不主动 commit。
 
+## 复发规则
+
+`tests/contracts/test_recurrence_rules.py` 按基线拦截五种在修复历史里反复出现的写法。规则实现在 `tests/contracts/recurrence_rules.py`，只看语法形态，不做数据流分析。
+
+| 规则 | 拦什么 | 范围 | 改法 |
+|---|---|---|---|
+| `silent_limit_exit` | 循环里因限额常量 `break` / `continue`，分支内除了日志什么都没记 | `fxapk/analyzers/` | 先计数或置位，并写进该分析器的覆盖缺口键 |
+| `unbounded_read` | `read_text()`、`read_bytes()`、`json.load()`、不带长度的 `read()` | `fxapk/`、`plugins/*/src/` | 用 `fxapk.core.json_io` 的有界读取并给出上限 |
+| `evidence_hand_copy` | `Evidence(...)` / `scoped_evidence(...)` 有三个以上字段从同一个对象逐字段抄来 | 同上 | `dataclasses.replace` 或 `report_io._evidence_from_dict` |
+| `status_default` | 状态类键缺失时给了确定取值，如 `.get("status", "failed")`、`.get("status") or "ok"` | 同上，另含 `fxapk/` 下的 `.j2` 模板 | 保留 `None` 或“未记录”类取值 |
+| `fake_clock_reads_real_clock` | 用例把被测模块的时钟换成假的，同一用例里又读 `time.monotonic()` / `time.time()` | `tests/` | 假时钟的起点用固定数值 |
+
+- 存量记在 `tests/contracts/recurrence_rules_baseline.json`，与现实双向比对：新增立刻变红，消除后也要同步。`silent_limit_exit`、`evidence_hand_copy`、`fake_clock_reads_real_clock` 三条的每个条目必须写 `reason`（说明为什么可以保留，或它是哪一种待补的存量缺口）。
+- 新增项先改代码。确认可以保留或已经消除时，运行 `python -m tests.contracts.recurrence_rules --write`，补上 `reason`，并同步 `test_recurrence_rules.py` 里的 `EXPECTED_TOTALS`。
+
 ## CI 安装方式
 
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。

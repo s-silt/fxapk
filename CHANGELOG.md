@@ -26,6 +26,7 @@
 - 观察线程在两次轮询之间改为等待停止信号，`finish` 发出停止后立即唤醒，不再睡满轮询间隔。此前线程恰好在睡眠中、系统又把睡眠拖长时，停止宽限可能被这段等待耗尽，该轮被误记为 `worker_not_stopped`。轮询间隔、观察窗口与停止宽限时长不变。
 
 ### 测试与 CI
+- 新增五条复发规则契约（`tests/contracts/test_recurrence_rules.py`）：限额触发的提前退出没有留痕、整件读入、证据逐字段手抄、状态键缺失时给确定取值、假时钟用例又读真实时钟。存量按基线钉住，新增立刻失败；说明见 `DEVELOPMENT.md`「复发规则」。
 - Linux py3.12 也先以 `-n 0 -m wallclock` 串行跑耗时上限用例（覆盖率追加到同一份数据），再以 `-n logical -m "not wallclock"` 并行跑其余用例；“Verify” 步骤同样校验两阶段用例不重叠。此前这些用例在 py3.12 的并行阶段偶发超出耗时上限。
 - `wallclock` 检测器现在认同文件 helper 返回的耗时与键名含 `elapsed` 的上报字段，补标 `test_concurrency_speeds_up` 与 `test_end_to_end_load_apk_snapshot_ipc_and_pipeline`；前者此前在 Windows 并行阶段偶发超出耗时上限。阈值与断言不变。
 - 新增 Phase C 新模块的禁浮点扫描、`is_edge_layer` 与 Split 容器哈希的属性测试；`windows_pe` 的 `-EncodedCommand` 可打印率阈值改为整数运算，判定不变。

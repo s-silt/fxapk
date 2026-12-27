@@ -1,0 +1,561 @@
+{
+  "readme": [
+    "复发规则基线：五条规则在仓库里的存量写法。",
+    "键 = 文件::函数限定名::形态；count = 出现次数（不含行号）。",
+    "reason 只对 REASONED_RULES 里的规则必填：写明这一处为什么可以保留，或它是哪一种待补的存量缺口。",
+    "本文件由 python -m tests.contracts.recurrence_rules --write 生成，",
+    "由 test_recurrence_rules.py 与现实做双向严格比对。",
+    "不要为了变绿直接重生成：新增项先按各规则的 remedy 改代码。"
+  ],
+  "rules": {
+    "silent_limit_exit": {
+      "fxapk/analyzers/admin_panel.py::AdminPanelAnalyzer.classify_archived_responses::_MAX_FP_CANDIDATES::break": {
+        "count": 1,
+        "reason": "存量缺口：归档响应条数或候选数到上限即停，没有记截断；待补留痕"
+      },
+      "fxapk/analyzers/config_keys.py::ConfigKeysAnalyzer._detect_confusion::_MAX_CONFUSION_DEPTH::continue": {
+        "count": 1,
+        "reason": "不是覆盖缺口：依赖混淆启发式的遍历深度上限，只影响一个布尔判定"
+      },
+      "fxapk/analyzers/endpoints.py::EndpointsAnalyzer._annotate_algo_domain_morphology::_MAX_ALGO_DOMAIN_SCREEN::break": {
+        "count": 1,
+        "reason": "存量缺口：算法域名形态只筛到上限个数的域名，其余未筛也没有记；待补留痕"
+      },
+      "fxapk/analyzers/endpoints.py::EndpointsAnalyzer._nonstandard_loopback_ips::_MAX_DEX_STRINGS::break": {
+        "count": 1,
+        "reason": "不是覆盖缺口：回环地址佐证够数即止，只作启发式证据"
+      },
+      "fxapk/analyzers/fourth_party_payment.py::FourthPartyPaymentAnalyzer.classify_archived_responses::_MAX_FP_CANDIDATES::break": {
+        "count": 1,
+        "reason": "存量缺口：归档响应条数或候选数到上限即停，没有记截断；待补留痕"
+      },
+      "fxapk/analyzers/js_bundle.py::JsBundleAnalyzer._scan_file::_MAX_LITERAL_LEN::continue": {
+        "count": 1,
+        "reason": "存量缺口：超过长度上限的字符串字面量整条跳过，没有计数；待补留痕"
+      },
+      "fxapk/analyzers/payment.py::PaymentAnalyzer._match_keyword::_MAX_EVIDENCES::break": {
+        "count": 1,
+        "reason": "不是覆盖缺口：同一关键字的证据条数上限，命中结论不变"
+      },
+      "fxapk/analyzers/payment.py::PaymentAnalyzer._merchant_id_leads::_MAX_MERCHANT_IDS::continue": {
+        "count": 1,
+        "reason": "存量缺口：商户号线索超过上限个数后静默丢弃，没有记 items_truncated；待补留痕"
+      },
+      "fxapk/analyzers/repack_identity.py::RepackIdentityAnalyzer._api_and_prefix_view::_MAX_API_PATHS::break": {
+        "count": 2,
+        "reason": "不是覆盖缺口：版本化接口路径只统计到上限个数，计数封顶后仅用于阈值判定"
+      },
+      "fxapk/analyzers/uniapp.py::UniAppAnalyzer._scan_uniappx_dex::MAX_ID_LEN::continue": {
+        "count": 3,
+        "reason": "存量缺口：DEX 路径上超长标识直接跳过，同文件其它入口会记 gap；待对齐"
+      },
+      "fxapk/analyzers/web_evidence.py::WebRequestRecipeAnalyzer._scan::_MAX_B64_ATTEMPTS_PER_FILE::break": {
+        "count": 1,
+        "reason": "存量缺口：单文件 Base64 解码尝试到上限即停，没有记截断；待补留痕"
+      },
+      "fxapk/analyzers/web_evidence.py::WebRequestRecipeAnalyzer.analyze::MAX_ITEMS::break": {
+        "count": 1,
+        "reason": "存量缺口：去重后的请求配方超过上限条数即截断，没有记 items_truncated；待补留痕"
+      },
+      "fxapk/analyzers/web_evidence.py::_iter_meta_tags::_META_TAG_MAX_LEN::continue": {
+        "count": 1,
+        "reason": "不是覆盖缺口：超过长度上限的起点不是有效 meta 标签，生成器跳到下一个起点"
+      },
+      "fxapk/analyzers/web_sideload_surface.py::_extract_js_call_decodes::MAX_JS_DECODE_CALLS::break": {
+        "count": 2,
+        "reason": "存量缺口：fromCharCode / atob 解码调用到上限或预算用尽即停，没有记截断；待补留痕"
+      }
+    },
+    "unbounded_read": {
+      "fxapk/analyzers/jadx.py::_baseline_manifest_digest::read_bytes": {
+        "count": 1
+      },
+      "fxapk/analyzers/jadx.py::_dex_checksum_ok::read_bytes": {
+        "count": 1
+      },
+      "fxapk/commands/_shared.py::_write_reports::read_bytes": {
+        "count": 2
+      },
+      "fxapk/commands/analyze_cmd.py::leak_scan_cmd_impl::read": {
+        "count": 1
+      },
+      "fxapk/commands/analyze_cmd.py::leak_scan_cmd_impl::read_bytes": {
+        "count": 1
+      },
+      "fxapk/commands/corpus.py::_load_private_linkage_model::read_text": {
+        "count": 1
+      },
+      "fxapk/commands/enrich.py::_run_batch::read_bytes": {
+        "count": 1
+      },
+      "fxapk/commands/jadx_query.py::_query_one::read_bytes": {
+        "count": 1
+      },
+      "fxapk/commands/jadx_query.py::_save_emit::read_bytes": {
+        "count": 2
+      },
+      "fxapk/commands/jadx_query.py::jadx_compare::read_bytes": {
+        "count": 2
+      },
+      "fxapk/commands/lead.py::lead_restore::read_bytes": {
+        "count": 2
+      },
+      "fxapk/commands/phase2.py::_inventory_previous_sha256::read_bytes": {
+        "count": 1
+      },
+      "fxapk/commands/probe_target.py::probe_target::read_bytes": {
+        "count": 2
+      },
+      "fxapk/config/evaluation.py::evaluate_real_suite::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_apk_streaming.py::_build_streaming_apk._StreamingAPK.get_raw::read": {
+        "count": 2
+      },
+      "fxapk/core/_corpus_manifest.py::_read_manifest_file::read_text": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_manifest.py::_restore_manifest_locked::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_store.py::_add_report_locked::read_bytes": {
+        "count": 4
+      },
+      "fxapk/core/_corpus_store.py::_backfill_report_hashes_locked::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_store.py::_reindex_locked::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_verify.py::_stored_report_conflict::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_verify.py::load_stored_report_checked::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_corpus_verify.py::verify_reports::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_rd10_response_panel.py::_read_packaged_rule_bytes::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/_rd10_response_panel.py::load_model::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_rd11_cert_template.py::load_policy::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_rd11_cert_template.py::read_bundled_cert_policy_bytes::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/_rd6_classifier.py::_all_rd6_sdk_prefixes::read_text": {
+        "count": 1
+      },
+      "fxapk/core/_rd6_classifier.py::load_default_calibrated_weights::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_rd7_linkage.py::load_rule_calibration::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/_rd7_linkage.py::read_bundled_rule_bytes::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/_rd8_repack.py::load_default_policy::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/_rd9_algo_domain.py::_read_packaged_rule_bytes::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/_rd9_algo_domain.py::load_model::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/corpus.py::snapshot_manifest::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/corpus_catalog.py::bind_case::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::catalog_revision::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::read_catalog::read_text": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::set_record_state::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/dex_query.py::_publish_receipt::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/dex_query.py::_read_bounded::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/dex_query.py::_tree_matches::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/isolated_ingest.py::_compute_child::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/isolated_ingest.py::_read_request::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/jadx_index.py::JadxIndexStore._publish_bytes::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/jadx_index.py::JadxIndexStore.load_index::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/jadx_index.py::verify_dex_inputs::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/jadx_run_ledger.py::_manifest_digest::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/jadx_run_ledger.py::_verify_published::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/jadx_sources.py::capture_sources::read_bytes": {
+        "count": 3
+      },
+      "fxapk/core/jadx_sources.py::query_sources::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/leakscan.py::scan_diff::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/leakscan.py::scan_paths::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/linkage_labels.py::load_linkage_labels::read_text": {
+        "count": 1
+      },
+      "fxapk/core/offline_review/dex.py::review::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/offline_review/runner.py::run::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/origin_check.py::run_check::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/origin_enrichment.py::_execute_origin_batch::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/origin_enrichment.py::enrich_origin_candidates::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/origin_projection.py::integrate_check::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/origin_projection.py::publish_projection::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/parallel.py::_read_cgroup_file::read": {
+        "count": 1
+      },
+      "fxapk/core/parser_worker.py::_read_request::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/parser_worker.py::_run_operation::json.load": {
+        "count": 1
+      },
+      "fxapk/core/parser_worker.py::_run_session_worker_loop::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/phase2/chain.py::write_schema_documents::read_text": {
+        "count": 1
+      },
+      "fxapk/core/phase2/decision.py::_append_decisions_cas::read_bytes": {
+        "count": 2
+      },
+      "fxapk/core/phase2/link.py::load_receipt_for_package::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/reanalysis_ledger.py::publish_reanalysis_ledger::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/registry.py::load_rules::read_text": {
+        "count": 1
+      },
+      "fxapk/core/registry.py::load_rules_dir::read_text": {
+        "count": 1
+      },
+      "fxapk/core/registry.py::ruleset_digest::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/sideload_correlator.py::load_default_sideload_model::read": {
+        "count": 1
+      },
+      "fxapk/core/source_catalog.py::_catalog::read_text": {
+        "count": 1
+      },
+      "fxapk/core/tools.py::_configured_tool::read_text": {
+        "count": 1
+      },
+      "fxapk/core/walletsecret.py::load_wordlist::read_text": {
+        "count": 1
+      },
+      "fxapk/core/web_observation_plan.py::load_config_path::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement.py::_publish::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_report.py::_sidecar::read_bytes": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_runtime.py::_owned_capture_started::read_text": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_runtime.py::_ready_ack::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/_capture_frida.py::_bridge_source::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/addressing_events.py::AddressingEventCollector.on_message::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/auto.py::_read_runtime_payload::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/batch.py::_load_main_report::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/capture.py::_read_proc_stderr::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/config_artifacts.py::ConfigBodyCollector.on_message::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/cryptohook.py::_load_frida_js::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/ledger.py::AnalyzedLedger._load::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/pcap_ingest.py::merge_into_report_json::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/probe_coverage.py::load_bootstrap::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/probe_ingest.py::merge_into_report_json::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/provision.py::_ensure_frida_server_impl::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/provision.py::_expected_frida_server_sha256::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/provision.py::_hash_via_cryptography::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/recovery.py::_run::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/recovery.py::_run::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/recovery.py::capture::read_bytes": {
+        "count": 1
+      },
+      "fxapk/dynamic/recovery.py::capture::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/repackage.py::_read_tail::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/socket_attr.py::load_socket_tables::read_text": {
+        "count": 1
+      },
+      "fxapk/dynamic/unpack.py::_read_log_tail::read_text": {
+        "count": 1
+      },
+      "fxapk/network/active_tls_quic.py::probe_tls_server_fingerprint._flush::read": {
+        "count": 1
+      },
+      "fxapk/selfcheck.py::_git_head::read_text": {
+        "count": 3
+      },
+      "plugins/fxapk-android-ui/src/fxapk_android_ui/plugin.py::_load_plan::read_bytes": {
+        "count": 1
+      },
+      "plugins/fxapk-android-ui/src/fxapk_android_ui/plugin.py::_snapshot_result::read_bytes": {
+        "count": 1
+      },
+      "plugins/fxapk-asc/src/fxapk_asc/worker.py::_findrefs_sha256::read_bytes": {
+        "count": 1
+      },
+      "plugins/fxapk-rea/src/fxapk_rea/rea_compat.py::repair::read_bytes": {
+        "count": 1
+      },
+      "plugins/fxapk-rea/src/fxapk_rea/rea_compat.py::repair::read_text": {
+        "count": 1
+      },
+      "plugins/fxapk-rea/src/fxapk_rea/supplement_worker.py::_load::read_text": {
+        "count": 1
+      }
+    },
+    "evidence_hand_copy": {
+      "fxapk/analyzers/classify.py::_append_calibrated_lead::Evidence": {
+        "count": 1,
+        "reason": "存量：改 scope 时逐字段重建，observed_at / provenance 没带上；待评估改用 dataclasses.replace"
+      },
+      "fxapk/core/isolated_ingest.py::_har_endpoint_from_doc::Evidence": {
+        "count": 1,
+        "reason": "隔离进程回传的反序列化入口：键集合先做封闭校验，全部字段逐一带上"
+      },
+      "fxapk/core/report_io.py::_evidence_from_dict::Evidence": {
+        "count": 1,
+        "reason": "报告反序列化的规范入口，本规则要求别处调用它"
+      }
+    },
+    "status_default": {
+      "fxapk/analyzers/jadx.py::JadxAnalyzer.analyze::get('jadx_status') or 'failed'": {
+        "count": 1
+      },
+      "fxapk/commands/_result_display.py::_print_auto_result::get('status', 'failed')": {
+        "count": 1
+      },
+      "fxapk/commands/case.py::_print_closure_summary::get('status', 'failed')": {
+        "count": 1
+      },
+      "fxapk/commands/origin_check.py::origin_check::get('origin_status') or 'not_confirmed'": {
+        "count": 1
+      },
+      "fxapk/commands/probe_target.py::probe_target::get('origin_status') or 'not_confirmed'": {
+        "count": 2
+      },
+      "fxapk/core/_corpus_bridge.py::_bridge_materialized_rows::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "fxapk/core/closure/gates.py::_source_summary::get('status', 'failed')": {
+        "count": 1
+      },
+      "fxapk/core/closure/gates.py::evaluate_capture_quality::get('floor_parse_status') or 'ok'": {
+        "count": 1
+      },
+      "fxapk/core/corpus.py::visible_entries::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::_assert_catalog_facts_monotonic::get('record_state', RECORD_ACTIVE)": {
+        "count": 2
+      },
+      "fxapk/core/corpus_catalog.py::_validate_row::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::has_catalog_era_projection::get('record_state') or RECORD_ACTIVE": {
+        "count": 1
+      },
+      "fxapk/core/corpus_catalog.py::materialize::get('record_state') or RECORD_ACTIVE": {
+        "count": 1
+      },
+      "fxapk/core/origin_projection.py::integrate_check::get('http_status', '失败')": {
+        "count": 2
+      },
+      "fxapk/core/origin_projection.py::integrate_check::get('origin_status') or 'not_confirmed'": {
+        "count": 2
+      },
+      "fxapk/core/origin_projection.py::integrate_check::get('status') or 'inconclusive'": {
+        "count": 2
+      },
+      "fxapk/core/origin_projection.py::integrate_check::get('status', 'not_requested')": {
+        "count": 3
+      },
+      "fxapk/core/probe_checks.py::relation_matches::get('http_status', 0)": {
+        "count": 1
+      },
+      "fxapk/core/probe_target.py::aggregate_origin_status::get('origin_status') or 'not_confirmed'": {
+        "count": 1
+      },
+      "fxapk/core/recognition_training.py::build_split_manifest::get('record_state', _ACTIVE_RECORD_STATE)": {
+        "count": 1
+      },
+      "fxapk/core/report_io.py::report_from_dict::get('analysis_status', ANALYSIS_STATUS_COMPLETE)": {
+        "count": 1
+      },
+      "fxapk/core/report_io.py::report_from_dict::get('completeness', 1.0)": {
+        "count": 1
+      },
+      "fxapk/core/subpoena_return.py::confirmed_pending_hops::get('trust_status', 'hash_bound_verified')": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement.py::_record::get('status') or 'skipped'": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_preservation.py::publish_runtime_projection::get('status') or 'failed'": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_report.py::_receipt_status::get('latest_status') or 'failed'": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_report.py::_receipt_status::get('status') or 'skipped'": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_report.py::_render_view::get('analysis_status') or ANALYSIS_STATUS_COMPLETE": {
+        "count": 1
+      },
+      "fxapk/core/web_supplement_report.py::_render_view::get('completeness', 1.0)": {
+        "count": 1
+      },
+      "fxapk/dynamic/auto.py::_fold_dynamic_step::get('status') or _ERROR": {
+        "count": 1
+      },
+      "fxapk/dynamic/auto.py::_run_closure::get('status', 'failed')": {
+        "count": 1
+      },
+      "fxapk/dynamic/auto.py::run::get('status') or 'failed'": {
+        "count": 1
+      },
+      "fxapk/dynamic/auto.py::run::get('status', 'error')": {
+        "count": 1
+      },
+      "fxapk/dynamic/merge.py::_merge_and_rerender::get('dynamic_status', 'failed')": {
+        "count": 1
+      },
+      "fxapk/dynamic/merge.py::_merge_and_rerender::get('status', 'rejected')": {
+        "count": 1
+      },
+      "fxapk/enrichers/bgp_topology.py::BgpTopologyEnricher._ripestat::get('status', 'ok')": {
+        "count": 1
+      },
+      "fxapk/enrichers/bgp_topology.py::attach_offline_snapshot_review::get('_source_status', 'hit')": {
+        "count": 1
+      },
+      "fxapk/report/templates/report.html.j2::<template>::get('authenticode_status') default 'unsigned'": {
+        "count": 1
+      },
+      "fxapk/report/templates/report.html.j2::<template>::get('origin_status') default 'not_confirmed'": {
+        "count": 1
+      },
+      "plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py::verified_report_bytes::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "plugins/fxapk-mcp/src/fxapk_mcp/projection.py::_is_active::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "plugins/fxapk-mcp/src/fxapk_mcp/projection.py::_is_quarantined::get('record_state', RECORD_ACTIVE)": {
+        "count": 1
+      },
+      "plugins/fxapk-mcp/src/fxapk_mcp/report_views.py::_load_selected_report::get('record_state', 'active')": {
+        "count": 1
+      }
+    },
+    "fake_clock_reads_real_clock": {
+      "tests/test_codex_dex_elf_fixes.py::test_rereview_3_cfg_info_dense_overlapping_branches_bounded::time": {
+        "count": 2,
+        "reason": "存量：同一用例前半段量真实耗时（已标 wallclock），后半段换假时钟；待拆成两个用例"
+      },
+      "tests/test_ja4s_ja4x_and_active_quic.py::test_probe_tls_bounds_trickle_steps_want_write_deadline_and_hs_bytes::time": {
+        "count": 2,
+        "reason": "存量：截止时间取 time.monotonic()，同一用例又把 monotonic 换成固定序列；待改成固定起点"
+      },
+      "tests/test_proctree.py::test_posix_access_denied_process_requires_confirmed_resolution::time": {
+        "count": 1,
+        "reason": "存量：进程创建时间以真实 time.time() 为基准，被测模块的 time.time 也保留真实时钟；待改成固定数值"
+      }
+    }
+  }
+}
