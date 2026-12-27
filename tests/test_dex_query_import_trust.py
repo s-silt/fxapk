@@ -698,6 +698,7 @@ def test_empty_type_descriptor_is_rejected() -> None:
         _parse_dex(data)
 
 
+@pytest.mark.wallclock
 def test_shared_proto_params_join_once_within_time_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -802,6 +803,7 @@ def _overlapping_classdata_dex(starts: int) -> bytes:
     return bytes(data)
 
 
+@pytest.mark.wallclock
 def test_class_defs_sharing_one_class_data_parse_once() -> None:
     """1000 个 class_def 指向同一 class_data：seen 去重后只解析一次。"""
     import time
@@ -886,6 +888,7 @@ def test_duplicate_method_ids_descriptors_are_rejected() -> None:
         _parse_dex(data)
 
 
+@pytest.mark.wallclock
 def test_distinct_class_data_reusing_unique_descriptor_stays_fast() -> None:
     """2000 份独立 class_data 都声明 method 0：descriptor 同对象，dict 走身份快路径。"""
     import time

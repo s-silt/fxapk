@@ -1606,6 +1606,7 @@ def test_pool_run_cleans_up_persistent_session_temp_dirs_even_on_terminate(
     sys.platform == "darwin",
     reason="macOS parser memory enforcement is fail-closed",
 )
+@pytest.mark.wallclock
 def test_cold_lazy_read_enforces_single_monotonic_deadline_across_startup_send_recv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1728,6 +1729,7 @@ def test_unverified_session_cleanup_surfaces_worker_tree_unverified_diagnostic(
     sys.platform == "darwin",
     reason="macOS parser memory enforcement is fail-closed",
 )
+@pytest.mark.wallclock
 def test_r3_3_force_reap_terminates_worker_before_closing_blocked_stdin() -> None:
     """Round-3 Finding #3 [P1]: kill_and_reap & close_graceful do not hang when a writer thread holds stdin lock."""
     import threading

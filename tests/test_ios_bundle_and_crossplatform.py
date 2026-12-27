@@ -442,6 +442,7 @@ def test_pr1_r6_polish_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {"android", "ios", "windows", "web"} <= web_observation_plan.PLATFORMS
 
 
+@pytest.mark.wallclock
 def test_pr2_redteam_and_codex_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import io
     import sys

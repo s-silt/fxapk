@@ -402,11 +402,16 @@ jobs:
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
         run: python -m pytest -q -n 0 tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+      - name: Run wall-clock bound tests serially (Windows)
+        if: runner.os == 'Windows'
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+        run: python -m pytest -q -n 0 -m wallclock --durations=20 --junitxml=${{ runner.temp }}/fxapk-wallclock.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
       - name: Run remaining tests (Windows)
         if: runner.os == 'Windows'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
-        run: python -m pytest -q -n logical --dist worksteal --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+        run: python -m pytest -q -n logical --dist worksteal -m "not wallclock" --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
       # 计时观测：保留各平台 JUnit（含逐用例耗时），供 tools/ci_bench.py 与人工分析耗时分布。
       - name: Upload test JUnit (timing data)
         if: always()

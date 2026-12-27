@@ -69,6 +69,7 @@ def owned_sleeper():
 
 
 @pytest.mark.parametrize("budget", [0.0, 0.03])
+@pytest.mark.wallclock
 def test_real_live_owned_handle_is_rejected_even_when_job_count_is_zero(
     owned_sleeper, monkeypatch, budget,
 ):
@@ -178,6 +179,7 @@ def test_final_confirmation_rechecks_collector_state_without_native_fixture(
     assert tracker.failed is fail_second
 
 
+@pytest.mark.wallclock
 def test_collector_lock_cannot_extend_cleanup_budget(owned_sleeper):
     _job, tracker, _proc = owned_sleeper
     tracker.lock.acquire()

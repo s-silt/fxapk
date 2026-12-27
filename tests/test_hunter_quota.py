@@ -331,6 +331,7 @@ def test_lock_retries_transient_permission_error_and_fails_fast_on_dir(tmp_path,
             pass
 
 
+@pytest.mark.wallclock
 def test_readonly_and_permanent_permission_error_fail_fast_as_store_unavailable(
     tmp_path, monkeypatch
 ):

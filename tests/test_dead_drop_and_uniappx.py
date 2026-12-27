@@ -608,6 +608,7 @@ def test_oss_prefix_virtual_hosted_bucket_emits_dead_drop_and_investigate_advice
     assert lead.where_to_request == "阿里云计算有限公司"
 
 
+@pytest.mark.wallclock
 def test_doh_url_hygiene_and_param_caps_block_abuse() -> None:
     # 1) 5000-param DoH URL (>4096 chars) is rejected cleanly without DoS
     huge_params = "&".join(f"name=d{i}.example.test" for i in range(5000))
@@ -633,6 +634,7 @@ def test_doh_url_hygiene_and_param_caps_block_abuse() -> None:
     assert not any(d.startswith("d") and d.endswith(".example.test") for d in ep_domains)
 
 
+@pytest.mark.wallclock
 def test_html_peeling_resists_br_bomb_malformed_lt_unclosed_header_a_and_large_page() -> None:
     # 1) <br> bomb finishes quickly and stays bounded
     br_bomb = (
@@ -1365,6 +1367,7 @@ def test_codex_r3_doh_malformed_cname_budget_octets_and_uniapp_url_list(monkeypa
     }
 
 
+@pytest.mark.wallclock
 def test_codex_r4_admission_doh_tc_escapes_html_txt_owner_and_uniapp_bounds() -> None:
     from fxapk.core.leads import apply_repack_quarantine
     from fxapk.core.models import Endpoint, Evidence, Lead
@@ -1511,6 +1514,7 @@ def test_codex_r4_admission_doh_tc_escapes_html_txt_owner_and_uniapp_bounds() ->
     assert elapsed < 3.0, f"expected bounded scan < 3s, got {elapsed:.2f}s"
 
 
+@pytest.mark.wallclock
 def test_codex_r5_chrome_url_scrub_nested_doh_unquoted_escapes_code_frontier_and_bounds() -> None:
     import tracemalloc
 

@@ -587,6 +587,7 @@ def test_verified_multi_profiles_and_oversized_sdk_table(
     assert extracted["business_terms"] == ["账户安全中心"]
 
 
+@pytest.mark.wallclock
 def test_url_authority_truncation_multicast_percent_encoding_and_linear_time(parser):
     import time
 

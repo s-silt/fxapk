@@ -1157,6 +1157,7 @@ def test_two_blocks_stay_independent_with_sloppy_end_tags() -> None:
     assert f"https://{DOC_HOST}/two" in values
 
 
+@pytest.mark.wallclock
 def test_script_regex_has_no_catastrophic_backtracking() -> None:
     """★对抗输入下必须线性完成：扫描上限达 4MB，指数回溯会把分析器挂死。
 
@@ -1180,6 +1181,7 @@ def test_script_regex_has_no_catastrophic_backtracking() -> None:
     assert time.monotonic() - start < 5.0
 
 
+@pytest.mark.wallclock
 def test_web_analyzers_reject_regex_redenial_inputs() -> None:
     """★ReDoS 回归（sfind-d8e281fe）：百万级换行/<meta/<script 输入必须秒级完成。"""
     import time

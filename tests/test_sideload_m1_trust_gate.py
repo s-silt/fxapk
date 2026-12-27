@@ -1263,6 +1263,7 @@ _OFFICIAL_APKSIGNER_ROTATED_APK_ZLIB_B64 = (
 )
 
 
+@pytest.mark.wallclock
 def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Lock all 9 PR #337 Devin Review findings against regressions."""
     # 1. Verbatim official Android-15 apksigner.jar rotated V2 + V3.0 + V3.1 (RSA -> EC) vector.

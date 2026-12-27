@@ -198,6 +198,7 @@ def test_transitive_pair_preview_is_bounded_for_a_ten_thousand_member_chain() ->
     assert preview[0] == (members[0], members[2])
 
 
+@pytest.mark.wallclock
 def test_component_partition_is_linear_for_many_disjoint_edges() -> None:
     edges = [
         {

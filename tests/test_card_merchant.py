@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fxapk.analyzers.card_merchant import CardMerchantAnalyzer
 from fxapk.core import infra
 from fxapk.core.models import Confidence, LeadCategory
@@ -272,6 +274,7 @@ def test_long_known_infra_url_overlapping_window_still_suppresses_hit() -> None:
     assert "卡商" in leads[0].value
 
 
+@pytest.mark.wallclock
 def test_long_alnum_blob_with_url_scans_in_linear_time() -> None:
     """长连续字母数字块与 URL 共现时，单趟无正则 URL 区间预计算保持线性耗时（<1s）。"""
     import time

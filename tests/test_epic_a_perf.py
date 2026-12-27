@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from fxapk.core.registry import discover_analyzers
 
 # 宽松预算: 实测各分析器 <0.3s; 仅用于捕获 ReDoS / O(n²) 量级退化, 非性能门禁。
@@ -65,6 +67,7 @@ def _big_ctx() -> _Ctx:
     )
 
 
+@pytest.mark.wallclock
 def test_epic_a_analyzers_large_input_is_fast() -> None:
     ctx = _big_ctx()
     az = {a.name: a for a in discover_analyzers() if a.name in _EPIC_A}

@@ -588,6 +588,7 @@ def test_official_sealed_signer_baseline_layer1_fail_closed(
     assert res_missing_pkg.meta["rtc_screen_share"]["official_signer_suppressed"] is False
 
 
+@pytest.mark.wallclock
 def test_redos_xml_and_ice_uri_linear_time() -> None:
     """红队回归 #1：16 KB 畸形 <string 与 turn: 输入必须在亚秒内线性完成。"""
     malformed_xml = "<string " + ('a="b" ' * 2700)
@@ -829,6 +830,7 @@ def test_codex_pr2_loopback_downgraded_and_ipv6_and_livekit_count_and_paired_pro
     assert any(ep.value == "lk-only.example.test" for ep in lk_res.endpoints)
 
 
+@pytest.mark.wallclock
 def test_codex_pr2_bulk_string_tier_dup_evidence_takeover_rtc_ev_and_caps() -> None:
     bulk = ("x" * 2400) + ' "turns:bulk-turn.example.test:5349"'
     ctx = FakeContext(
@@ -870,6 +872,7 @@ def test_codex_pr2_bulk_string_tier_dup_evidence_takeover_rtc_ev_and_caps() -> N
     assert time.perf_counter() - t0 < 1.0
 
 
+@pytest.mark.wallclock
 def test_codex_rereview_agora_regex_and_ice_context_linear_scaling() -> None:
     import inspect
 
