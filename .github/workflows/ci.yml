@@ -395,11 +395,28 @@ jobs:
                     and case.get("name", "").startswith(base + "[")]
           assert [case.get("name") for case in others] == [f"{base}[00000014-emulation_budget_exhausted]"], others
           PY
-      - name: Run tests (macOS)
+      - name: Run wall-clock bound tests serially (macOS)
         if: runner.os == 'macOS'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
-        run: python -m pytest -q -n auto --dist worksteal --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml
+        run: python -m pytest -q -n 0 -m wallclock --durations=20 --junitxml=${{ runner.temp }}/fxapk-wallclock.xml
+      - name: Run remaining tests (macOS)
+        if: runner.os == 'macOS'
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+        run: python -m pytest -q -n auto --dist worksteal -m "not wallclock" --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml
+      - name: Verify wall-clock stage ran and did not overlap (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          wall_ids, par_ids = ({(c.get("classname"), c.get("name")) for c in ET.parse(tmp / name).getroot().iter("testcase")} for name in ("fxapk-wallclock.xml", "fxapk-tests.xml"))
+          assert wall_ids and not (wall_ids & par_ids), "wallclock stage empty or overlapping parallel stage"
+          print(f"PASSED: wallclock stage ran {len(wall_ids)} tests, none repeated in parallel")
+          PY
       - name: Set up pinned Node.js LTS (Windows)
         if: runner.os == 'Windows'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
