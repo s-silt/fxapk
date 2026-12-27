@@ -13,6 +13,7 @@ REPO = Path(__file__).resolve().parents[1]
 RecordProperty = Callable[[str, object], None]
 PHASE_C_NEW_MODULES = (
     "fxapk/core/authenticode.py",
+    "fxapk/core/container_time.py",
     "fxapk/core/closure/expansion.py",
     "fxapk/core/closure/historical.py",
     "fxapk/core/closure/routing.py",
@@ -34,7 +35,7 @@ def float_uses(source: str) -> list[str]:
 def test_phase_c_new_modules_use_no_float(record_property: RecordProperty) -> None:
     files = [REPO / rel for rel in PHASE_C_NEW_MODULES]
     record_property("scanned_files", len(files))
-    assert len(files) == 4 and all(path.is_file() for path in files)
+    assert len(files) == 5 and all(path.is_file() for path in files)
     bad = {
         rel: hits
         for rel in PHASE_C_NEW_MODULES

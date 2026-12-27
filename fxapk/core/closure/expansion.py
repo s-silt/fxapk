@@ -13,6 +13,7 @@ from typing import Any
 
 from fxapk.core._rd11_cert_template import TEMPLATE_FAMILY_ID_RE
 from fxapk.core.closure.historical import to_epoch_seconds
+from fxapk.core.container_time import container_build_epoch
 from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE, Endpoint
 from fxapk.core.source_status import provider_payload_if_hit
 
@@ -37,23 +38,43 @@ def signing_reference_epoch(meta: Mapping[str, Any]) -> int | None:
     return min(stamps) if stamps else None
 
 
-def registration_age(enrichment: Mapping[str, Any], reference: int | None) -> dict[str, Any]:
-    """域名注册时间到签名证书有效期起点的整数秒差值；任一缺失 → ``status=unknown``。"""
+def registration_age(
+    enrichment: Mapping[str, Any], reference: int | None, container_time: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """域名注册时间到签名证书有效期起点的整数秒差值；任一缺失 → ``status=unknown``。
+
+    给出样本容器条目时间摘要且 ``created`` 已知时，另附 ``container_build_time`` 小节：它是 ZIP 条目时间，
+    时区未知（按 UTC 换算），只作印证。
+    """
     created = to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
     missing = [name for name, value in (("created", created), ("cert_not_before", reference)) if value is None]
+    result: dict[str, Any]
     if missing:
-        return {"status": "unknown", "missing": missing, "created": created, "cert_not_before": reference}
-    assert created is not None and reference is not None
-    delta = reference - created
-    return {
-        "status": "known",
-        "created": created,
-        "cert_not_before": reference,
-        "reference_basis": "signing_cert_not_before",
-        "seconds_registered_before_cert_not_before": delta,
-        "short_lived_nrd": 0 <= delta <= NRD_WINDOW_SECONDS,
-        "registered_after_cert_not_before": delta < 0,
-    }
+        result = {"status": "unknown", "missing": missing, "created": created, "cert_not_before": reference}
+    else:
+        assert created is not None and reference is not None
+        delta = reference - created
+        result = {
+            "status": "known",
+            "created": created,
+            "cert_not_before": reference,
+            "reference_basis": "signing_cert_not_before",
+            "seconds_registered_before_cert_not_before": delta,
+            "short_lived_nrd": 0 <= delta <= NRD_WINDOW_SECONDS,
+            "registered_after_cert_not_before": delta < 0,
+        }
+    build = container_build_epoch(container_time)
+    if created is not None and build is not None:
+        build_delta = build - created
+        result["container_build_time"] = {
+            "epoch_assuming_utc": build,
+            "basis": "zip_central_directory_mtime",
+            "timezone": "unknown",
+            "seconds_registered_before": build_delta,
+            "short_lived_nrd": 0 <= build_delta <= NRD_WINDOW_SECONDS,
+            "registered_after": build_delta < 0,
+        }
+    return result
 
 
 _HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\Z")
