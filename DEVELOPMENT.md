@@ -46,6 +46,19 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 
 构建清单的留存与回读约定见 [.github/RELEASE-EVIDENCE.md](.github/RELEASE-EVIDENCE.md)。
 
+## 发版基线对照
+
+发版前用真实样本对上一个标签做一次离线对照：
+
+```bash
+python tools/release_baseline_diff.py --base v2.9.0 --sample <样本1> --sample <样本2> --out <目录>
+```
+
+- 基准版本由 `git archive` 导出到临时目录，不动工作树；两边都只跑 `analyze --offline`，子进程拦截全部套接字调用与 adb / frida 等外部工具。
+- 端点、线索、发现相对基准少了条目，分析器状态或 `analysis_status` 变差，退出码由 0 变成非 0，或出现基准没有的出网尝试，退出码为 1；多出来的条目只列出。基准或候选自身跑不起来时退出码为 2。
+- 确属计划内去掉的条目，把输出里的条目编号连同原因写进 JSON（`{"<编号>": "<原因>"}`），用 `--allow-removed` 传入。
+- 默认只打印取值的长度与摘要前缀；`--show-values` 打印原值，输出只留本机。样本与对照结果不入库。
+
 ## JADX 报告固定回归
 
 走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。
