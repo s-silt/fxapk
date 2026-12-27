@@ -11,6 +11,7 @@ import ipaddress
 import re
 from typing import Any
 
+from fxapk.core._rd11_cert_template import TEMPLATE_FAMILY_ID_RE
 from fxapk.core.closure.historical import to_epoch_seconds
 from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE, Endpoint
 from fxapk.core.source_status import provider_payload_if_hit
@@ -256,11 +257,13 @@ def _named_domain_edge_ips(endpoints: Sequence[Endpoint], *, include_clustered: 
 
 def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
     """按被动 ``(JA4S, JA4X)`` 成对指纹把 ≥2 个不同 IP 聚成待复核簇（每个 IP 须只观测到唯一一对）。
+    叶子证书结构模板家族已知时一并作为分组键。
 
     只是复核线索：同一 Web 服务器栈加同一证书模板会让无关主机也成对相同，故不写进任何
     edge_provider 归因（JA4S/JA4X 单独或成对都不能凭空产生防红前置归属），也不参与闭环。
     """
-    groups: dict[tuple[str, str], set[str]] = {}
+    groups: dict[tuple[str, str, str], set[str]] = {}
+    pairs: list[tuple[str, str, str]] = []
     seen_components: dict[tuple[str, str], str] = {}
     disqualified: set[str] = _named_domain_edge_ips(endpoints)
     for ip, view in _ip_views(endpoints):
@@ -296,22 +299,38 @@ def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
         if len(ja4s_values) != 1 or len(ja4x_values) != 1:
             continue
         ja4s, ja4x = ja4s_values[0], ja4x_values[0]
+        raw_families = tls.get("cert_template_families")
+        families = sorted({
+            value for value in (raw_families if isinstance(raw_families, list) else [])
+            if isinstance(value, str) and TEMPLATE_FAMILY_ID_RE.fullmatch(value)
+        })
+        if len(families) > 1:
+            disqualified.add(ip)
+            continue
+        family = families[0] if families else ""
+        if family and seen_components.setdefault((ip, "t"), family) != family:
+            disqualified.add(ip)
         if isinstance(ja4s, str) and ja4s.strip() and isinstance(ja4x, str) and ja4x.strip():
-            groups.setdefault((ja4s.strip(), ja4x.strip()), set()).add(ip)
+            pairs.append((ip, ja4s.strip(), ja4x.strip()))
+    for ip, ja4s, ja4x in pairs:
+        groups.setdefault((ja4s, ja4x, seen_components.get((ip, "t"), "")), set()).add(ip)
     counts = Counter(ip for ips in groups.values() for ip in ips)
     clusters: list[dict[str, Any]] = []
-    for (ja4s, ja4x), members in sorted(groups.items()):
+    for (ja4s, ja4x, family), members in sorted(groups.items()):
         eligible = {ip for ip in members if counts[ip] == 1 and ip not in disqualified}
         if len(eligible) < 2:
             continue
-        clusters.append({
+        cluster: dict[str, Any] = {
             "cluster_id": f"tls-pair-cluster-{len(clusters) + 1:04d}",
             "ja4s": ja4s,
             "ja4x": ja4x,
             "members": sorted(eligible),
-            "basis": "passive_ja4s_ja4x_pair",
+            "basis": "passive_ja4s_ja4x_pair_cert_template" if family else "passive_ja4s_ja4x_pair",
             "review_only": True,
-        })
+        }
+        if family:
+            cluster["cert_template_family"] = family
+        clusters.append(cluster)
     return clusters
 
 

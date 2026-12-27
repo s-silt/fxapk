@@ -438,11 +438,12 @@ def _prune_denied_pcap_tls_fingerprints(
     any_denied = False
     allowed_ja4s: set[str] = set()
     allowed_ja4x: set[str] = set()
-    allowed_by_source: dict[str, tuple[set[str], set[str]]] = {}
+    allowed_cert_templates: set[str] = set()
+    allowed_by_source: dict[str, tuple[set[str], set[str], set[str]]] = {}
     has_labeled_sources = any(bool(label) for label, _, _ in groups)
     for label, remotes, attr_map in groups:
         attr_dict = attr_map if isinstance(attr_map, dict) else dict(attr_map)
-        src_s, src_x = allowed_by_source.setdefault(label, (set(), set()))
+        src_s, src_x, src_c = allowed_by_source.setdefault(label, (set(), set(), set()))
         for r in remotes:
             denied = runtime_evidence.is_denied(
                 runtime_evidence.verdict_for_endpoint(attr_dict, r.proto, r.ip, r.port)
@@ -454,15 +455,17 @@ def _prune_denied_pcap_tls_fingerprints(
                 continue
             src_s.update(r.ja4s)
             src_x.update(r.ja4x)
+            src_c.update(r.cert_templates)
             allowed_ja4s.update(r.ja4s)
             allowed_ja4x.update(r.ja4x)
+            allowed_cert_templates.update(r.cert_templates)
     if not any_denied:
         return
     tls_enr = endpoint.enrichment.get("tls")
     if isinstance(tls_enr, dict) and tls_enr.get("tls_verified") is not True:
-        for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values"):
+        for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values", "cert_template_families"):
             tls_enr.pop(key, None)
-        tls_enr.update(pcap_ingest._pcap_tls_enrichment(allowed_ja4s, allowed_ja4x))
+        tls_enr.update(pcap_ingest._pcap_tls_enrichment(allowed_ja4s, allowed_ja4x, allowed_cert_templates))
         if not tls_enr:
             endpoint.enrichment.pop("tls", None)
     for evidence in endpoint.evidences:
@@ -470,10 +473,10 @@ def _prune_denied_pcap_tls_fingerprints(
             continue
         ev_src = _ev_capture_source(evidence)
         if has_labeled_sources and ev_src:
-            allow_s, allow_x = allowed_by_source.get(ev_src, (set(), set()))
+            allow_s, allow_x, allow_c = allowed_by_source.get(ev_src, (set(), set(), set()))
         else:
-            allow_s, allow_x = allowed_ja4s, allowed_ja4x
-        for pkey, allow_set in (("passive_ja4s", allow_s), ("passive_ja4x", allow_x)):
+            allow_s, allow_x, allow_c = allowed_ja4s, allowed_ja4x, allowed_cert_templates
+        for pkey, allow_set in (("passive_ja4s", allow_s), ("passive_ja4x", allow_x), ("passive_cert_templates", allow_c)):
             raw_vals = evidence.provenance.get(pkey)
             if not isinstance(raw_vals, list):
                 evidence.provenance.pop(pkey, None)
