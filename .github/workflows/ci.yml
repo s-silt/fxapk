@@ -249,6 +249,7 @@ jobs:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
           FXAPK_MATRIX_PYTHON: ${{ matrix.python-version }}
         run: |
+          echo "runner cpu: nproc=$(nproc) nproc_all=$(nproc --all) model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
           # 运行 46117018929（38e48ab）有三个 Linux job 在 xdist 下出现合成节点失败：Ubuntu py3.11、locked
           # （job 140893005383）与 Ubuntu py3.12（job 140893005333，test_real_unicorn_calls_and_negative_vectors），
           # worker 日志均为 POSIX ownership_scan / environ / AccessDenied。只是与 xdist 相关，未证实因果竞态；
