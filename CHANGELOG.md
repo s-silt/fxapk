@@ -5,11 +5,26 @@
 
 ## Unreleased
 
+### 源站核验与反代聚簇（补齐 C3）
+- `origin-check`：两端返回同一个 4xx/5xx 时，比对去掉回显路径、主机名与数字/令牌类动态片段后的错误页骨架，在 assessment 里附 `error_page` 小节与一条 reason（`error_page_skeleton_match` / `error_page_skeleton_match_generic_page` / `error_page_skeleton_differs`）。只作印证：`status` / `origin_status` 仍是 `inconclusive` / `not_confirmed`；nginx、Tomcat、ThinkPHP 等通用默认页另行标出。
+- 授权模式的 `meta.closure.origin_check_plan` 为每个候选多列一个不存在路径的核对命令，`checks` 增加 `error_page_skeleton_sha256`。
+- pcap 被动解析对 TLS ≤1.2 明文叶子证书计算 RD11 结构模板家族编号（不含 DN 原文），写入端点 `enrichment.tls.cert_template_families` 与证据 `provenance.passive_cert_templates`，与 JA4X 走同一套承载否定、UID 归因过滤和降档继承规则。
+- `meta.closure.reverse_proxy_clusters`：模板家族已知时按 `(JA4S, JA4X, 模板家族)` 成簇，簇上多 `cert_template_family`，`basis` 为 `passive_ja4s_ja4x_pair_cert_template`；同一 IP 观测到多个家族即不入簇；没有家族时与原先相同。聚簇仍只是待复核线索，不写入任何边缘归因。
+
+### 报告确定性
+- 单 APK 路径的四大组件改为按名字排序。此前同一样本两次分析，`meta.all_activities`、`meta.components` 与导出组件发现的顺序可能不同（androguard 4.1 用 set 收集 manifest 节点）；内容不变，Split 路径原本就排序。
+
+### 工具
+- 新增 `tools/release_baseline_diff.py`：发版前对上一个标签离线对照真实样本，端点、线索或发现少了条目、分析器状态变差或出现新的出网尝试时退出码为 1；多出的条目只列出。用法见 `DEVELOPMENT.md`「发版基线对照」。
+
 ### 动态网页补采
 - 观察窗口结束后，采集到的网页证据改为在 `finish` 中由调用线程并入报告，不再在观察线程里进行。此前本地解析超过 2 秒的停止宽限时，该轮会被误记为 `worker_not_stopped`，而端点与线索在调用方继续后才陆续写入报告，可能来不及进入报告。观察窗口与停止宽限时长不变。
 - 观察线程在两次轮询之间改为等待停止信号，`finish` 发出停止后立即唤醒，不再睡满轮询间隔。此前线程恰好在睡眠中、系统又把睡眠拖长时，停止宽限可能被这段等待耗尽，该轮被误记为 `worker_not_stopped`。轮询间隔、观察窗口与停止宽限时长不变。
 
 ### 测试与 CI
+- `wallclock` 检测器现在认同文件 helper 返回的耗时与键名含 `elapsed` 的上报字段，补标 `test_concurrency_speeds_up` 与 `test_end_to_end_load_apk_snapshot_ipc_and_pipeline`；前者此前在 Windows 并行阶段偶发超出耗时上限。阈值与断言不变。
+- 新增 Phase C 新模块的禁浮点扫描、`is_edge_layer` 与 Split 容器哈希的属性测试；`windows_pe` 的 `-EncodedCommand` 可打印率阈值改为整数运算，判定不变。
+- 新增两条只减不增的结构契约：六个门面文件与 `_capture` / `analyze` / `merge_into_report_json` 的行数上限，以及 fxapk 顶层子包之间的导入方向基线。
 - 汇总（#432–#442 合入后的 master）：Windows pytest（串行 + 并行）中位数约 520 秒，优化前 624–713 秒；Linux py3.11 中位数 336 秒，优化前约 376 秒；Linux py3.12 并行阶段在同款 CPU 上快约 70–80 秒；macOS 增加 wallclock 串行阶段后由 349–396 秒变为中位数 442 秒，仍低于 Windows。同为 4 核的 Linux runner 因 CPU 型号不同，同一套用例耗时最多相差约 1.6 倍，比较耗时需按 CPU 型号分组或用 `CI bench` 配对。用例集合、覆盖率门槛、耗时阈值与 CI 门禁均未放宽。
 - Windows CI 的 pytest 步骤由 624–713 秒降到 516–563 秒（合入后 master 连续 3 次，约快 15%）；用例集合、断言与 CI 门禁不变，macOS 无明显变化。
 - 新增 pytest 标记 `heavy(seconds, group)`：`--dist worksteal` 下长耗时用例分摊到各 worker 开头，同 `group` 的用例排进同一进程；`loadscope` 与串行运行的顺序不变。
