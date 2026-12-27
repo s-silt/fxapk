@@ -901,6 +901,29 @@ def test_slow_backfill_is_applied_in_finish_not_reported_as_stuck_worker(
     assert report.meta["web_supplement_runtime"][-1]["observation_ms"] == result["observation_ms"]
 
 
+@pytest.mark.parametrize("write_ready", [True, False])
+def test_finish_wakes_worker_sleeping_between_polls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, write_ready: bool,
+) -> None:
+    verified = _verified_runtime_bundle(tmp_path)
+    plugin = _Plugin(_Proc(), tmp_path / "round-w" / "web-supplement-cdp", write_ready=write_ready, verified=verified)
+    _install(monkeypatch, plugin)
+    monkeypatch.setattr(runtime_module, "_POLL_SEC", 30.0)
+    observer = CaptureWindowObserver(
+        {**_request(tmp_path), "out_dir": str(tmp_path / "round-w")},
+        report=_report(), publish_dir=str(tmp_path / "publish"),
+    )
+    started = time.monotonic()
+    result = overlap_web_observation(
+        interaction=None, web_observer=observer, deadline=None, window_seconds=0.2,
+    )
+    elapsed = time.monotonic() - started
+    assert result is not None
+    assert result["status"] == "executed", result.get("reason")
+    assert plugin.phases[-2:] == ["stop", "collect"]
+    assert elapsed < 10.0
+
+
 def test_observer_branch_records_interaction_receipt(tmp_path: Path) -> None:
     class Observer:
         def start(self, deadline: float | None) -> None:

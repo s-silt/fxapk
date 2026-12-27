@@ -651,11 +651,11 @@ class CaptureWindowObserver:
                 break
             if not self._running(plugin, pid):
                 break
-            time.sleep(_POLL_SEC)
+            self._stop.wait(_POLL_SEC)
         while self._ready.is_set() and not self._stop.is_set() and time.monotonic() < self._deadline:
             if not self._running(plugin, pid):
                 break
-            time.sleep(_POLL_SEC)
+            self._stop.wait(_POLL_SEC)
         return self._stop_and_collect(plugin, pid, material_dir)
 
     def _running(self, plugin: Any, pid: object) -> bool:
