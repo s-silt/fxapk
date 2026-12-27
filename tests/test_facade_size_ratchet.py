@@ -10,13 +10,13 @@ REPO = Path(__file__).resolve().parents[1]
 FILE_CEILINGS: dict[str, int] = {
     "fxapk/core/apk.py": 1619,
     "fxapk/core/corpus.py": 1596,
-    "fxapk/dynamic/capture.py": 5551,
+    "fxapk/dynamic/capture.py": 5471,
     "fxapk/dynamic/pcap_ingest.py": 2947,
     "fxapk/dynamic/merge.py": 3048,
     "fxapk/cli.py": 1995,
 }
 FUNCTION_CEILINGS: dict[str, int] = {
-    "fxapk/dynamic/capture.py::_capture": 968,
+    "fxapk/dynamic/capture.py::_capture": 887,
     "fxapk/cli.py::analyze": 497,
     "fxapk/dynamic/pcap_ingest.py::merge_into_report_json": 404,
 }

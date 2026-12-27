@@ -76,6 +76,7 @@ from fxapk.dynamic import (
 from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture as decide_capture
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
 from fxapk.dynamic._capture_quality import _build_capture_quality as _build_capture_quality_base
+from fxapk.dynamic._capture_tshark import _run_tshark_backends as _run_tshark_backends
 from fxapk.report import json as report_json
 
 from fxapk.core.redact import redact_url
@@ -1550,93 +1551,12 @@ def _capture(
     floor_summary, ec_summary, ecapture_parse_status = _ingest_ecapture_pcapng(
         ecapture_pcapng, endpoints, playbook, warnings, raw_floor_summary,
     )
-    # tshark 可选深度后端：明文 HTTP（Host/URL）——pcap_ingest 只抽 IP/SNI/DNS、不解 HTTP，涉诈 App 常用
-    # 明文 HTTP 下发配置/上报；tshark 在 PATH 时深抽接入域名并入端点。tshark 缺/失败静默降级、绝不影响主流程。
-    pcap_candidates = [p for p in (floor_pcap, ecapture_pcapng) if p is not None and p.is_file()]
-    if pcap_candidates:
-        try:
-            from fxapk.dynamic import tshark_backend
-
-            if tshark_backend.has_tshark():
-                http_noise = _load_noise_patterns()  # tshark 路径同样过噪音名单（复审 #1：captive-portal/遥测污染）
-                seen_http = {ep.value for ep in endpoints}
-                http_added_total = 0
-                for cand_pcap in pcap_candidates:
-                    http_eps = tshark_backend.to_endpoints(tshark_backend.extract_http(str(cand_pcap)))
-                    for ep in http_eps:
-                        if ep.value not in seen_http and not _is_noise_host(ep.value, http_noise):
-                            seen_http.add(ep.value)
-                            endpoints.append(ep)
-                            mitm_endpoints.append(ep)
-                            http_added_total += 1
-                if http_added_total:
-                    playbook.append(
-                        f"tshark 深度后端：明文 HTTP 抽出接入域名 {http_added_total} 个（pcap_ingest 不解 HTTP）"
-                    )
-        except Exception:
-            logger.exception("[capture] tshark 明文 HTTP 抽取失败（忽略，不影响主流程）")
-    # P2：NSS TLS Key Log 解密——若 floor.pcap / ecapture.pcapng 旁存在授权插桩或 eCapture DSB 落下的 tls.keys，
-    # 用它解密 TLS 1.2/1.3 与 QUIC，抽出加密应用层 HTTP/1.1+HTTP/2+HTTP/3 端点。★门控：仅当 keylog 文件显式存在
-    # 且确是 NSS Key Log 时才解密——密钥出自授权设备/App 插桩或内核 eCapture，其存在即授权信号。缺/失败静默降级。
-    if pcap_candidates:
-        keylog = out_path / _TLS_KEYLOG_NAME
-        if keylog.is_file():
-            try:
-                from fxapk.dynamic import tshark_backend
-
-                if tshark_backend.has_tshark():
-                    by_val = {ep.value: ep for ep in endpoints}
-                    dec_noise = _load_noise_patterns()
-                    dec_added_total = 0
-                    cred_added = 0
-                    committed_cred_obs: dict[str, list[tuple[float, tuple[float, float] | None]]] = {}
-                    cred_windows: dict[Path, tuple[float, float] | None] = {}
-                    if floor_pcap is not None:
-                        cred_windows[floor_pcap] = _summary_time_window(raw_floor_summary)
-                    if ecapture_pcapng is not None:
-                        cred_windows[ecapture_pcapng] = _summary_time_window(ec_summary)
-                    for cand_pcap in pcap_candidates:
-                        dec_eps = tshark_backend.decrypted_to_endpoints(
-                            tshark_backend.extract_decrypted_http(str(cand_pcap), str(keylog))
-                        )
-                        for ep in dec_eps:
-                            if _is_noise_host(ep.value, dec_noise):
-                                continue
-                            existing = by_val.get(ep.value)
-                            if existing is None:
-                                by_val[ep.value] = ep
-                                endpoints.append(ep)
-                                mitm_endpoints.append(ep)
-                                dec_added_total += 1
-                            elif not any(
-                                ev.source == "runtime-tls-decrypted" for ev in existing.evidences
-                            ):
-                                existing.evidences.extend(ep.evidences)
-                                mitm_endpoints.append(ep)
-                                dec_added_total += 1
-                        # P2 续：抠解密 HTTP 请求的凭据头（Authorization/Cookie=登录态/token）→ credential_events。
-                        #   ★脱敏与跨文件去重：每条经 cryptohook.normalize_credential_event（高敏头整值截断），
-                        #     仅当采集窗口重叠且具备包级时间/连接关联（epoch+dst_ip+端口）时去除跨文件重复请求；
-                        #     无关联元数据或窗口不重叠时保留各自事件，绝不合并不同轮询请求。
-                        cred_added += _collect_decrypted_credentials(
-                            cand_pcap, keylog, credential_events, committed_cred_obs, tshark_backend,
-                            file_window=cred_windows.get(cand_pcap),
-                        )
-                    if dec_added_total:
-                        if str(keylog) not in artifacts:
-                            artifacts.append(str(keylog))
-                        playbook.append(
-                            f"P2 NSS TLS Key Log 解密：还原 TLS 应用层接入域名 {dec_added_total} 个"
-                            "（加密流量解密后才可见的真实业务后端）"
-                        )
-                    if cred_added:
-                        if str(keylog) not in artifacts:
-                            artifacts.append(str(keylog))
-                        playbook.append(
-                            f"P2 NSS TLS Key Log 解密：抠出 TLS 请求的登录态/token 头 {cred_added} 条（已脱敏）"
-                        )
-            except Exception:
-                logger.exception("[capture] TLS keylog 解密抽取失败（忽略，不影响主流程）")
+    _run_tshark_backends(
+        floor_pcap=floor_pcap, ecapture_pcapng=ecapture_pcapng, endpoints=endpoints,
+        mitm_endpoints=mitm_endpoints, playbook=playbook, out_path=out_path,
+        raw_floor_summary=raw_floor_summary, ec_summary=ec_summary,
+        credential_events=credential_events, artifacts=artifacts,
+    )
     # floor pcap 接入节点【绑定到目标 app】：消费 uid_sockets.txt 快照，按远端 IP:port 关联出该连接属
     # 哪个 UID/进程、是否 == 目标 app——自动区分真后端 vs 背景噪音（此前 uid_sockets.txt 只供人工比对）。
     # best-effort、绝不影响主流程（floor pcap 与 uid 快照都在才做；失败忽略）。
