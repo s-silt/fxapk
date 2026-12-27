@@ -759,7 +759,7 @@ def test_section_scan_budget_discards_clipped_runs(monkeypatch: pytest.MonkeyPat
     res = parse_pe(build_pe([S(b".text", 0x1000, text, TEXT_CHARS),
                              S(b".rdata", 0x2000, b"\x00https://later.synthetic.test/x\x00")]))
     assert not [v for v in _values(res) if v.startswith("https://clip")]
-    assert "https://later.synthetic.test/x" not in _values(res)
+    assert "https://later.synthetic.test/x" in _values(res)
     assert "section_scan_budget_reached:.text" in res.warnings
     assert "section_scan_budget_reached:.rdata" in res.warnings
 

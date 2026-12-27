@@ -46,6 +46,7 @@ MAX_STRINGS = 40_000
 MAX_STRING_LEN = 2048
 MAX_STRING_BYTES_TOTAL = 8 * 1024 * 1024
 MAX_SECTION_SCAN_BYTES = 16 * 1024 * 1024
+GO_BUILDINFO_HEAD_BYTES = 64 * 1024
 MAX_DOTNET_STREAMS = 64
 MAX_DOTNET_STRINGS = 20_000
 MAX_DOTNET_METADATA_SCAN_BYTES = 16 * 1024 * 1024
@@ -1368,6 +1369,17 @@ def _go_version_at(pe: _Pe, pos: int) -> str:
 def _detect_toolchains(pe: _Pe) -> None:
     result = pe.result
     budget = MAX_SECTION_SCAN_BYTES
+    # Go 链接器把 buildinfo 放在数据段开头附近，大程序的 .text / .rdata 会先用完线性扫描预算：
+    # https://github.com/golang/go/blob/master/src/debug/buildinfo/buildinfo.go
+    for sec in pe.sections:
+        if not sec.raw_size or sec.raw_offset >= pe.n:
+            continue
+        head_end = min(sec.raw_offset + sec.raw_size, pe.n, sec.raw_offset + GO_BUILDINFO_HEAD_BYTES)
+        head_pos = pe.buf.find(_GO_MAGIC, sec.raw_offset, head_end)
+        if head_pos >= 0:
+            result.is_go = True
+            result.go_version = _go_version_at(pe, head_pos)
+            break
     ordered = sorted(
         (s for s in pe.sections if s.raw_size and s.raw_offset < pe.n),
         key=lambda s: s.name not in {".go.buildinfo", ".rdata", ".data"},
@@ -1531,7 +1543,13 @@ def _extract_section_strings(pe: _Pe, sink: _Sink) -> None:
         excluded.extend(pe.valid_cert_spans)
     excluded = _merge_spans(excluded)
     scanned = 0
-    for sec in pe.sections:
+    scannable = sum(min(sec.raw_offset + sec.raw_size, pe.n) - sec.raw_offset
+                    for sec in pe.sections if sec.raw_size and sec.raw_offset < pe.n)
+    ordered = (
+        sorted(pe.sections, key=lambda sec: sec.executable)
+        if scannable > MAX_SECTION_SCAN_BYTES else pe.sections
+    )
+    for sec in ordered:
         if sink.full:
             break
         if sec.raw_size == 0 or sec.raw_offset >= pe.n:

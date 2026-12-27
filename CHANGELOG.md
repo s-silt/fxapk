@@ -16,6 +16,10 @@
 - 单 APK 路径的四大组件改为按名字排序。此前同一样本两次分析，`meta.all_activities`、`meta.components` 与导出组件发现的顺序可能不同（androguard 4.1 用 set 收集 manifest 节点）；内容不变，Split 路径原本就排序。
 - `meta.dex_decode_visibility` 不再包含 `deobf_elapsed_ms`，耗时改记日志。同一样本两次分析的报告现在只有 `analysis_started_at` 与 `evidence_manifest.analyzed_at` 两个时间字段不同；读取该字段的外部脚本需要调整。
 
+### Windows PE
+- Go 程序识别先看每个节开头 64 KiB 里的 buildinfo 头。此前 `.text` / `.rdata` 很大的 Go 程序会先用完 16 MiB 线性扫描预算，buildinfo 所在的 `.data` 没扫到，`is_go`、`go_version` 为空。
+- 各节合计超过字符串扫描预算时，先扫非可执行节再扫可执行节；合计不超过预算时顺序与输出不变。此前预算按文件顺序先花在 `.text` 上，字符串所在的 `.rdata` / `.data` 可能一个字节都没扫。
+
 ### Hermes（Split 输入）
 - Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个有结果的分包，其余列在 `hermes_analysis.additional_split_members`；端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`。
 
