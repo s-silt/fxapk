@@ -901,6 +901,7 @@ def test_slow_backfill_is_applied_in_finish_not_reported_as_stuck_worker(
     assert report.meta["web_supplement_runtime"][-1]["observation_ms"] == result["observation_ms"]
 
 
+@pytest.mark.wallclock
 @pytest.mark.parametrize("write_ready", [True, False])
 def test_finish_wakes_worker_sleeping_between_polls(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, write_ready: bool,
