@@ -1,7 +1,8 @@
 """Every test that bounds measured elapsed time from above carries ``@pytest.mark.wallclock``.
 
-Windows CI runs ``-m wallclock`` serially before the parallel ``-m "not wallclock"`` step, so an
-unmarked timing assertion would compete with other workers for CPU. A test is timing-bound when an
+Windows, macOS and Linux py3.11 CI run ``-m wallclock`` serially before the parallel
+``-m "not wallclock"`` step, so an unmarked timing assertion would compete with other workers for
+CPU. A test is timing-bound when an
 ``assert`` compares, as the smaller side, an expression that subtracts from a ``time.monotonic`` /
 ``time.perf_counter`` / ``time.time`` reading (directly or through a local name assigned from one).
 """
