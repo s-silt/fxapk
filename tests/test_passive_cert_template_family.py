@@ -30,7 +30,7 @@ def _key(kind: str) -> Any:
     return _KEYS[kind]
 
 
-def _cert_der(cn: str, *, days: int = 365, kind: str = "rsa", extra_ou: bool = False, serial: int = 0x3A5F1C2B9D7E4A61F0C3) -> bytes:
+def _leaf_der(cn: str, *, days: int = 365, kind: str = "rsa", extra_ou: bool = False, serial: int = 0x3A5F1C2B9D7E4A61F0C3) -> bytes:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.x509.oid import NameOID
@@ -44,7 +44,7 @@ def _cert_der(cn: str, *, days: int = 365, kind: str = "rsa", extra_ou: bool = F
         attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Unit"))
     attrs.append(x509.NameAttribute(NameOID.COMMON_NAME, cn))
     name = x509.Name(attrs)
-    cert = (
+    leaf = (
         x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
@@ -54,7 +54,7 @@ def _cert_der(cn: str, *, days: int = 365, kind: str = "rsa", extra_ou: bool = F
         .not_valid_after(_NOT_BEFORE + timedelta(days=days))
         .sign(key, hashes.SHA256())
     )
-    return cert.public_bytes(serialization.Encoding.DER)
+    return leaf.public_bytes(serialization.Encoding.DER)
 
 
 def _family(der: bytes) -> str:
@@ -78,13 +78,13 @@ def _summary(der: bytes, ip: str = "198.51.100.30", tls13: bool = False) -> Any:
 
 
 def test_same_script_certificates_share_a_family_and_other_shapes_do_not() -> None:
-    base = _family(_cert_der("alpha.example.test"))
+    base = _family(_leaf_der("alpha.example.test"))
     assert TEMPLATE_FAMILY_ID_RE.fullmatch(base)
-    assert _family(_cert_der("bravo.example.test")) == base
+    assert _family(_leaf_der("bravo.example.test")) == base
     others = {
-        _family(_cert_der("alpha.example.test", days=90)),
-        _family(_cert_der("alpha.example.test", kind="ec")),
-        _family(_cert_der("alpha.example.test", extra_ou=True)),
+        _family(_leaf_der("alpha.example.test", days=90)),
+        _family(_leaf_der("alpha.example.test", kind="ec")),
+        _family(_leaf_der("alpha.example.test", extra_ou=True)),
     }
     assert len(others) == 3 and base not in others
 
@@ -93,7 +93,7 @@ def test_unparseable_or_oversize_der_gives_no_family(monkeypatch: pytest.MonkeyP
     assert template_family_from_der(b"") is None
     assert template_family_from_der(bytes(range(64))) is None
     assert template_family_from_der(b"\x30" * (64 * 1024 + 1)) is None
-    der = _cert_der("alpha.example.test")
+    der = _leaf_der("alpha.example.test")
     assert template_family_from_der(der) is not None
     monkeypatch.setitem(sys.modules, "cryptography", None)
     assert template_family_from_der(der) is None
@@ -101,13 +101,13 @@ def test_unparseable_or_oversize_der_gives_no_family(monkeypatch: pytest.MonkeyP
 
 def test_family_never_contains_subject_text() -> None:
     marker = "uniquemarkerzq"
-    family = template_family_from_der(_cert_der(f"{marker}.example.test"))
+    family = template_family_from_der(_leaf_der(f"{marker}.example.test"))
     assert isinstance(family, str)
     assert marker not in family and "example" not in family
 
 
 def test_reassembler_reports_the_family_of_a_tls12_leaf_and_keeps_its_tuple_shape() -> None:
-    der = _cert_der("alpha.example.test")
+    der = _leaf_der("alpha.example.test")
     wire = _server_wire(der)
     asm = _ServerHandshakeReassembler()
     out = asm.feed(("k", 1), 2000, wire, len(wire))
@@ -122,7 +122,7 @@ def test_reassembler_reports_the_family_of_a_tls12_leaf_and_keeps_its_tuple_shap
 
 def test_endpoint_enrichment_and_provenance_carry_the_family(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
-    der = _cert_der("alpha.example.test")
+    der = _leaf_der("alpha.example.test")
     family = _family(der)
     summary = _summary(der)
     assert summary.flows[0].cert_templates == {family}
