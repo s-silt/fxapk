@@ -701,6 +701,7 @@ def test_aput_byte_inline_xor_and_invoke_direct_instance_helper() -> None:
     assert plain_direct in vals
 
 
+@pytest.mark.wallclock
 def test_end_to_end_load_apk_snapshot_ipc_and_pipeline(tmp_path: Path) -> None:
     """End-to-end: load_apk + build_snapshot + snapshot_to/from_dict + pipeline.run < 300ms for deobf."""
     dex_bytes, expected = _build_all_patterns_dex()
