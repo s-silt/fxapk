@@ -307,7 +307,7 @@ isolate parser processes; isolation is enabled separately through the settings b
 Loading main DEX, extra unpacked DEX, and split-bundle DEX members also runs bounded
 pure-stdlib static string deobfuscation (StringFog `byte[]`/`byte[]` XOR, static keys,
 Base64+XOR, inline `fill-array-data` byte-array XOR, and `<=3`-step inline arithmetic+XOR
-loops tagged `inline_arith_xor` within a 2s / 65536-method / 16384-record per-APK budget,
+loops tagged `inline_arith_xor` within a 10s / 65536-method / 16384-record per-APK budget,
 at most 65536 code units and 64 inline candidates per method), merging standard
 `DexStringRecord` items and reporting counts inside existing `meta.dex_decode_visibility`
 without adding top-level `meta` keys. Over-long methods, wall-clock cuts,
