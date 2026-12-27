@@ -10,10 +10,14 @@
 - 授权模式的 `meta.closure.origin_check_plan` 为每个候选多列一个不存在路径的核对命令，`checks` 增加 `error_page_skeleton_sha256`。
 - pcap 被动解析对 TLS ≤1.2 明文叶子证书计算 RD11 结构模板家族编号（不含 DN 原文），写入端点 `enrichment.tls.cert_template_families` 与证据 `provenance.passive_cert_templates`，与 JA4X 走同一套承载否定、UID 归因过滤和降档继承规则。
 - `meta.closure.reverse_proxy_clusters`：模板家族已知时按 `(JA4S, JA4X, 模板家族)` 成簇，簇上多 `cert_template_family`，`basis` 为 `passive_ja4s_ja4x_pair_cert_template`；同一 IP 观测到多个家族即不入簇；没有家族时与原先相同。聚簇仍只是待复核线索，不写入任何边缘归因。
+- 闭环目标的 `registration_age` 在域名 `created` 已知且样本容器时间可用时附 `container_build_time` 小节：基准是 ZIP 中央目录条目时间（`meta.container_entry_time`，只读目录、不解压），时区未知、按 UTC 换算，只作印证；原有以签名证书 `not_before` 为基准的字段与判定不变。早于 2010 年或非法的条目时间按占位处理，非占位条目跨度超过一天时不采用。
 
 ### 报告确定性
 - 单 APK 路径的四大组件改为按名字排序。此前同一样本两次分析，`meta.all_activities`、`meta.components` 与导出组件发现的顺序可能不同（androguard 4.1 用 set 收集 manifest 节点）；内容不变，Split 路径原本就排序。
 - `meta.dex_decode_visibility` 不再包含 `deobf_elapsed_ms`，耗时改记日志。同一样本两次分析的报告现在只有 `analysis_started_at` 与 `evidence_manifest.analyzed_at` 两个时间字段不同；读取该字段的外部脚本需要调整。
+
+### Hermes（Split 输入）
+- Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个有结果的分包，其余列在 `hermes_analysis.additional_split_members`；端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`。
 
 ### DEX 字符串反混淆
 - 墙钟预算由 2 秒放宽为 10 秒，作为方法数上限（65,536）之外的兜底。此前大样本在机器有负载时可能在 2 秒处超时而一个方法都没扫完，结果取决于机器快慢；方法数、条数与候选上限不变。
