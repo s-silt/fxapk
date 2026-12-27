@@ -494,7 +494,13 @@ def _remember_runtime(report: Any, receipt: dict[str, Any], material_dir: str) -
 
 
 class CaptureWindowObserver:
-    """Poll provider ready.json, then keep the worker until the shared deadline."""
+    """Poll provider ready.json, then keep the worker until the shared deadline.
+
+    The worker thread only drives the provider (start, poll, stop, collect); the join grace in
+    :meth:`finish` bounds that. The collected bundle is applied to the report inside
+    :meth:`finish` on the calling thread, so local parse time never turns into
+    ``worker_not_stopped`` and the report is not changed after ``finish`` returns.
+    """
 
     def __init__(
         self,
@@ -514,6 +520,7 @@ class CaptureWindowObserver:
         self._deadline = 0.0
         self._budget: dict[str, Any] = {}
         self._result: dict[str, Any] = {"status": "failed", "reason": "pending", "live_cdp": False}
+        self._collected: tuple[dict[str, Any], str, bool] | None = None
         self.round_dir = str(request.get("out_dir") or publish_dir)
 
     def start(self, deadline: float | None) -> None:
@@ -547,6 +554,11 @@ class CaptureWindowObserver:
             self._result = {
                 "status": "failed", "reason": "worker_not_stopped", "live_cdp": False,
             }
+        elif thread is not None:
+            if self._collected is not None:
+                self._result = self._with_budget(self._apply_collected(self._collected))
+                self._collected = None
+            self._sync_budget_receipt(self._result)
         self._result = _jsonable_receipt(self._result)
         self._result.setdefault("live_cdp", False)
         return self._result
@@ -561,12 +573,27 @@ class CaptureWindowObserver:
         except Exception:
             logger.exception("[web-supplement] observation worker failed")
             self._result = self._with_budget({"status": "failed", "reason": "parse_failed", "live_cdp": False})
-            self._sync_budget_receipt(self._result)
-        else:
-            self._sync_budget_receipt(self._result)
         finally:
             self._settled.set()
             self._wake.set()
+
+    def _apply_collected(self, collected: tuple[dict[str, Any], str, bool]) -> dict[str, Any]:
+        verified, material_dir, observed = collected
+        try:
+            receipt = apply_verified(
+                self._report, verified, publish_dir=self._publish_dir,
+                material_dir=material_dir, live_cdp=observed,
+                capture_started=observed,
+            )
+        except Exception:
+            logger.exception("[web-supplement] dynamic backfill failed")
+            return {
+                "status": "failed", "reason": "parse_failed", "live_cdp": observed,
+                "capture_started": observed, "material_path": material_dir,
+            }
+        receipt["capture_started"] = observed
+        receipt["live_cdp"] = observed
+        return _jsonable_receipt(receipt)
 
     def _sync_budget_receipt(self, enriched: dict[str, Any]) -> None:
         meta = getattr(self._report, "meta", None)
@@ -670,21 +697,11 @@ class CaptureWindowObserver:
         verified = collected.pop("verified", None)
         observed = _started_from_receipt(collected, material_dir)
         if collected.get("status") == "ok" and isinstance(verified, dict):
-            try:
-                receipt = apply_verified(
-                    self._report, verified, publish_dir=self._publish_dir,
-                    material_dir=material_dir, live_cdp=observed,
-                    capture_started=observed,
-                )
-            except Exception:
-                logger.exception("[web-supplement] dynamic backfill failed")
-                return {
-                    "status": "failed", "reason": "parse_failed", "live_cdp": observed,
-                    "capture_started": observed, "material_path": material_dir,
-                }
-            receipt["capture_started"] = observed
-            receipt["live_cdp"] = observed
-            return _jsonable_receipt(receipt)
+            self._collected = (verified, material_dir, observed)
+            return {
+                "status": "failed", "reason": "pending", "live_cdp": observed,
+                "capture_started": observed, "material_path": material_dir,
+            }
         collected["live_cdp"] = observed
         collected["capture_started"] = observed
         collected.setdefault("material_path", material_dir)
