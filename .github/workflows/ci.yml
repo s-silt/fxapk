@@ -201,7 +201,7 @@ jobs:
         # - build/setuptools/wheel：test_version_artifacts.py 的产物级测试要跑
         #   `python -m build --no-isolation`，三者缺一测试就地 skip。矩阵关必须
         #   显式装上让它们真跑——守门测试静默 skip 等于没有门（#363 红叉根因）。
-        # - pytest-xdist：全量并行（Linux py3.12/macOS -n auto、Linux py3.11/Windows -n logical；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
+        # - pytest-xdist：全量并行（macOS -n auto、Linux py3.11/py3.12 与 Windows -n logical；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
         run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
       # 计时观测：记录 runner 的 CPU 型号、核数与 xdist `-n auto` 实际 worker 数，配合下面各平台
       # pytest 的 --durations 与上传的 JUnit 判断耗时去向。只读，不影响用例与门禁。
@@ -286,6 +286,7 @@ jobs:
             host_coverage=(--cov=fxapk --cov-report= --cov-fail-under=0)
             parallel_coverage=(--cov=fxapk --cov-append --cov-report=term-missing:skip-covered --cov-fail-under=80)
             parallel_env=(COVERAGE_CORE=sysmon)
+            parallel_workers=(-n logical)
           fi
           if [ "$FXAPK_MATRIX_PYTHON" != "3.12" ]; then
             # Do not overlap the live process-table fixture with another pytest worker.
