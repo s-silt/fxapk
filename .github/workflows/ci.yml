@@ -201,7 +201,7 @@ jobs:
         # - build/setuptools/wheel：test_version_artifacts.py 的产物级测试要跑
         #   `python -m build --no-isolation`，三者缺一测试就地 skip。矩阵关必须
         #   显式装上让它们真跑——守门测试静默 skip 等于没有门（#363 红叉根因）。
-        # - pytest-xdist：全量并行（Linux/macOS -n auto、Windows -n logical；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
+        # - pytest-xdist：全量并行（Linux py3.12/macOS -n auto、Linux py3.11/Windows -n logical；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
         run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
       # 计时观测：记录 runner 的 CPU 型号、核数与 xdist `-n auto` 实际 worker 数，配合下面各平台
       # pytest 的 --durations 与上传的 JUnit 判断耗时去向。只读，不影响用例与门禁。
@@ -275,6 +275,10 @@ jobs:
           host_coverage=()
           parallel_coverage=()
           parallel_env=()
+          parallel_workers=(-n auto)
+          if [ "$FXAPK_MATRIX_PYTHON" = "3.11" ]; then
+            parallel_workers=(-n logical -m "not wallclock")
+          fi
           if [ "$FXAPK_MATRIX_PYTHON" = "3.12" ]; then
             # Only Linux py3.12 instruments; the host .coverage is required by the isolated
             # descendant merge and the parallel stage appends to it before the 80% gate.
@@ -320,8 +324,16 @@ jobs:
             python -IB tools/ci_descendant_fixture.py "$GITHUB_SHA"
             isolated+=(--ignore=tests/test_ci_descendant_fixture.py)
           fi
+          if [ "$FXAPK_MATRIX_PYTHON" = "3.11" ]; then
+            echo "ci-phase wallclock start=$(date -u +%s)"
+            python -m pytest -q -n 0 -m wallclock --durations=20 \
+              --deselect=tests/test_proctree.py::test_linux_preexisting_nondumpable_process_does_not_break_owned_run \
+              "${serial_deselect[@]}" \
+              "${isolated[@]}" \
+              --junitxml=${{ runner.temp }}/fxapk-wallclock.xml
+          fi
           echo "ci-phase parallel start=$(date -u +%s)"
-          env "${parallel_env[@]}" python -m pytest -q -n auto --dist loadscope --durations=50 --durations-min=1 \
+          env "${parallel_env[@]}" python -m pytest -q "${parallel_workers[@]}" --dist loadscope --durations=50 --durations-min=1 \
             --deselect=tests/test_proctree.py::test_linux_preexisting_nondumpable_process_does_not_break_owned_run \
             "${serial_deselect[@]}" \
             "${isolated[@]}" \
@@ -338,6 +350,12 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
           roots = [ET.parse(Path(os.environ["RUNNER_TEMP"]) / name).getroot() for name in ("fxapk-host-test.xml", "fxapk-tests.xml")]
+          if os.environ["FXAPK_MATRIX_PYTHON"] == "3.11":
+              wall = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "fxapk-wallclock.xml").getroot()
+              wall_ids = {(c.get("classname"), c.get("name")) for c in wall.iter("testcase")}
+              par_ids = {(c.get("classname"), c.get("name")) for c in roots[1].iter("testcase")}
+              assert wall_ids and not (wall_ids & par_ids), "wallclock stage empty or overlapping parallel stage"
+              print(f"PASSED: wallclock stage ran {len(wall_ids)} tests, none repeated in parallel")
           for name in ("test_linux_preexisting_nondumpable_process_does_not_break_owned_run", "test_outer_timeout_kills_nested_owned_session_but_not_unrelated_process"):
               cases = [case for root in roots for case in root.iter("testcase") if case.get("name") == name]
               assert len(cases) == 1 and len(cases[0]) == 0, f"critical test missing, skipped or failed: {name}"

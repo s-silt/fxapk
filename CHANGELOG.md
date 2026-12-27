@@ -11,6 +11,7 @@
 - `tests/contracts` 下三份 meta 契约在同一进程内共享一次全仓扫描，各自取独立深拷贝。
 - Windows pytest 改用 `-n logical`（4 worker），Linux py3.12 覆盖率并行阶段改用 `COVERAGE_CORE=sysmon`。`CI bench` 各 6 对 A-B 配对：Windows 中位数 634 → 481 秒（B−A −163 秒，90% 区间 [−179, −144]），Linux py3.12 中位数 638 → 391 秒（−248 秒，[−320, −219]）。用例集合、skip 集合与 80% 覆盖率门槛不变；总覆盖率两边均约 83.95%，唯一的系统性差异是 `fxapk/core/proctree.py:238` 的 `finally` 条件行在 sysmon 下不计入（其下一行 239 每次都已执行）。
 - 新增 pytest 标记 `wallclock`，标在断言实测耗时上限的 63 条用例上；Windows CI 先以 `-n 0 -m wallclock` 串行跑这些用例，再以 `-n logical -m "not wallclock"` 并行跑其余用例，阈值不变。`tests/test_wallclock_marker.py` 按 AST 检查：有耗时上限断言却没打标记、或打了标记却没有这类断言，都会失败。
+- Linux py3.11 并行阶段改用 `-n logical`（4 worker），并先以 `-n 0 -m wallclock` 串行跑耗时上限用例，"Verify" 步骤校验两阶段用例不重叠；`CI bench` 6 对 A-B（不含串行阶段）中位数 386 → 338 秒（B−A −72 秒，90% 区间 [−82, −51]）。py3.12 暂不改动。
 - CI `test` 作业记录 CPU 型号、核数与 xdist 实际 worker 数，各平台 pytest 输出最慢 50 条用例耗时并上传 JUnit；新增仅手动触发的 `CI bench` 工作流与 `tools/ci_bench.py`，在同一台 runner 上按 A-B-B-A 顺序对比两种 pytest 配置并汇总配对差。用例集合与门禁不变。
 
 ## 2.9.0
