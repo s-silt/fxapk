@@ -10,12 +10,16 @@
 - 观察线程在两次轮询之间改为等待停止信号，`finish` 发出停止后立即唤醒，不再睡满轮询间隔。此前线程恰好在睡眠中、系统又把睡眠拖长时，停止宽限可能被这段等待耗尽，该轮被误记为 `worker_not_stopped`。轮询间隔、观察窗口与停止宽限时长不变。
 
 ### 测试与 CI
+- 汇总（#432–#442 合入后的 master）：Windows pytest（串行 + 并行）中位数约 520 秒，优化前 624–713 秒；Linux py3.11 中位数 336 秒，优化前约 376 秒；Linux py3.12 并行阶段在同款 CPU 上快约 70–80 秒；macOS 增加 wallclock 串行阶段后由 349–396 秒变为中位数 442 秒，仍低于 Windows。同为 4 核的 Linux runner 因 CPU 型号不同，同一套用例耗时最多相差约 1.6 倍，比较耗时需按 CPU 型号分组或用 `CI bench` 配对。用例集合、覆盖率门槛、耗时阈值与 CI 门禁均未放宽。
 - Windows CI 的 pytest 步骤由 624–713 秒降到 516–563 秒（合入后 master 连续 3 次，约快 15%）；用例集合、断言与 CI 门禁不变，macOS 无明显变化。
 - 新增 pytest 标记 `heavy(seconds, group)`：`--dist worksteal` 下长耗时用例分摊到各 worker 开头，同 `group` 的用例排进同一进程；`loadscope` 与串行运行的顺序不变。
 - `tests/contracts` 下三份 meta 契约在同一进程内共享一次全仓扫描，各自取独立深拷贝。
 - Windows pytest 改用 `-n logical`（4 worker），Linux py3.12 覆盖率并行阶段改用 `COVERAGE_CORE=sysmon`。`CI bench` 各 6 对 A-B 配对：Windows 中位数 634 → 481 秒（B−A −163 秒，90% 区间 [−179, −144]），Linux py3.12 中位数 638 → 391 秒（−248 秒，[−320, −219]）。用例集合、skip 集合与 80% 覆盖率门槛不变；总覆盖率两边均约 83.95%，唯一的系统性差异是 `fxapk/core/proctree.py:238` 的 `finally` 条件行在 sysmon 下不计入（其下一行 239 每次都已执行）。
-- 新增 pytest 标记 `wallclock`，标在断言实测耗时上限的 63 条用例上；Windows CI 先以 `-n 0 -m wallclock` 串行跑这些用例，再以 `-n logical -m "not wallclock"` 并行跑其余用例，阈值不变。`tests/test_wallclock_marker.py` 按 AST 检查：有耗时上限断言却没打标记、或打了标记却没有这类断言，都会失败。
+- 新增 pytest 标记 `wallclock`，标在断言实测耗时上限的用例上；Windows CI 先以 `-n 0 -m wallclock` 串行跑这些用例，再以 `-n logical -m "not wallclock"` 并行跑其余用例，阈值不变。`tests/test_wallclock_marker.py` 按 AST 检查：有耗时上限断言却没打标记、或打了标记却没有这类断言，都会失败。
 - Linux py3.11 并行阶段改用 `-n logical`（4 worker），并先以 `-n 0 -m wallclock` 串行跑耗时上限用例，"Verify" 步骤校验两阶段用例不重叠；`CI bench` 6 对 A-B（不含串行阶段）中位数 386 → 338 秒（B−A −72 秒，90% 区间 [−82, −51]）。
+- Linux py3.12 覆盖率并行阶段改用 `-n logical`（4 worker），wallclock 用例仍在并行阶段跑；`CI bench` 配对 B−A 中位数 −68.8 秒（90% 区间 [−76, −44]），合入后同款 CPU 上并行阶段约快 75 秒。覆盖率配置与门槛不变。
+- RTC 线性扩展计时用例改为大、小样本交替测量，消除先后测量受机器状态漂移的影响；判定阈值不变。
+- Linux 测试步骤与 macOS 新增步骤打印 runner 的核数与 CPU 型号，用于按机型解释耗时波动。
 - macOS CI 先以 `-n 0 -m wallclock` 串行跑耗时上限用例，再以 `-n auto -m "not wallclock"` 并行跑其余用例，阈值不变；新增 "Verify" 步骤校验串行阶段非空且两阶段用例不重叠。此前 macOS 上这些用例与其余用例一起并行，负载高时偶发超出耗时上限。
 - CI `test` 作业记录 CPU 型号、核数与 xdist 实际 worker 数，各平台 pytest 输出最慢 50 条用例耗时并上传 JUnit；新增仅手动触发的 `CI bench` 工作流与 `tools/ci_bench.py`，在同一台 runner 上按 A-B-B-A 顺序对比两种 pytest 配置并汇总配对差。用例集合与门禁不变。
 
