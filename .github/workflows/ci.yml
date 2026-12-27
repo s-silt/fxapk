@@ -397,7 +397,8 @@ jobs:
           PY
       - name: Show runner CPU (macOS)
         if: runner.os == 'macOS'
-        run: echo "runner cpu: ncpu=$(sysctl -n hw.ncpu) physical=$(sysctl -n hw.physicalcpu) logical=$(sysctl -n hw.logicalcpu) model=$(sysctl -n machdep.cpu.brand_string)"
+        run: |
+          echo "runner cpu: ncpu=$(sysctl -n hw.ncpu) physical=$(sysctl -n hw.physicalcpu) logical=$(sysctl -n hw.logicalcpu) model=$(sysctl -n machdep.cpu.brand_string)"
       - name: Run wall-clock bound tests serially (macOS)
         if: runner.os == 'macOS'
         env:
