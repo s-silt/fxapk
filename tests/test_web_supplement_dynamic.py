@@ -340,6 +340,7 @@ def test_callbacks_keep_during_round_and_android_plugin() -> None:
     assert seen == ["during", "plugin"]
 
 
+@pytest.mark.wallclock
 def test_six_second_window_shortens_60s_config_and_keeps_evidence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

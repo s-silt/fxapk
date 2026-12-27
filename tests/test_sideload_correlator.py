@@ -386,6 +386,7 @@ def test_redteam_m3_l1_integrity_and_l2_library_tier_exclusions() -> None:
     assert binding_bad_handoff.level is AttributionLevel.NONE
 
 
+@pytest.mark.wallclock
 def test_redteam3_m3_e2e_enterprise_oa_no_primary_bounded_scan_and_sanitization() -> None:
     import time
 
@@ -759,6 +760,7 @@ def test_handoff_v1_oa_portal_sha256_copy_and_unverified_handoff_safety() -> Non
     assert res_tampered["primary"]["triggered"] is False
 
 
+@pytest.mark.wallclock
 def test_redteam_handoff_l2_anchor_spoof_oa_clipboard_words_and_redos_bounds() -> None:
     import time
 

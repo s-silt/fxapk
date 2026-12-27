@@ -283,6 +283,7 @@ def test_digest_drops_free_text_and_cached_complete() -> None:
     assert "仍缺证据" in projected["summary_line"]
 
 
+@pytest.mark.wallclock
 def test_same_window_ready_before_interaction_and_rounds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

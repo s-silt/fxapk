@@ -439,6 +439,7 @@ def test_cab_overlapping_slice_budget_and_shortcut_fixes() -> None:
     assert lnk.target_path == "C:\\Tools\\run.exe"
 
 
+@pytest.mark.wallclock
 def test_audit_regressions_cfb_cab_redaction_and_sideload(tmp_path: Path) -> None:
     import json
     import time
@@ -643,6 +644,7 @@ def test_audit_regressions_cfb_cab_redaction_and_sideload(tmp_path: Path) -> Non
     assert "WIN-FILENAME-MASQUERADE" not in _finding_ids(rep_bin)
 
 
+@pytest.mark.wallclock
 def test_pr4_codex_inc_regressions(tmp_path: Path) -> None:
     """Cover the 10 incremental Codex regressions fixed after 7f3cbb8."""
     import tracemalloc

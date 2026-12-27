@@ -83,6 +83,7 @@ def test_web_sideload_surface_extracts_all_four_families_and_obfuscated_js() -> 
     } <= finding_ids
 
 
+@pytest.mark.wallclock
 def test_html_parser_hardening_cve_2025_69534_and_cve_2026_15308() -> None:
     # Malformed `<![` triggers AssertionError in unhardened HTMLParser, and 10_000 unclosed `<!`
     # triggers quadratic CPU blowup when chunk-fed or unsanitized.
@@ -188,6 +189,7 @@ def test_har_embedded_bodies_scanned_and_decoded_once_without_mutating_ctx(
     assert surface["dual_platform_trampoline"]["dual_platform_cooccurrence"] is True
 
 
+@pytest.mark.wallclock
 def test_redteam_m2_dos_bombs_and_parser_evasion_regressions() -> None:
     # P0-1: Unclosed <a , <?, </, unbounded <![, _FROM_CHAR_CODE_RE whitespace, and 512 KiB 'a'
     # must all complete strictly within linear bounded milliseconds (< 0.8s total).
@@ -303,6 +305,7 @@ def test_redteam_m2_url_sanitization_regex_literals_and_blog_search_isolation() 
     assert res_rx.meta["web_sideload_surface"]["dual_platform_trampoline"]["android_apk_trigger"] is True
 
 
+@pytest.mark.wallclock
 def test_redteam3_m2_fromcharcode_overflow_script_comment_and_fragment_regressions() -> None:
     # P0-2: 5,000-digit integer inside String.fromCharCode must never raise ValueError (>4300 digits).
     huge_int_js = f'const x = String.fromCharCode({"9" * 5000});\n'.encode("utf-8")
@@ -380,6 +383,7 @@ def test_redteam3_m2_fromcharcode_overflow_script_comment_and_fragment_regressio
     assert elapsed_lin < 0.5, f"Unclosed <!--/<script> sanitizer became quadratic: {elapsed_lin:.3f}s"
 
 
+@pytest.mark.wallclock
 def test_blindspot4_2mb_single_line_minified_js_budget_and_postfix_division() -> None:
     # 2 MB single-line minified bundle (0 newlines) containing:
     # - postfix a++/b division followed by https:// URLs (must NOT invert quote polarity)
@@ -415,6 +419,7 @@ def test_blindspot4_2mb_single_line_minified_js_budget_and_postfix_division() ->
     assert res_comma.meta["web_sideload_surface"]["dual_platform_trampoline"]["android_apk_trigger"] is False
 
 
+@pytest.mark.wallclock
 def test_p0_3_and_p0_4_quote_aware_html_script_style_canonicalization_and_bounds() -> None:
     # P0-3: Quoted attribute containing `>` and `<!--` must NOT truncate tag or blank page.
     # P0-4: `<script data-x="a>b">` + `</script bar ...>` (>32 chars before `>`) + `<style>`

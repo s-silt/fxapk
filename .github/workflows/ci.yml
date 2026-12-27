@@ -201,7 +201,7 @@ jobs:
         # - build/setuptools/wheel：test_version_artifacts.py 的产物级测试要跑
         #   `python -m build --no-isolation`，三者缺一测试就地 skip。矩阵关必须
         #   显式装上让它们真跑——守门测试静默 skip 等于没有门（#363 红叉根因）。
-        # - pytest-xdist：全量并行（-n auto；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
+        # - pytest-xdist：全量并行（Linux/macOS -n auto、Windows -n logical；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
         run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
       # 计时观测：记录 runner 的 CPU 型号、核数与 xdist `-n auto` 实际 worker 数，配合下面各平台
       # pytest 的 --durations 与上传的 JUnit 判断耗时去向。只读，不影响用例与门禁。
@@ -274,11 +274,13 @@ jobs:
           isolated=(--deselect=tests/test_proctree.py::test_descendants_after_root_exit_force_killed)
           host_coverage=()
           parallel_coverage=()
+          parallel_env=()
           if [ "$FXAPK_MATRIX_PYTHON" = "3.12" ]; then
             # Only Linux py3.12 instruments; the host .coverage is required by the isolated
             # descendant merge and the parallel stage appends to it before the 80% gate.
             host_coverage=(--cov=fxapk --cov-report= --cov-fail-under=0)
             parallel_coverage=(--cov=fxapk --cov-append --cov-report=term-missing:skip-covered --cov-fail-under=80)
+            parallel_env=(COVERAGE_CORE=sysmon)
           fi
           if [ "$FXAPK_MATRIX_PYTHON" != "3.12" ]; then
             # Do not overlap the live process-table fixture with another pytest worker.
@@ -319,7 +321,7 @@ jobs:
             isolated+=(--ignore=tests/test_ci_descendant_fixture.py)
           fi
           echo "ci-phase parallel start=$(date -u +%s)"
-          python -m pytest -q -n auto --dist loadscope --durations=50 --durations-min=1 \
+          env "${parallel_env[@]}" python -m pytest -q -n auto --dist loadscope --durations=50 --durations-min=1 \
             --deselect=tests/test_proctree.py::test_linux_preexisting_nondumpable_process_does_not_break_owned_run \
             "${serial_deselect[@]}" \
             "${isolated[@]}" \
@@ -400,11 +402,16 @@ jobs:
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
         run: python -m pytest -q -n 0 tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+      - name: Run wall-clock bound tests serially (Windows)
+        if: runner.os == 'Windows'
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+        run: python -m pytest -q -n 0 -m wallclock --durations=20 --junitxml=${{ runner.temp }}/fxapk-wallclock.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
       - name: Run remaining tests (Windows)
         if: runner.os == 'Windows'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
-        run: python -m pytest -q -n auto --dist worksteal --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+        run: python -m pytest -q -n logical --dist worksteal -m "not wallclock" --durations=50 --durations-min=1 --junitxml=${{ runner.temp }}/fxapk-tests.xml --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
       # 计时观测：保留各平台 JUnit（含逐用例耗时），供 tools/ci_bench.py 与人工分析耗时分布。
       - name: Upload test JUnit (timing data)
         if: always()

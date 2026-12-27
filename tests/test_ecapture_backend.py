@@ -2738,6 +2738,7 @@ def test_r7_mitm_bridge_indexes_flows_once_and_skips_non_candidates(
     assert q_none == 0 and index_calls == 1 and check_calls == 1
 
 
+@pytest.mark.wallclock
 def test_r10_mitm_sni_bridge_gates_reused_generations_and_scales_linearly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

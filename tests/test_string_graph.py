@@ -10,6 +10,8 @@ import random
 import re
 import time
 
+import pytest
+
 from fxapk.config.string_graph import (
     SUPPRESSION_PARAM_TABLE,
     SUPPRESSION_THIRD_PARTY,
@@ -662,6 +664,7 @@ def test_brace_pairs_agree_with_match_block() -> None:
             assert pairs[i] == _match_block(masked, i), (src, i)
 
 
+@pytest.mark.wallclock
 def test_deep_nesting_finishes_within_five_seconds() -> None:
     """约 20 万层 ``m(){`` 里放一条会成链的密文：5 秒内返回、不抛。"""
     depth = 200_000
@@ -675,6 +678,7 @@ def test_deep_nesting_finishes_within_five_seconds() -> None:
     assert chains[0].consumer == "x"
 
 
+@pytest.mark.wallclock
 def test_many_ciphertext_literals_capped_and_fast() -> None:
     """单个方法体里约 5 万个密文样字面量 + ``x(v)``：5 秒内返回，条数不超过额度。"""
     parts = [f'String v="{i:032x}";' for i in range(50_000)]
@@ -686,6 +690,7 @@ def test_many_ciphertext_literals_capped_and_fast() -> None:
     assert len(chains) <= _MAX_SECRETS_PER_METHOD
 
 
+@pytest.mark.wallclock
 def test_throws_and_class_without_brace_finish_quickly() -> None:
     """无 ``{`` 的 throws 链与 class 头（各约 1MB）5 秒内返回空、不抛。"""
     throws_src = "a() throws " * (1_048_576 // len("a() throws "))
@@ -715,6 +720,7 @@ def test_call_args_regex_matches_legacy_on_ordinary_samples() -> None:
         assert got == expect, src
 
 
+@pytest.mark.wallclock
 def test_long_nested_calls_finish_within_five_seconds() -> None:
     """约 20 万层 ``f(`` 嵌套、实参段无 ``;{}``：5 秒内返回、不抛。"""
     src = (
@@ -787,6 +793,7 @@ def test_class_and_block_headers_match_legacy_on_ordinary_java() -> None:
         assert got_block == old_block, src
 
 
+@pytest.mark.wallclock
 def test_eight_assigned_secrets_and_unclosed_calls_finish_quickly() -> None:
     """单方法 8 条赋值密文后接 20 万层未闭合 ``f(``：5 秒内返回，且输入含 ``{``。"""
     parts = [f'String v{i} = "{i:040x}"; ' for i in range(8)]
@@ -797,6 +804,7 @@ def test_eight_assigned_secrets_and_unclosed_calls_finish_quickly() -> None:
     assert time.perf_counter() - started < 5
 
 
+@pytest.mark.wallclock
 def test_class_headers_with_trailing_brace_finish_quickly() -> None:
     """12.5 万个 ``class A `` 后补 ``{ }``：5 秒内返回，不靠全文无 ``{`` 的早退。"""
     src = "class A " * 125_000 + "{ }"
@@ -806,6 +814,7 @@ def test_class_headers_with_trailing_brace_finish_quickly() -> None:
     assert time.perf_counter() - started < 5
 
 
+@pytest.mark.wallclock
 def test_throws_clauses_with_trailing_brace_finish_quickly() -> None:
     """9.5 万个 ``a() throws `` 后补 ``{ }``：5 秒内返回，不靠全文无 ``{`` 的早退。"""
     src = "a() throws " * 95_000 + "{ }"
@@ -885,6 +894,7 @@ def test_class_header_string_class_literal_stays_one_scope() -> None:
     assert chains[0].consumer == "dec"
 
 
+@pytest.mark.wallclock
 def test_throws_at_overlap_search_finishes_within_one_second() -> None:
     """``$$@`` 与 throws 字符类重叠：``_BLOCK_START_RE.search`` 1 秒内返回。"""
     samples = (
@@ -897,6 +907,7 @@ def test_throws_at_overlap_search_finishes_within_one_second() -> None:
         assert time.perf_counter() - started < 1
 
 
+@pytest.mark.wallclock
 def test_long_class_name_search_finishes_within_one_second() -> None:
     """超长类名：``_CLASS_START_RE.search`` 1 秒内返回；有 ``{`` 时 group(1) 为整个标识符。"""
     name = "a" * 200_000
@@ -909,6 +920,7 @@ def test_long_class_name_search_finishes_within_one_second() -> None:
     assert match is not None and match.group(1) == name
 
 
+@pytest.mark.wallclock
 def test_redos_headers_scan_within_five_seconds() -> None:
     """上述 throws / 类头输入走 ``scan_java_source``：5 秒内返回、不抛。"""
     name = "a" * 200_000
@@ -924,6 +936,7 @@ def test_redos_headers_scan_within_five_seconds() -> None:
         assert time.perf_counter() - started < 5
 
 
+@pytest.mark.wallclock
 def test_dotted_or_dollar_class_tokens_are_not_quadratic_starts() -> None:
     """``.class`` / ``$class`` 不再当类头起点：finditer 1 秒内，scan 5 秒内不抛。"""
     samples = (

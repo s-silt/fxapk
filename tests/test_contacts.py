@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from fxapk.analyzers.contacts import ContactsAnalyzer
 from fxapk.core.models import Confidence, LeadCategory
 
@@ -18,6 +20,7 @@ def _contact_values(result) -> list[str]:
     return [l.value for l in result.leads if l.category == LeadCategory.CONTACT]
 
 
+@pytest.mark.wallclock
 def test_email_regex_no_redos_on_pathological_input():
     """回归：email 正则曾对长字母/点串灾难性回溯（O(n²)）。
 

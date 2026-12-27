@@ -466,6 +466,7 @@ def test_snapshot_does_not_credit_output_after_unverified_tree_cleanup(plugin, f
     assert not (out / "screen.png").exists()
 
 
+@pytest.mark.wallclock
 def test_android_cli_timeout_stops_windows_wrapper_descendant(plugin, tmp_path, monkeypatch):
     import sys
     import time

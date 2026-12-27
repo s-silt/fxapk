@@ -1529,6 +1529,7 @@ def test_ini_and_sectioned_txt_quoted_option_names_do_not_match_registry_keys() 
         assert secret not in notes_blob
 
 
+@pytest.mark.wallclock
 def test_yaml_merge_key_exponential_bomb_and_deep_nesting_fail_closed() -> None:
     """Red-team regression: YAML ``<<:`` merge bombs, cyclic merges, and deep nesting fail closed."""
     import time
@@ -1573,6 +1574,7 @@ def test_yaml_merge_key_exponential_bomb_and_deep_nesting_fail_closed() -> None:
     assert "backend_credential_budget_exhausted" not in ok_res.meta
 
 
+@pytest.mark.wallclock
 def test_yaml_empty_merge_and_alias_walk_quadratic_dos_fail_fast() -> None:
     """Red-team regression: empty-dict <<: merge sequences and repeated YAML alias walks fail fast."""
     import time

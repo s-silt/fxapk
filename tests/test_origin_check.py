@@ -596,6 +596,7 @@ def test_confirmed_origin_promotes_closure_and_survives_evidence_scope(tmp_path)
     assert gated_merged["meta"]["closure"]["subpoena_return_reassessment_required"] is True
 
 
+@pytest.mark.wallclock
 def test_slow_response_headers_obey_total_deadline(tmp_path, monkeypatch):
     import socket
     import threading

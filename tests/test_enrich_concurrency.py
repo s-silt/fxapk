@@ -396,6 +396,7 @@ def test_asn_enrich_concurrent_no_silent_cache_loss(
         assert data[ip]["isp"] == f"isp-{ip}"
 
 
+@pytest.mark.wallclock
 def test_wait_interruptible_honours_cancel_inside_dispatch_window_without_patching_sleep() -> None:
     """A47：调度窗口内的等待由取消事件打断，time.sleep 全程是解释器原函数。"""
     original = time.sleep
@@ -425,6 +426,7 @@ def test_wait_interruptible_outside_window_ignores_stale_cancel() -> None:
         enrichment._cancel_sleep.clear()
 
 
+@pytest.mark.wallclock
 def test_default_rate_controller_wait_is_cancellable() -> None:
     from fxapk.enrichers import _rate_limit as rates
 

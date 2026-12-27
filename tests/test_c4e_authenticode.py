@@ -124,7 +124,9 @@ def test_checksum_field_is_outside_the_digest() -> None:
 def test_grafted_signature_fails_on_another_image() -> None:
     donor = _signed_pe()[0]
     sec_off, sec_size = struct.unpack_from("<II", donor, struct.unpack_from("<I", donor, 0x3C)[0] + 24 + 112 + 32)
-    grafted_cms = donor[sec_off + 8:sec_off + sec_size].rstrip(b"\x00")
+    blob = donor[sec_off + 8:sec_off + sec_size]
+    n_len = blob[1] & 0x7F if blob[1] & 0x80 else 0
+    grafted_cms = blob[:2 + n_len + (int.from_bytes(blob[2:2 + n_len], "big") if n_len else blob[1])]
     victim = _pe(text=b"\x90\x90\xc3", cms=grafted_cms)
     res = parse_pe(victim)
     assert res.authenticode_verification == "unverified:image_digest_mismatch"

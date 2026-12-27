@@ -59,6 +59,7 @@ def _reap(pid: int | None) -> None:
     proc.wait(timeout=2)
 
 
+@pytest.mark.wallclock
 def test_cancel_stops_blocking_provider_and_its_child(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", 1)
     blocking = _Blocking()
@@ -101,6 +102,7 @@ def test_cancel_stops_blocking_provider_and_its_child(monkeypatch: pytest.Monkey
         _reap(blocking.pid)
 
 
+@pytest.mark.wallclock
 def test_parallel_cancel_stops_each_blocking_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", 2)
     pids: list[int] = []
@@ -364,6 +366,7 @@ def test_custom_sleep_keyboard_interrupt_is_not_swallowed() -> None:
 _DIRECT_BLOCK_SECONDS = 6.0
 
 
+@pytest.mark.wallclock
 def test_direct_sleep_provider_single_worker_cancel_waits_for_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -419,6 +422,7 @@ def test_direct_sleep_provider_single_worker_cancel_waits_for_block(
     assert time.sleep is original_sleep
 
 
+@pytest.mark.wallclock
 def test_direct_sleep_provider_parallel_cancel_waits_for_block(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", 2)
     pids: list[int] = []
@@ -476,6 +480,7 @@ def test_direct_sleep_provider_parallel_cancel_waits_for_block(monkeypatch: pyte
     assert time.sleep is original_sleep
 
 
+@pytest.mark.wallclock
 def test_direct_sleep_provider_single_worker_real_sigint_exits_promptly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -531,6 +536,7 @@ def test_direct_sleep_provider_single_worker_real_sigint_exits_promptly(
         _reap(blocking.pid)
 
 
+@pytest.mark.wallclock
 def test_parallel_cancel_sends_no_follow_up_builtin_http_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

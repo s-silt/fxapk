@@ -937,6 +937,7 @@ def test_rereview_2_unrolled_and_alias_invalidation() -> None:
     assert _run("alias_fill_ok") == {short}
 
 
+@pytest.mark.wallclock
 def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-review #3 [P1]: dense overlapping backward branches run in O(B log B) < 50ms and honor deadline."""
     b = _MiniDexBuilder()

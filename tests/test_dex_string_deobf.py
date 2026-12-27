@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fxapk.core.apk import load_apk
 from fxapk.core.dex_string_deobf import DeobfBudget, deobfuscate_dex_bytes
 from fxapk.core.models import AnalysisConfig
@@ -597,6 +599,7 @@ def _minimal_axml(package: str) -> bytes:
     return _wrap_axml(sp + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
 
 
+@pytest.mark.wallclock
 def test_deobfuscate_all_four_patterns_and_exact_record_schema() -> None:
     dex_bytes, expected = _build_all_patterns_dex()
     t0 = time.monotonic()
@@ -908,6 +911,7 @@ def _build_adversarial_nested_array_and_huge_class_data_dex() -> bytes:
     return bytes(header + tables + data)
 
 
+@pytest.mark.wallclock
 def test_adversarial_nested_value_array_and_65k_class_data_bounded() -> None:
     """Finding #3: nested VALUE_ARRAY and 65k class_data entries must finish well under 250ms."""
     raw = _build_adversarial_nested_array_and_huge_class_data_dex()
