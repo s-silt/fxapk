@@ -8,7 +8,7 @@
 ### 源站核验与反代聚簇（补齐 C3）
 - `origin-check`：两端返回同一个 4xx/5xx 时，比对去掉回显路径、主机名与数字/令牌类动态片段后的错误页骨架，在 assessment 里附 `error_page` 小节与一条 reason（`error_page_skeleton_match` / `error_page_skeleton_match_generic_page` / `error_page_skeleton_differs`）。只作印证：`status` / `origin_status` 仍是 `inconclusive` / `not_confirmed`；nginx、Tomcat、ThinkPHP 等通用默认页另行标出。
 - 授权模式的 `meta.closure.origin_check_plan` 为每个候选多列一个不存在路径的核对命令，`checks` 增加 `error_page_skeleton_sha256`。
-- pcap 被动解析对 TLS ≤1.2 明文叶子证书计算 RD11 结构模板家族编号（不含 DN 原文），写入端点 `enrichment.tls.cert_template_families` 与证据 `provenance.passive_cert_templates`，与 JA4X 走同一套承载否定、UID 归因过滤和降档继承规则。
+- pcap 被动解析对 TLS ≤1.2 明文叶子证书计算 RD11 结构模板家族编号（不含 DN 原文），写入端点 `enrichment.tls.cert_template_families` 与证据 `provenance.passive_cert_templates`，与 JA4X 走同一套承载否定、UID 归因过滤和降档继承规则。证书含重复扩展等无法解析模板时只是不给家族，同一握手的 JA4S、JA4X 照常保留。
 - `meta.closure.reverse_proxy_clusters`：模板家族已知时按 `(JA4S, JA4X, 模板家族)` 成簇，簇上多 `cert_template_family`，`basis` 为 `passive_ja4s_ja4x_pair_cert_template`；同一 IP 观测到多个家族即不入簇；没有家族时与原先相同。聚簇仍只是待复核线索，不写入任何边缘归因。
 - 闭环目标的 `registration_age` 在域名 `created` 已知且样本容器时间可用时附 `container_build_time` 小节：基准是 ZIP 中央目录条目时间（`meta.container_entry_time`，只读目录、不解压），时区未知、按 UTC 换算，只作印证；原有以签名证书 `not_before` 为基准的字段与判定不变。早于 2010 年或非法的条目时间按占位处理，非占位条目跨度超过一天时不采用。
 
@@ -21,13 +21,13 @@
 - 各节合计超过字符串扫描预算时，先扫非可执行节再扫可执行节；合计不超过预算时顺序与输出不变。此前预算按文件顺序先花在 `.text` 上，字符串所在的 `.rdata` / `.data` 可能一个字节都没扫。
 
 ### Hermes（Split 输入）
-- Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个有结果的分包，其余列在 `hermes_analysis.additional_split_members`；端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`。
+- Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个解码成功（`ok` / `partial`）的分包，都没成功时取第一个有回执的，其余列在 `hermes_analysis.additional_split_members`；失败分包无论排在前后，结果相同。端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`。解码成功的附加分包的 `feature_candidates` 与顶层一起进入类型研判语料，失败分包的不进。
 
 ### DEX 字符串反混淆
 - 墙钟预算由 2 秒放宽为 10 秒，作为方法数上限（65,536）之外的兜底。此前大样本在机器有负载时可能在 2 秒处超时而一个方法都没扫完，结果取决于机器快慢；方法数、条数与候选上限不变。
 
 ### 工具
-- 新增 `tools/release_baseline_diff.py`：发版前对上一个标签离线对照真实样本，端点、线索或发现少了条目、分析器状态变差或出现新的出网尝试时退出码为 1；多出的条目只列出。用法见 `DEVELOPMENT.md`「发版基线对照」。
+- 新增 `tools/release_baseline_diff.py`：发版前对上一个标签离线对照真实样本，端点、线索或发现少了条目、分析器状态变差（按流水线实际写入的 `ran` → `skipped` → `error` 排序，或该分析器不再出现）或出现新的出网尝试时退出码为 1；多出的条目只列出。用法见 `DEVELOPMENT.md`「发版基线对照」。
 
 ### 动态网页补采
 - 观察窗口结束后，采集到的网页证据改为在 `finish` 中由调用线程并入报告，不再在观察线程里进行。此前本地解析超过 2 秒的停止宽限时，该轮会被误记为 `worker_not_stopped`，而端点与线索在调用方继续后才陆续写入报告，可能来不及进入报告。观察窗口与停止宽限时长不变。
