@@ -218,7 +218,7 @@ def run_tree(tree: Path, sample: Path, out_dir: Path, runner: Path) -> dict[str,
         cwd=tree, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     summary_path = out_dir / "summary.json"
-    if not summary_path.is_file():
+    if completed.returncode != 0 or not summary_path.is_file():
         tail = (completed.stderr or completed.stdout or "").strip().splitlines()[-3:]
         raise RuntimeError(f"{tree.name} 上分析 {sample.name} 没有产出摘要（退出码 {completed.returncode}）：{tail}")
     return json.loads(summary_path.read_text(encoding="utf-8"))
@@ -251,6 +251,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         allowed = _load_allowed(args.allow_removed)
     except (OSError, ValueError) as exc:
         print(f"读取 --allow-removed 失败：{exc}", file=sys.stderr)
+        return 2
+
+    if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+        print(f"--out 须为不存在或空的目录，避免读到上一轮的摘要：{args.out}", file=sys.stderr)
         return 2
 
     with tempfile.TemporaryDirectory(prefix="fxapk-baseline-") as scratch:

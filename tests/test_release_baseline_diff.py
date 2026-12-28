@@ -101,6 +101,26 @@ def test_runner_only_analyzes_under_the_main_guard() -> None:
     assert len(guards) == 1
 
 
+def test_a_stale_summary_is_never_taken_as_this_run(tmp_path: Path) -> None:
+    out_dir = tmp_path / "candidate"
+    out_dir.mkdir()
+    (out_dir / "summary.json").write_text(json.dumps({"report_found": True, "exit": 0}), encoding="utf-8")
+    runner = tmp_path / "runner.py"
+    runner.write_text(gate._RUNNER, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="没有产出摘要"):
+        gate.run_tree(gate.REPO, tmp_path / "absent.apk", out_dir, runner)
+
+
+def test_a_non_empty_out_dir_is_a_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sample = tmp_path / "sample.apk"
+    sample.write_bytes(b"PK")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "summary.json").write_text("{}", encoding="utf-8")
+    assert gate.main(["--base", "HEAD", "--sample", str(sample), "--out", str(out_dir)]) == 2
+    assert "--out" in capsys.readouterr().err
+
+
 def test_missing_sample_is_a_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert gate.main(["--base", "HEAD", "--sample", str(tmp_path / "absent.apk")]) == 2
     assert "样本" in capsys.readouterr().err
