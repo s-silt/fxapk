@@ -8,7 +8,8 @@
 子进程拦截全部套接字调用与 adb / frida 等外部工具，非回环目标另记为出网尝试。相对基准出现下列任一情况，退出码为 1：
 
 - 端点、线索或发现少了条目（未在 ``--allow-removed`` 里登记原因的）；
-- 分析器状态由 ``ok`` 变成别的、``analysis_status`` 由 ``complete`` 变成别的、退出码由 0 变成非 0；
+- 分析器状态变差（``ran`` → ``skipped`` → ``error``，或该分析器不再出现）、``analysis_status`` 由 ``complete`` 变成别的、
+  退出码由 0 变成非 0；
 - 出现基准没有的出网尝试。
 
 多出来的条目只列出、不判失败。默认只打印取值的长度与摘要前缀，``--show-values`` 才打印原值。
@@ -31,6 +32,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
 CATEGORIES = ("endpoints", "leads", "findings")
+_STATUS_RANK = {"ran": 0, "skipped": 1, "error": 2}
 _KEEP_ENV = frozenset({
     "PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
     "PATHEXT", "APPDATA", "LOCALAPPDATA", "HOME", "LANG", "LC_ALL",
@@ -173,7 +175,11 @@ def compare_summaries(
             result["regressions"].append(f"{category}:removed={len(unexplained)}")
     base_status = base.get("analyzer_status") or {}
     cand_status = candidate.get("analyzer_status") or {}
-    worse = sorted(name for name, status in base_status.items() if status == "ok" and cand_status.get(name) != "ok")
+    unknown = len(_STATUS_RANK)
+    worse = sorted(
+        name for name, status in base_status.items()
+        if _STATUS_RANK.get(cand_status.get(name, ""), unknown) > _STATUS_RANK.get(status, unknown)
+    )
     if worse:
         result["regressions"].append("analyzer_status_worse:" + ",".join(worse))
     if base.get("analysis_status") == "complete" and candidate.get("analysis_status") != "complete":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ def _summary(**changes: object) -> dict[str, object]:
         "endpoints": [["domain", "api.example.test"], ["ip", "198.51.100.7"]],
         "leads": [["DOMAIN", "api.example.test", "subpoena", "high"]],
         "findings": [["network", "CLEARTEXT", "MEDIUM"]],
-        "analyzer_status": {"network": "ok", "crypto": "ok"},
+        "analyzer_status": {"network": "ran", "crypto": "ran", "jadx": "skipped"},
     }
     base.update(changes)
     return base
@@ -35,8 +36,11 @@ def test_identical_and_additive_results_pass() -> None:
     ({"endpoints": [["domain", "api.example.test"]]}, "endpoints:removed=1"),
     ({"leads": []}, "leads:removed=1"),
     ({"findings": []}, "findings:removed=1"),
-    ({"analyzer_status": {"network": "error", "crypto": "ok"}}, "analyzer_status_worse:network"),
-    ({"analyzer_status": {"crypto": "ok"}}, "analyzer_status_worse:network"),
+    ({"analyzer_status": {"network": "error", "crypto": "ran", "jadx": "skipped"}}, "analyzer_status_worse:network"),
+    ({"analyzer_status": {"network": "skipped", "crypto": "ran", "jadx": "skipped"}}, "analyzer_status_worse:network"),
+    ({"analyzer_status": {"crypto": "ran", "jadx": "skipped"}}, "analyzer_status_worse:network"),
+    ({"analyzer_status": {"network": "ran", "crypto": "ran", "jadx": "error"}}, "analyzer_status_worse:jadx"),
+    ({"analyzer_status": {"network": "ran", "crypto": "unheard-of", "jadx": "skipped"}}, "analyzer_status_worse:crypto"),
     ({"analysis_status": "partial"}, "analysis_status:partial"),
     ({"exit": 3}, "exit:3"),
     ({"outbound_attempts": ["socket.connect"]}, "outbound_attempts:socket.connect"),
@@ -44,6 +48,20 @@ def test_identical_and_additive_results_pass() -> None:
 ])
 def test_each_kind_of_loss_is_a_regression(changes: dict[str, object], token: str) -> None:
     assert token in gate.compare_summaries(_summary(), _summary(**changes), {})["regressions"]
+
+
+def test_an_analyzer_that_recovers_is_not_a_regression() -> None:
+    better = _summary(analyzer_status={"network": "ran", "crypto": "ran", "jadx": "ran", "extra": "error"})
+    assert gate.compare_summaries(_summary(), better, {})["regressions"] == []
+    was_broken = _summary(analyzer_status={"network": "error", "crypto": "ran", "jadx": "skipped"})
+    still_off = _summary(analyzer_status={"network": "skipped", "crypto": "ran", "jadx": "skipped"})
+    assert gate.compare_summaries(was_broken, still_off, {})["regressions"] == []
+
+
+def test_status_words_are_the_ones_the_pipeline_writes() -> None:
+    source = (Path(gate.__file__).resolve().parents[1] / "fxapk" / "core" / "pipeline.py").read_text(encoding="utf-8")
+    written = set(re.findall(r'analyzer_status\.append\(\s*\{"name": name, "status": "(\w+)"', source))
+    assert written == {"ran", "skipped", "error"} == set(gate._STATUS_RANK)
 
 
 def test_a_removed_item_passes_only_when_its_id_is_registered_with_a_reason() -> None:
