@@ -166,7 +166,7 @@ def test_fetch_resource_records_the_skeleton_only_for_complete_error_responses(
 
 
 def test_origin_check_plan_lists_the_error_page_probe_only_when_authorized() -> None:
-    targets = [_cdn_target(historical_resolution_targets={"targets": [{"value": "8.8.8.8"}]})]
+    targets = [_cdn_target(historical_resolution_targets={"targets": [{"value": "203.0.113.8"}]})]
     (active,) = build_origin_check_plan(targets, [], mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE)["entries"]
     assert active["checks"][-2:] == ["favicon_body_sha256", "error_page_skeleton_sha256"]
     assert any(ERROR_PAGE_PROBE_PATH in command for command in active["commands"])

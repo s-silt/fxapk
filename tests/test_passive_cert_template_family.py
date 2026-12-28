@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -97,6 +98,44 @@ def test_unparseable_or_oversize_der_gives_no_family(monkeypatch: pytest.MonkeyP
     assert template_family_from_der(der) is not None
     monkeypatch.setitem(sys.modules, "cryptography", None)
     assert template_family_from_der(der) is None
+
+
+def _duplicate_extension_der() -> bytes:
+    """A real certificate whose SubjectKeyIdentifier OID is rewritten to BasicConstraints: two extensions, one OID."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.oid import NameOID
+
+    key = _key("rsa")
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "dup.example.test")])
+    der = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(0x51)
+        .not_valid_before(_NOT_BEFORE)
+        .not_valid_after(_NOT_BEFORE + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier(bytes(20)), critical=False)
+        .sign(key, hashes.SHA256())
+        .public_bytes(serialization.Encoding.DER)
+    )
+    subject_key_identifier, basic_constraints = bytes.fromhex("0603551d0e"), bytes.fromhex("0603551d13")
+    assert der.count(subject_key_identifier) == 1
+    return der.replace(subject_key_identifier, basic_constraints)
+
+
+def test_duplicate_extension_gives_no_family_and_keeps_the_handshake_fingerprints() -> None:
+    der = _duplicate_extension_der()
+    assert template_family_from_der(der) is None
+    wire = _server_wire(der)
+    asm = _ServerHandshakeReassembler()
+    out = asm.feed(("k", 1), 2000, wire, len(wire))
+    assert out is not None and len(out[0]) == 1 and len(out[1]) == 1
+    assert asm.take_cert_templates(("k", 1)) == set()
+    flow = _summary(der).flows[0]
+    assert len(flow.ja4s) == 1 and len(flow.ja4x) == 1 and flow.cert_templates == set()
 
 
 def test_family_never_contains_subject_text() -> None:
@@ -216,6 +255,18 @@ def test_optional_argument_keeps_old_outputs_identical() -> None:
     assert _pcap_flows._pcap_fp_provenance(set(), set(), set(), {_FAM_A})["passive_cert_templates"] == [_FAM_A]
 
 
+@pytest.fixture
+def _shared_space_is_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cluster members use RFC 6598 ``100.64.0.0/10`` fixtures; let only that range pass the public-IP filter."""
+    from fxapk.core.closure import sources
+
+    real = sources._normalized_public_ip
+    shared = ipaddress.ip_network("100.64.0.0/10")
+    monkeypatch.setattr(
+        sources, "_normalized_public_ip", lambda value: str(value) if ipaddress.ip_address(str(value)) in shared else real(value),
+    )
+
+
 def _tls_ip(ip: str, family: str | None, *, ja4s: Any = "s1", ja4x: Any = "x1") -> Endpoint:
     tls: dict[str, Any] = {"ja4s": ja4s, "ja4s_values": [ja4s], "ja4x": ja4x, "ja4x_values": [ja4x]}
     if family is not None:
@@ -223,45 +274,49 @@ def _tls_ip(ip: str, family: str | None, *, ja4s: Any = "s1", ja4x: Any = "x1") 
     return Endpoint(kind="ip", value=ip, enrichment={"tls": tls})
 
 
+@pytest.mark.usefixtures("_shared_space_is_public")
 def test_clusters_group_by_template_family_when_known() -> None:
-    same = tls_pair_clusters([_tls_ip("8.8.4.4", _FAM_A), _tls_ip("1.1.1.2", _FAM_A)])
+    same = tls_pair_clusters([_tls_ip("100.64.0.4", _FAM_A), _tls_ip("100.64.0.2", _FAM_A)])
     assert len(same) == 1
     assert same[0]["cert_template_family"] == _FAM_A
     assert same[0]["basis"] == "passive_ja4s_ja4x_pair_cert_template"
-    assert same[0]["members"] == ["1.1.1.2", "8.8.4.4"]
+    assert same[0]["members"] == ["100.64.0.2", "100.64.0.4"]
     split = tls_pair_clusters([
-        _tls_ip("8.8.4.4", _FAM_A), _tls_ip("1.1.1.2", _FAM_A),
-        _tls_ip("9.9.9.9", _FAM_B), _tls_ip("8.8.8.8", _FAM_B),
+        _tls_ip("100.64.0.4", _FAM_A), _tls_ip("100.64.0.2", _FAM_A),
+        _tls_ip("100.64.0.9", _FAM_B), _tls_ip("100.64.0.8", _FAM_B),
     ])
     assert [(c["cert_template_family"], c["members"]) for c in split] == [
-        (_FAM_A, ["1.1.1.2", "8.8.4.4"]), (_FAM_B, ["8.8.8.8", "9.9.9.9"]),
+        (_FAM_A, ["100.64.0.2", "100.64.0.4"]), (_FAM_B, ["100.64.0.8", "100.64.0.9"]),
     ]
-    assert tls_pair_clusters([_tls_ip("8.8.4.4", _FAM_A), _tls_ip("1.1.1.2", _FAM_B)]) == []
+    assert tls_pair_clusters([_tls_ip("100.64.0.4", _FAM_A), _tls_ip("100.64.0.2", _FAM_B)]) == []
 
 
+@pytest.mark.usefixtures("_shared_space_is_public")
 def test_family_known_in_one_view_applies_to_every_view_of_that_ip() -> None:
     domain = Endpoint(kind="domain", value="front.example.test", enrichment={
         "resolved_ip_enrichment": {
-            "8.8.4.4": {"tls": {"ja4s": "s1", "ja4s_values": ["s1"], "ja4x": "x1", "ja4x_values": ["x1"]}},
+            "100.64.0.4": {"tls": {"ja4s": "s1", "ja4s_values": ["s1"], "ja4x": "x1", "ja4x_values": ["x1"]}},
         },
     })
-    (cluster,) = tls_pair_clusters([domain, _tls_ip("8.8.4.4", _FAM_A), _tls_ip("1.1.1.2", _FAM_A)])
-    assert cluster["members"] == ["1.1.1.2", "8.8.4.4"]
+    (cluster,) = tls_pair_clusters([domain, _tls_ip("100.64.0.4", _FAM_A), _tls_ip("100.64.0.2", _FAM_A)])
+    assert cluster["members"] == ["100.64.0.2", "100.64.0.4"]
     assert cluster["cert_template_family"] == _FAM_A
 
 
+@pytest.mark.usefixtures("_shared_space_is_public")
 def test_clusters_without_families_keep_the_old_shape() -> None:
-    (cluster,) = tls_pair_clusters([_tls_ip("8.8.4.4", None), _tls_ip("1.1.1.2", None)])
+    (cluster,) = tls_pair_clusters([_tls_ip("100.64.0.4", None), _tls_ip("100.64.0.2", None)])
     assert cluster == {
         "cluster_id": "tls-pair-cluster-0001", "ja4s": "s1", "ja4x": "x1",
-        "members": ["1.1.1.2", "8.8.4.4"], "basis": "passive_ja4s_ja4x_pair", "review_only": True,
+        "members": ["100.64.0.2", "100.64.0.4"], "basis": "passive_ja4s_ja4x_pair", "review_only": True,
     }
-    (ignored,) = tls_pair_clusters([_tls_ip("8.8.4.4", ["not-a-family"]), _tls_ip("1.1.1.2", None)])
+    (ignored,) = tls_pair_clusters([_tls_ip("100.64.0.4", ["not-a-family"]), _tls_ip("100.64.0.2", None)])
     assert "cert_template_family" not in ignored and ignored["basis"] == "passive_ja4s_ja4x_pair"
 
 
+@pytest.mark.usefixtures("_shared_space_is_public")
 def test_ip_with_two_families_joins_no_cluster() -> None:
     clusters = tls_pair_clusters([
-        _tls_ip("8.8.4.4", [_FAM_A, _FAM_B]), _tls_ip("1.1.1.2", _FAM_A), _tls_ip("9.9.9.9", _FAM_A),
+        _tls_ip("100.64.0.4", [_FAM_A, _FAM_B]), _tls_ip("100.64.0.2", _FAM_A), _tls_ip("100.64.0.9", _FAM_A),
     ])
-    assert [c["members"] for c in clusters] == [["1.1.1.2", "9.9.9.9"]]
+    assert [c["members"] for c in clusters] == [["100.64.0.2", "100.64.0.9"]]

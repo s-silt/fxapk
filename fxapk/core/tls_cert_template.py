@@ -90,7 +90,7 @@ def template_family_from_der(der_bytes: bytes) -> str | None:
         structural = extract_cert_features(_cert_meta(cert, x509))["structural"]
         family = compute_template_family_id(structural)
     except (ValueError, TypeError, OverflowError, UnsupportedAlgorithm, CertTemplatePolicyError,
-            x509.UnsupportedGeneralNameType, x509.InvalidVersion) as exc:
+            x509.UnsupportedGeneralNameType, x509.InvalidVersion, x509.DuplicateExtension) as exc:
         logger.debug("[tls] 证书模板家族提取失败：%s", type(exc).__name__)
         return None
     return family if TEMPLATE_FAMILY_ID_RE.fullmatch(family) else None
