@@ -3,7 +3,7 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
-## Unreleased
+## 2.10.0
 
 ### 源站核验与反代聚簇（补齐 C3）
 - `origin-check`：两端返回同一个 4xx/5xx 时，比对去掉回显路径、主机名与数字/令牌类动态片段后的错误页骨架，在 assessment 里附 `error_page` 小节与一条 reason（`error_page_skeleton_match` / `error_page_skeleton_match_generic_page` / `error_page_skeleton_differs`）。只作印证：`status` / `origin_status` 仍是 `inconclusive` / `not_confirmed`；nginx、Tomcat、ThinkPHP 等通用默认页另行标出。
@@ -51,6 +51,9 @@
 - Linux 测试步骤与 macOS 新增步骤打印 runner 的核数与 CPU 型号，用于按机型解释耗时波动。
 - macOS CI 先以 `-n 0 -m wallclock` 串行跑耗时上限用例，再以 `-n auto -m "not wallclock"` 并行跑其余用例，阈值不变；新增 "Verify" 步骤校验串行阶段非空且两阶段用例不重叠。此前 macOS 上这些用例与其余用例一起并行，负载高时偶发超出耗时上限。
 - CI `test` 作业记录 CPU 型号、核数与 xdist 实际 worker 数，各平台 pytest 输出最慢 50 条用例耗时并上传 JUnit；新增仅手动触发的 `CI bench` 工作流与 `tools/ci_bench.py`，在同一台 runner 上按 A-B-B-A 顺序对比两种 pytest 配置并汇总配对差。用例集合与门禁不变。
+
+### 发行与打包清单
+- 核心版本升级为 `2.10.0`，7 个可选插件代码未变、维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI。
 
 ## 2.9.0
 
