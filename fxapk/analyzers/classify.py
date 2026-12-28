@@ -39,6 +39,7 @@ from fxapk.core._rd6_classifier import (
     load_calibrated_weights,
     load_default_calibrated_weights,
     repack_guard_blocks_vector,
+    usable_hermes_feature_candidates,
 )
 from fxapk.core.models import (
     ADVICE_INVESTIGATE,
@@ -1000,14 +1001,7 @@ def _build_corpus(
             parts.append(aname)
 
     if derived_sources is None or "derived-hermes" in derived_sources:
-        hermes = meta.get("hermes_analysis")
-        if (
-            isinstance(hermes, dict)
-            and hermes.get("status") in _USABLE_DERIVED_STATUSES
-            and _is_admitted_flag(hermes.get("admitted"))
-        ):
-            for cue in _as_str_list(hermes.get("feature_candidates")):
-                parts.append(cue)
+        parts.extend(_as_str_list(usable_hermes_feature_candidates(meta.get("hermes_analysis"))))
     if derived_sources is None or "derived-native" in derived_sources:
         flutter = meta.get("flutter_analysis")
         if (

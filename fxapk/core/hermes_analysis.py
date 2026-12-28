@@ -1005,7 +1005,8 @@ def run_hermes_stage(state: Any) -> None:
     Split archives: up to ``MAX_SPLIT_HERMES_MEMBERS`` split APKs holding HBC members are each staged to a
     temp file and handed to the worker with ``expected_sha256`` = their ``file_sources`` member hash; the
     receipt and evidence carry ``container_sha256`` (== ``meta.sample_sha256``) and ``member_sha256``, and
-    further scanned splits are listed under ``additional_split_members``.
+    further scanned splits are listed under ``additional_split_members``. The top-level receipt is the
+    first split that decoded (``ok`` / ``partial``), or the first one with a receipt when none did.
     """
     mode = getattr(state.config, "hermes", "auto")
     if mode not in {"auto", "off", "required"}:
@@ -1044,7 +1045,11 @@ def run_hermes_stage(state: Any) -> None:
                         ev.provenance.update(apk_sha256=container_sha256, container_sha256=container_sha256,
                                              member_sha256=member_sha256)
             runs.append((scratch, receipt))
-    top = next((i for i, (_scratch, receipt) in enumerate(runs) if receipt is not None), None)
+    with_receipt = [i for i, (_scratch, receipt) in enumerate(runs) if receipt is not None]
+    top = next(
+        (i for i in with_receipt if (runs[i][1] or {}).get("status") in ("ok", "partial")),
+        with_receipt[0] if with_receipt else None,
+    )
     if top is None:
         if not unscanned:
             return

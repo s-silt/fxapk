@@ -129,6 +129,32 @@ def test_one_bad_split_downgrades_the_receipt_and_keeps_the_good_one(tmp_path: P
     assert set(provs) == {"feature.example.test"}
 
 
+@pytest.mark.parametrize("bad", ["feature", "rn"])
+def test_a_bad_split_gives_the_same_outcome_whichever_position_it_is_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str,
+) -> None:
+    from fxapk.commands.hermes_bridge import build_decode_provenance
+
+    _install_spy(monkeypatch)
+    good = "rn" if bad == "feature" else "feature"
+    state, container_sha, hashes = _multi_state(tmp_path, _two_splits(), tampered=frozenset({bad}), mode="auto")
+    hermes_analysis.run_hermes_stage(state)
+
+    receipt = state.meta["hermes_analysis"]
+    assert receipt["status"] == "partial"
+    assert receipt["member_sha256"] == hashes[good] and receipt["container_sha256"] == container_sha
+    assert "split_member_sha256_mismatch" in receipt["coverage_gaps"]
+    (extra,) = receipt["additional_split_members"]
+    assert (extra["status"], extra["reason"], extra["member_sha256"]) == (
+        "failed", "split_member_sha256_mismatch", hashes[bad],
+    )
+    assert set(_provenances_by_host(state)) == {{"feature": "feature.example.test", "rn": "api.example.test"}[good]}
+    pointers = [row["json_pointer"] for row in state.meta["decode_provenance"]]
+    assert pointers and all(pointer.startswith("/meta/hermes_analysis/inspected_members/") for pointer in pointers)
+    assert [row["json_pointer"] for row in build_decode_provenance(state.meta) if row["framework"] == "hermes"] == pointers
+    assert [row["status"] for row in state.analyzer_status if row["name"] == "hermes"] == ["error"]
+
+
 def test_splits_beyond_the_cap_are_reported_not_scanned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _install_spy(monkeypatch)
     splits = [(f"s{i}", f"assets/s{i}.hbc", _bundle(f"https://s{i}.example.test/v1/pay")) for i in range(5)]
