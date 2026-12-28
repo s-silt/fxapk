@@ -608,6 +608,7 @@ _NON_ERROR_COVERAGE_GAPS = frozenset({
     "apk_size_limit_exceeded",
     "archive_directory_budget",
     "legacy_plugin_host_only",
+    "split_hermes_members_not_scanned",
 })
 
 

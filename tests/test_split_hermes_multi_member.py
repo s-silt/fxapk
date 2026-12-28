@@ -166,6 +166,7 @@ def test_splits_beyond_the_cap_are_reported_not_scanned(tmp_path: Path, monkeypa
     assert receipt["status"] == "partial"
     assert "split_hermes_members_not_scanned" in receipt["coverage_gaps"]
     assert len(receipt["additional_split_members"]) == 3
+    assert [row["status"] for row in state.analyzer_status if row["name"] == "hermes"] == ["ran"]
 
 
 def test_single_hermes_split_receipt_has_no_additional_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

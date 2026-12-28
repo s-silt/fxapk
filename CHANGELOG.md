@@ -21,7 +21,7 @@
 - 各节合计超过字符串扫描预算时，先扫非可执行节再扫可执行节；合计不超过预算时顺序与输出不变。此前预算按文件顺序先花在 `.text` 上，字符串所在的 `.rdata` / `.data` 可能一个字节都没扫。
 
 ### Hermes（Split 输入）
-- Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个解码成功（`ok` / `partial`）的分包，都没成功时取第一个有回执的，其余列在 `hermes_analysis.additional_split_members`；失败分包无论排在前后，结果相同。端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`。解码成功的附加分包的 `feature_candidates` 与顶层一起进入类型研判语料，失败分包的不进。
+- Split 容器里含 Hermes 字节码的分包改为逐个扫描（最多 4 个），此前只扫按优先级排第一的那个。顶层回执取第一个解码成功（`ok` / `partial`）的分包，都没成功时取第一个有回执的，其余列在 `hermes_analysis.additional_split_members`；失败分包无论排在前后，结果相同。端点证据带所在分包的 `member_sha256`；任一分包失败或超出上限时顶层由 `ok` 降为 `partial`，超出的仍记 `split_hermes_members_not_scanned`，这只是覆盖缺口，分析器状态仍为 `ran`。解码成功的附加分包的 `feature_candidates` 与顶层一起进入类型研判语料，失败分包的不进。
 
 ### DEX 字符串反混淆
 - 墙钟预算由 2 秒放宽为 10 秒，作为方法数上限（65,536）之外的兜底。此前大样本在机器有负载时可能在 2 秒处超时而一个方法都没扫完，结果取决于机器快慢；方法数、条数与候选上限不变。
