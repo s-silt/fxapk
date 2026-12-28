@@ -11,7 +11,9 @@ import ipaddress
 import re
 from typing import Any
 
+from fxapk.core._rd11_cert_template import TEMPLATE_FAMILY_ID_RE
 from fxapk.core.closure.historical import to_epoch_seconds
+from fxapk.core.container_time import container_build_epoch
 from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE, Endpoint
 from fxapk.core.source_status import provider_payload_if_hit
 
@@ -19,6 +21,7 @@ from fxapk.core.source_status import provider_payload_if_hit
 NRD_WINDOW_SECONDS = 30 * 86400
 #: 授权模式下源站核查附加的非标端口。
 AUTHORIZED_EXTRA_PORTS = (8443, 8080, 2083, 2087, 8888)
+ERROR_PAGE_PROBE_PATH = "/fxapk-origin-check-absent"
 
 
 def signing_reference_epoch(meta: Mapping[str, Any]) -> int | None:
@@ -35,23 +38,43 @@ def signing_reference_epoch(meta: Mapping[str, Any]) -> int | None:
     return min(stamps) if stamps else None
 
 
-def registration_age(enrichment: Mapping[str, Any], reference: int | None) -> dict[str, Any]:
-    """域名注册时间到签名证书有效期起点的整数秒差值；任一缺失 → ``status=unknown``。"""
+def registration_age(
+    enrichment: Mapping[str, Any], reference: int | None, container_time: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """域名注册时间到签名证书有效期起点的整数秒差值；任一缺失 → ``status=unknown``。
+
+    给出样本容器条目时间摘要且 ``created`` 已知时，另附 ``container_build_time`` 小节：它是 ZIP 条目时间，
+    时区未知（按 UTC 换算），只作印证。
+    """
     created = to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
     missing = [name for name, value in (("created", created), ("cert_not_before", reference)) if value is None]
+    result: dict[str, Any]
     if missing:
-        return {"status": "unknown", "missing": missing, "created": created, "cert_not_before": reference}
-    assert created is not None and reference is not None
-    delta = reference - created
-    return {
-        "status": "known",
-        "created": created,
-        "cert_not_before": reference,
-        "reference_basis": "signing_cert_not_before",
-        "seconds_registered_before_cert_not_before": delta,
-        "short_lived_nrd": 0 <= delta <= NRD_WINDOW_SECONDS,
-        "registered_after_cert_not_before": delta < 0,
-    }
+        result = {"status": "unknown", "missing": missing, "created": created, "cert_not_before": reference}
+    else:
+        assert created is not None and reference is not None
+        delta = reference - created
+        result = {
+            "status": "known",
+            "created": created,
+            "cert_not_before": reference,
+            "reference_basis": "signing_cert_not_before",
+            "seconds_registered_before_cert_not_before": delta,
+            "short_lived_nrd": 0 <= delta <= NRD_WINDOW_SECONDS,
+            "registered_after_cert_not_before": delta < 0,
+        }
+    build = container_build_epoch(container_time)
+    if created is not None and build is not None:
+        build_delta = build - created
+        result["container_build_time"] = {
+            "epoch_assuming_utc": build,
+            "basis": "zip_central_directory_mtime",
+            "timezone": "unknown",
+            "seconds_registered_before": build_delta,
+            "short_lived_nrd": 0 <= build_delta <= NRD_WINDOW_SECONDS,
+            "registered_after": build_delta < 0,
+        }
+    return result
 
 
 _HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\Z")
@@ -255,11 +278,13 @@ def _named_domain_edge_ips(endpoints: Sequence[Endpoint], *, include_clustered: 
 
 def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
     """按被动 ``(JA4S, JA4X)`` 成对指纹把 ≥2 个不同 IP 聚成待复核簇（每个 IP 须只观测到唯一一对）。
+    叶子证书结构模板家族已知时一并作为分组键。
 
     只是复核线索：同一 Web 服务器栈加同一证书模板会让无关主机也成对相同，故不写进任何
     edge_provider 归因（JA4S/JA4X 单独或成对都不能凭空产生防红前置归属），也不参与闭环。
     """
-    groups: dict[tuple[str, str], set[str]] = {}
+    groups: dict[tuple[str, str, str], set[str]] = {}
+    pairs: list[tuple[str, str, str]] = []
     seen_components: dict[tuple[str, str], str] = {}
     disqualified: set[str] = _named_domain_edge_ips(endpoints)
     for ip, view in _ip_views(endpoints):
@@ -295,22 +320,38 @@ def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
         if len(ja4s_values) != 1 or len(ja4x_values) != 1:
             continue
         ja4s, ja4x = ja4s_values[0], ja4x_values[0]
+        raw_families = tls.get("cert_template_families")
+        families = sorted({
+            value for value in (raw_families if isinstance(raw_families, list) else [])
+            if isinstance(value, str) and TEMPLATE_FAMILY_ID_RE.fullmatch(value)
+        })
+        if len(families) > 1:
+            disqualified.add(ip)
+            continue
+        family = families[0] if families else ""
+        if family and seen_components.setdefault((ip, "t"), family) != family:
+            disqualified.add(ip)
         if isinstance(ja4s, str) and ja4s.strip() and isinstance(ja4x, str) and ja4x.strip():
-            groups.setdefault((ja4s.strip(), ja4x.strip()), set()).add(ip)
+            pairs.append((ip, ja4s.strip(), ja4x.strip()))
+    for ip, ja4s, ja4x in pairs:
+        groups.setdefault((ja4s, ja4x, seen_components.get((ip, "t"), "")), set()).add(ip)
     counts = Counter(ip for ips in groups.values() for ip in ips)
     clusters: list[dict[str, Any]] = []
-    for (ja4s, ja4x), members in sorted(groups.items()):
+    for (ja4s, ja4x, family), members in sorted(groups.items()):
         eligible = {ip for ip in members if counts[ip] == 1 and ip not in disqualified}
         if len(eligible) < 2:
             continue
-        clusters.append({
+        cluster: dict[str, Any] = {
             "cluster_id": f"tls-pair-cluster-{len(clusters) + 1:04d}",
             "ja4s": ja4s,
             "ja4x": ja4x,
             "members": sorted(eligible),
-            "basis": "passive_ja4s_ja4x_pair",
+            "basis": "passive_ja4s_ja4x_pair_cert_template" if family else "passive_ja4s_ja4x_pair",
             "review_only": True,
-        })
+        }
+        if family:
+            cluster["cert_template_family"] = family
+        clusters.append(cluster)
     return clusters
 
 
@@ -330,7 +371,7 @@ def build_origin_check_plan(
 
     候选三类，均排除该域名当前解析到的 IP 与自身是边缘的 IP：历史解析里离线规则不认作边缘的
     IP；与该域名同 TLS 叶子公钥的 IP；与该域名当前解析节点同 HTTP 标题的 IP。授权模式下
-    逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对）。
+    逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对），以及一个不存在路径的错误页骨架比对。
     """
     from fxapk.core.closure.routing import _parent_edge_ips
 
@@ -393,7 +434,7 @@ def build_origin_check_plan(
                 "--case-id <案件编号> --source-note <候选来源说明> --out <目录>"
                 for port in ports
                 for port_part in ([""] if port == 443 else [f":{port}"])
-                for path in (["/", "/favicon.ico"] if authorized else ["/"])
+                for path in (["/", "/favicon.ico", ERROR_PAGE_PROBE_PATH] if authorized else ["/"])
             ]
             entries.append({
                 "target": value,
@@ -401,7 +442,7 @@ def build_origin_check_plan(
                 **candidates[ip],
                 "ports": ports,
                 "checks": ["tls_leaf_fingerprint", "tls_ja4s", "tls_ja4x", "body_sha256"]
-                + (["favicon_body_sha256"] if authorized else []),
+                + (["favicon_body_sha256", "error_page_skeleton_sha256"] if authorized else []),
                 "executed": False,
                 "commands": commands,
             })

@@ -275,6 +275,7 @@ jobs:
           isolated=(--deselect=tests/test_proctree.py::test_descendants_after_root_exit_force_killed)
           host_coverage=()
           parallel_coverage=()
+          wallclock_coverage=()
           parallel_env=()
           parallel_workers=(-n auto)
           if [ "$FXAPK_MATRIX_PYTHON" = "3.11" ]; then
@@ -285,8 +286,9 @@ jobs:
             # descendant merge and the parallel stage appends to it before the 80% gate.
             host_coverage=(--cov=fxapk --cov-report= --cov-fail-under=0)
             parallel_coverage=(--cov=fxapk --cov-append --cov-report=term-missing:skip-covered --cov-fail-under=80)
+            wallclock_coverage=(--cov=fxapk --cov-append --cov-report= --cov-fail-under=0)
             parallel_env=(COVERAGE_CORE=sysmon)
-            parallel_workers=(-n logical)
+            parallel_workers=(-n logical -m "not wallclock")
           fi
           if [ "$FXAPK_MATRIX_PYTHON" != "3.12" ]; then
             # Do not overlap the live process-table fixture with another pytest worker.
@@ -326,12 +328,13 @@ jobs:
             python -IB tools/ci_descendant_fixture.py "$GITHUB_SHA"
             isolated+=(--ignore=tests/test_ci_descendant_fixture.py)
           fi
-          if [ "$FXAPK_MATRIX_PYTHON" = "3.11" ]; then
+          if [ "$FXAPK_MATRIX_PYTHON" = "3.11" ] || [ "$FXAPK_MATRIX_PYTHON" = "3.12" ]; then
             echo "ci-phase wallclock start=$(date -u +%s)"
-            python -m pytest -q -n 0 -m wallclock --durations=20 \
+            env "${parallel_env[@]}" python -m pytest -q -n 0 -m wallclock --durations=20 \
               --deselect=tests/test_proctree.py::test_linux_preexisting_nondumpable_process_does_not_break_owned_run \
               "${serial_deselect[@]}" \
               "${isolated[@]}" \
+              "${wallclock_coverage[@]}" \
               --junitxml=${{ runner.temp }}/fxapk-wallclock.xml
           fi
           echo "ci-phase parallel start=$(date -u +%s)"
@@ -352,7 +355,7 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
           roots = [ET.parse(Path(os.environ["RUNNER_TEMP"]) / name).getroot() for name in ("fxapk-host-test.xml", "fxapk-tests.xml")]
-          if os.environ["FXAPK_MATRIX_PYTHON"] == "3.11":
+          if os.environ["FXAPK_MATRIX_PYTHON"] in ("3.11", "3.12"):
               wall = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "fxapk-wallclock.xml").getroot()
               wall_ids = {(c.get("classname"), c.get("name")) for c in wall.iter("testcase")}
               par_ids = {(c.get("classname"), c.get("name")) for c in roots[1].iter("testcase")}

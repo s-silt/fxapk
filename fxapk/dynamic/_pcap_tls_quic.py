@@ -30,6 +30,7 @@ from ._pcap_wire import (  # noqa: F401 — re-export
     _strip_link,
     ja4_from_observed_client_hello,
 )
+from fxapk.core.tls_cert_template import template_family_from_der
 from fxapk.network.fingerprints import (  # noqa: F401 — public re-export (capture/closure/tests use pcap_ingest.is_known_intercept_ip)
     extract_tls12_leaf_cert_der,
     is_infrastructure_endpoint,
@@ -982,6 +983,7 @@ class _ServerHsState:
     seen_ccs: bool = False
     seen_server_hello: bool = False
     is_tls13: bool = False
+    cert_templates: set[str] = field(default_factory=set)
 
 
 class _ServerHandshakeReassembler:
@@ -993,10 +995,15 @@ class _ServerHandshakeReassembler:
     def __init__(self) -> None:
         self.pending: dict[tuple, _ServerHsState] = {}
         self.done: dict[tuple, None] = {}
+        self.cert_ready: dict[tuple, set[str]] = {}
 
     def reset(self, key: tuple) -> None:
         self.pending.pop(key, None)
         self.done.pop(key, None)
+        self.cert_ready.pop(key, None)
+
+    def take_cert_templates(self, key: tuple) -> set[str]:
+        return self.cert_ready.pop(key, set())
 
     def _kill(self, key: tuple) -> None:
         self.pending.pop(key, None)
@@ -1100,6 +1107,9 @@ class _ServerHandshakeReassembler:
                         ja4x_val = ja4x_cert(leaf_der)
                         if ja4x_val:
                             out_ja4x.add(ja4x_val)
+                        family = template_family_from_der(leaf_der)
+                        if family:
+                            st.cert_templates.add(family)
                 return True
             elif htype == 0x0E:  # ServerHelloDone
                 return True
@@ -1154,6 +1164,9 @@ class _ServerHandshakeReassembler:
             if self._drain_handshake(st, out_ja4s, out_ja4x, out_alpn):
                 stop = True
                 break
+        if st.cert_templates:
+            self.cert_ready.setdefault(key, set()).update(st.cert_templates)
+            st.cert_templates = set()
         if stop or st.ooo_bytes + len(st.buf) + len(st.hs_buf) > _MAX_SERVER_HS_BUF or st.buf_base > _MAX_SERVER_HS_BUF:
             self._kill(key)
         if out_ja4s or out_ja4x or out_alpn:

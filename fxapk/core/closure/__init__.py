@@ -343,11 +343,13 @@ def close_report(
         for endpoint in selected
     ]
     signing_reference = signing_reference_epoch(report.meta)
+    raw_container_time = report.meta.get("container_entry_time")
+    container_time = raw_container_time if isinstance(raw_container_time, Mapping) else None
     known_values = frozenset(str(ep.value).strip().lower() for ep in report.endpoints)
     for endpoint, target in zip(selected, targets):
         if endpoint.kind == "domain":
             target["historical_resolution_targets"] = historical_projection(endpoint.enrichment)
-            target["registration_age"] = registration_age(endpoint.enrichment, signing_reference)
+            target["registration_age"] = registration_age(endpoint.enrichment, signing_reference, container_time)
             target["ct_related"] = ct_related(endpoint, known_values)
     closure = evaluate_closure(
         report,

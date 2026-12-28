@@ -742,7 +742,9 @@ class ApkContext:
         except Exception:
             logger.exception("枚举组件失败：kind=%s", kind)
             return out
-        for name in names:
+        # androguard 4.1 的 find_tags_from_xml 用 set 收集节点，同一份 manifest 每次调用返回的组件顺序都可能不同。
+        # https://github.com/androguard/androguard/pull/1053
+        for name in sorted(names, key=str):
             out.append(Component(name=name, exported=self._is_exported(kind, name), kind=kind))
         return out
 

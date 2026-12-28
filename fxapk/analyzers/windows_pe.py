@@ -154,7 +154,7 @@ def _decode_encoded_command(token: str) -> str | None:
     except (binascii.Error, ValueError, UnicodeDecodeError):
         return None
     printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in text)
-    return text if text and printable >= 0.95 * len(text) else None
+    return text if text and printable * 100 >= 95 * len(text) else None
 
 
 def _script_persistence_and_decoded(

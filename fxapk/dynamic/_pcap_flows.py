@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Iterator
 from . import runtime_evidence
 from ._pcap_attribution import (  # noqa: F401 — re-export
     _SOURCE,
@@ -30,6 +31,7 @@ from ._pcap_wire import (  # noqa: F401 — re-export
 from fxapk.core.models import (
     Endpoint,
     Evidence,
+    EvidenceScope,
     Lead,
 )
 from fxapk.network.fingerprints import (  # noqa: F401 — public re-export (capture/closure/tests use pcap_ingest.is_known_intercept_ip)
@@ -160,6 +162,7 @@ def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
             re.ja4 |= f.ja4
             re.ja4s |= f.ja4s  # 服务端 JA4S 仅归属远端发出的流（绝不把本机服务端握手贴到远端客户端 IP）
             re.ja4x |= f.ja4x  # 服务端 TLS<=1.2 明文证书 JA4X 仅归属远端发出的流
+            re.cert_templates |= f.cert_templates
             conn_src.setdefault(key, set()).add((f.dst_ip, f.dst_port))  # 入站方向也计本机端口(P1)
             _touch_win(key, f.dst_port, f.first_ts, f.last_ts)  # 入站：本机端口 = dst_port
         re.packets += f.packets
@@ -242,7 +245,7 @@ def sni_camouflage_carriers(summary: PcapSummary) -> dict[str, list[str]]:
 
 
 def _pcap_fp_provenance(
-    ja4: set[str], ja4s: set[str], ja4x: set[str]
+    ja4: set[str], ja4s: set[str], ja4x: set[str], cert_templates: frozenset[str] | set[str] = frozenset()
 ) -> dict[str, list[str]]:
     prov: dict[str, list[str]] = {}
     if ja4:
@@ -251,10 +254,14 @@ def _pcap_fp_provenance(
         prov["passive_ja4s"] = sorted(ja4s)[:16]
     if ja4x:
         prov["passive_ja4x"] = sorted(ja4x)[:16]
+    if cert_templates:
+        prov["passive_cert_templates"] = sorted(cert_templates)[:16]
     return prov
 
 
-def _pcap_tls_enrichment(ja4s: set[str], ja4x: set[str]) -> dict[str, object]:
+def _pcap_tls_enrichment(
+    ja4s: set[str], ja4x: set[str], cert_templates: frozenset[str] | set[str] = frozenset()
+) -> dict[str, object]:
     tls: dict[str, object] = {}
     if ja4s:
         ordered_s = sorted(ja4s)[:16]
@@ -264,7 +271,35 @@ def _pcap_tls_enrichment(ja4s: set[str], ja4x: set[str]) -> dict[str, object]:
         ordered_x = sorted(ja4x)[:16]
         tls["ja4x"] = ordered_x[0]
         tls["ja4x_values"] = ordered_x
+    if cert_templates:
+        tls["cert_template_families"] = sorted(cert_templates)[:16]
     return tls
+
+
+def _surviving_pcap_evidence(evs: list) -> Iterator[dict]:
+    for ev in evs:
+        if not isinstance(ev, dict):
+            continue
+        raw_scope = ev.get("scope")
+        scope_val = raw_scope.value if isinstance(raw_scope, EvidenceScope) else raw_scope
+        if (
+            ev.get("location") != "pcap"
+            or ev.get("source") == _UNATTRIBUTED_SOURCE
+            or scope_val != EvidenceScope.CASE_EVIDENCE.value
+        ):
+            continue
+        yield ev
+
+
+def _raw_passive_cert_templates(ev: object) -> set[str]:
+    prov = ev.get("provenance") if isinstance(ev, dict) and ev.get("location") == "pcap" else None
+    if not isinstance(prov, dict):
+        return set()
+    return {v for v in (prov.get("passive_cert_templates") or []) if isinstance(v, str) and v}
+
+
+def _surviving_passive_cert_templates(evs: list) -> set[str]:
+    return {family for ev in _surviving_pcap_evidence(evs) for family in _raw_passive_cert_templates(ev)}
 
 
 def to_report_leads(
@@ -344,7 +379,7 @@ def to_report_leads(
                         provenance=(
                             _pcap_fp_provenance(re.ja4, set(), set())
                             if lead_fp_denied
-                            else _pcap_fp_provenance(re.ja4, re.ja4s, re.ja4x)
+                            else _pcap_fp_provenance(re.ja4, re.ja4s, re.ja4x, re.cert_templates)
                         ),
                     )
                 ],
@@ -449,6 +484,7 @@ def to_runtime_endpoints(
     ip_ja4: dict[str, set[str]] = {}
     ip_ja4s: dict[str, set[str]] = {}
     ip_ja4x: dict[str, set[str]] = {}
+    ip_cert_templates: dict[str, set[str]] = {}
     for re_ in remotes:
         ip_carriers.setdefault(re_.ip, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
         if re_.ip not in _facade()._KNOWN_FANZHA and re_.has_payload:
@@ -463,6 +499,8 @@ def to_runtime_endpoints(
                     ip_ja4s.setdefault(re_.ip, set()).update(re_.ja4s)
                 if re_.ja4x:
                     ip_ja4x.setdefault(re_.ip, set()).update(re_.ja4x)
+                if re_.cert_templates:
+                    ip_cert_templates.setdefault(re_.ip, set()).update(re_.cert_templates)
     for re in remotes:
         # ★反诈拦截节点排除（Codex fengzhixin 案抓包交接 §6）：被拦截域名解析至此的拦截页，即便
         #   有双向载荷也非业务接入/落地机，绝不升为 runtime 端点（会污染归因）；仍在 pcap 台账留证。
@@ -487,6 +525,7 @@ def to_runtime_endpoints(
         ip_ja4_set = ip_ja4.get(re.ip, set())
         ip_ja4s_set = ip_ja4s.get(re.ip, set())
         ip_ja4x_set = ip_ja4x.get(re.ip, set())
+        ip_cert_templates_set = ip_cert_templates.get(re.ip, set())
         ip_ja4_sorted = sorted(ip_ja4_set)[:16]
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
         ja4 = ("，JA4=" + "/".join(ip_ja4_sorted)) if ip_ja4_sorted else ""
@@ -494,7 +533,7 @@ def to_runtime_endpoints(
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
             quic += "，ALPN=" + "/".join(sorted(re.alpn))
-        tls_enr = _pcap_tls_enrichment(ip_ja4s_set, ip_ja4x_set)
+        tls_enr = _pcap_tls_enrichment(ip_ja4s_set, ip_ja4x_set, ip_cert_templates_set)
         endpoints.append(
             _facade().Endpoint(
                 value=re.ip,
@@ -510,7 +549,7 @@ def to_runtime_endpoints(
                             f"{sni}{ja3}{ja4}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,
-                        provenance=_pcap_fp_provenance(ip_ja4_set, ip_ja4s_set, ip_ja4x_set),
+                        provenance=_pcap_fp_provenance(ip_ja4_set, ip_ja4s_set, ip_ja4x_set, ip_cert_templates_set),
                     )
                 ],
                 enrichment={"tls": tls_enr} if tls_enr else {},

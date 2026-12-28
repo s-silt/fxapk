@@ -137,7 +137,7 @@ def test_authorized_mode_adds_nonstandard_ports_and_favicon_check() -> None:
     (row,) = plan["entries"]
     assert row["ports"] == [443, 8443, 8080, 2083, 2087, 8888]
     assert "favicon_body_sha256" in row["checks"]
-    assert len(row["commands"]) == 12
+    assert len(row["commands"]) == 18
     assert any(f"https://{DOMAIN}:8443/favicon.ico" in c for c in row["commands"])
 
 

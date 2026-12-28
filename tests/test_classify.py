@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fxapk.analyzers.classify import classify_app
 from fxapk.core.models import (
     Endpoint,
@@ -337,6 +339,31 @@ def test_classify_attributes_each_hit_to_actual_contributing_source() -> None:
         ref.source == "analysis-derived" and ref.scope is EvidenceScope.BATCH_REFERENCE
         for ref in lead_c.source_refs
     )
+
+
+@pytest.mark.parametrize(("extra_status", "expected"), [("ok", "赌博"), ("partial", "赌博"), ("failed", "未定")])
+def test_hermes_feature_seen_only_in_a_later_split_counts_when_that_split_decoded(
+    extra_status: str, expected: str,
+) -> None:
+    from fxapk.core._rd6_classifier import extract_signal_features
+
+    report = _blank_report(hermes_analysis={
+        "status": "partial", "feature_candidates": [],
+        "additional_split_members": [{"status": extra_status, "feature_candidates": ["彩票下注"]}],
+    })
+    without = _blank_report(hermes_analysis={"status": "partial", "feature_candidates": []})
+    report.endpoints = without.endpoints = [
+        Endpoint(
+            value="https://api.benign-game.test/bet/draw",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    assert (extract_signal_features(report) != extract_signal_features(without)) is (expected != "未定")
+    classify_app(report)
+    cls = report.meta["app_classification"]
+    assert cls["type"] == expected
+    assert cls["evidence_sources"] == ["derived-hermes"]
 
 
 def test_classify_derived_only_metadata_digest_and_corpus_qualification() -> None:

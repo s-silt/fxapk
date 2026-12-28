@@ -145,6 +145,9 @@ from fxapk.dynamic._pcap_flows import (
     sni_camouflage_carriers as sni_camouflage_carriers,
     _pcap_fp_provenance as _pcap_fp_provenance,
     _pcap_tls_enrichment as _pcap_tls_enrichment,
+    _raw_passive_cert_templates as _raw_passive_cert_templates,
+    _surviving_passive_cert_templates as _surviving_passive_cert_templates,
+    _surviving_pcap_evidence as _surviving_pcap_evidence,
     to_report_leads as to_report_leads,
     to_runtime_endpoints as to_runtime_endpoints,
 )
@@ -428,6 +431,7 @@ class Flow:
     ja4: set[str] = field(default_factory=set)  # JA4 指纹：仅严格长度校验的完整 ClientHello 产出；截断/畸形不猜
     ja4s: set[str] = field(default_factory=set)  # 服务端 JA4S：严格 ServerHello 产出，绝不混入客户端 ja4
     ja4x: set[str] = field(default_factory=set)  # 服务端叶证书 JA4X：仅 TLS <=1.2 明文 Certificate 产出
+    cert_templates: set[str] = field(default_factory=set)
     flags: set[str] = field(default_factory=set)  # 本方向见到的 TCP 标志：syn/ack/synack/rst/fin/psh
     flow_shape_lengths: list[tuple[float, int]] = field(default_factory=list, repr=False)
     payload_bytes: int = 0  # 本方向 L4 应用层载荷累计字节（TCP：TCP 头之后）
@@ -494,6 +498,7 @@ class RemoteEndpoint:
     ja4: set[str] = field(default_factory=set)  # JA4 指纹（跨流聚合，同 ja3 口径）
     ja4s: set[str] = field(default_factory=set)  # 服务端 JA4S 指纹（独立集合，不混入客户端 ja4）
     ja4x: set[str] = field(default_factory=set)  # TLS <=1.2 明文叶证书 JA4X 指纹
+    cert_templates: set[str] = field(default_factory=set)
     first_ts: float = 0.0
     last_ts: float = 0.0
     state: str = STATE_UNKNOWN
@@ -834,6 +839,7 @@ def _process_frame(
                 f.ja4s |= s_ja4s
                 f.ja4x |= s_ja4x
                 f.alpn |= s_alpn
+            f.cert_templates |= sasm.take_cert_templates(dkey)
         if (dport == 53 or sport == 53) and app:
             data_seq = (seq + 1) & 0xFFFFFFFF if (tcp_flags & 0x02) else seq
             dns_msgs = (
@@ -1104,6 +1110,7 @@ def _runtime_endpoint_dicts(
     ip_carriers: dict[str, set[str]] = {}
     ip_ja4s: dict[str, set[str]] = {}
     ip_ja4x: dict[str, set[str]] = {}
+    ip_cert_templates: dict[str, set[str]] = {}
     for remote in remotes:
         ip_carriers.setdefault(remote.ip, set()).add(
             f"{remote.proto}/{remote.ip}:{remote.port}"
@@ -1119,6 +1126,8 @@ def _runtime_endpoint_dicts(
                     ip_ja4s.setdefault(remote.ip, set()).update(remote.ja4s)
                 if remote.ja4x:
                     ip_ja4x.setdefault(remote.ip, set()).update(remote.ja4x)
+                if remote.cert_templates:
+                    ip_cert_templates.setdefault(remote.ip, set()).update(remote.cert_templates)
     for re_ in remotes:
         sni = sorted(re_.sni)
         # 这个端点打出来的 SNI 里，哪些是"非标端口上的"——即无法据以判定运营方的（见
@@ -1138,7 +1147,7 @@ def _runtime_endpoint_dicts(
         ev_prov = (
             _pcap_fp_provenance(re_.ja4, set(), set())
             if ev_fp_denied
-            else _pcap_fp_provenance(re_.ja4, re_.ja4s, re_.ja4x)
+            else _pcap_fp_provenance(re_.ja4, re_.ja4s, re_.ja4x, re_.cert_templates)
         )
         ev_dict: dict[str, object] = {
             # 逐端口诚实标记：该端口被判非目标应用就降档，与下方合并分支同法。
@@ -1153,7 +1162,9 @@ def _runtime_endpoint_dicts(
 
         ep = by_ip.get(re_.ip)
         if ep is None:
-            tls_enr = _pcap_tls_enrichment(ip_ja4s.get(re_.ip, set()), ip_ja4x.get(re_.ip, set()))
+            tls_enr = _pcap_tls_enrichment(
+                ip_ja4s.get(re_.ip, set()), ip_ja4x.get(re_.ip, set()), ip_cert_templates.get(re_.ip, set())
+            )
             enr_block: dict[str, object] = {"runtime": {
                 # ★端口级明细：``["ip:port", …]``。这是 port-normalize 的数据源
                 #   （config/port_norm.py 按 IP 配对 declared↔observed 端口），
@@ -1354,6 +1365,12 @@ def _merge_passive_tls_enrichment(enr: dict, new_tls: object) -> bool:
         if vals:
             merged_tls.setdefault(single_k, vals[0])
             merged_tls[list_k] = vals
+    families = sorted({
+        v for source in (merged_tls, new_tls) for v in (source.get("cert_template_families") or [])
+        if isinstance(v, str) and v
+    })[:16]
+    if families:
+        merged_tls["cert_template_families"] = families
     if not merged_tls or merged_tls == cur_tls:
         return False
     enr["tls"] = merged_tls
@@ -1377,17 +1394,7 @@ def _surviving_passive_pcap_fps(evs: list) -> tuple[set[str], set[str]]:
     """从端点存活的当前案件（``case_evidence``）非否定 ``pcap`` 证据 provenance 收集被动 JA4S/JA4X。"""
     surviving_s: set[str] = set()
     surviving_x: set[str] = set()
-    for ev in evs:
-        if not isinstance(ev, dict):
-            continue
-        raw_scope = ev.get("scope")
-        scope_val = raw_scope.value if isinstance(raw_scope, EvidenceScope) else raw_scope
-        if (
-            ev.get("location") != "pcap"
-            or ev.get("source") == _UNATTRIBUTED_SOURCE
-            or scope_val != EvidenceScope.CASE_EVIDENCE.value
-        ):
-            continue
+    for ev in _surviving_pcap_evidence(evs):
         ev_s, ev_x = _raw_passive_pcap_fps(ev)
         surviving_s.update(ev_s)
         surviving_x.update(ev_x)
@@ -1417,9 +1424,10 @@ def _reconcile_passive_tls_enrichment(
     # 存在否定归因（含继承自旧报告的 runtime-derived 降档）时，绝不从降档前构造的 new_tls 播种，
     # 仅以存活的非否定 pcap 证据 provenance 重建被动指纹。
     surviving_s, surviving_x = _surviving_passive_pcap_fps(evs)
+    surviving_c = _surviving_passive_cert_templates(evs)
     if not isinstance(hit_enr, dict):
-        if hit_enr is None and (surviving_s or surviving_x):
-            rebuilt_new = _pcap_tls_enrichment(surviving_s, surviving_x)
+        if hit_enr is None and (surviving_s or surviving_x or surviving_c):
+            rebuilt_new = _pcap_tls_enrichment(surviving_s, surviving_x, surviving_c)
             if rebuilt_new:
                 hit["enrichment"] = {"tls": rebuilt_new}
                 return True
@@ -1430,9 +1438,9 @@ def _reconcile_passive_tls_enrichment(
     if cur_tls is not None and not isinstance(cur_tls, dict):
         return False
     rebuilt = dict(cur_tls) if isinstance(cur_tls, dict) else {}
-    for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values"):
+    for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values", "cert_template_families"):
         rebuilt.pop(key, None)
-    rebuilt.update(_pcap_tls_enrichment(surviving_s, surviving_x))
+    rebuilt.update(_pcap_tls_enrichment(surviving_s, surviving_x, surviving_c))
     if not rebuilt:
         if "tls" in hit_enr:
             hit_enr.pop("tls", None)
@@ -1483,6 +1491,7 @@ def _merge_runtime_endpoint_dicts(
         fps_stripped = False
         if isinstance(evs, list):
             before_s, before_x = _surviving_passive_pcap_fps(evs)
+            before_c = _surviving_passive_cert_templates(evs)
             # 与 leads 侧同法：本次归因判否的那条观测，撤销它此前写下的 observed-contact 证据（含旧版内联指纹 snippet）。
             # 不撤销的话两条并存，端点仍带着旧的 runtime-pcap，降档在端点侧同样落空。
             pre_known_fps = _collect_capture_fps(evs)
@@ -1516,7 +1525,9 @@ def _merge_runtime_endpoint_dicts(
                 seen.add(sig)
                 evs.append(e)
             after_s, after_x = _surviving_passive_pcap_fps(evs)
-            fps_stripped = not (before_s <= after_s and before_x <= after_x)
+            fps_stripped = not (
+                before_s <= after_s and before_x <= after_x and before_c <= _surviving_passive_cert_templates(evs)
+            )
         if isinstance(evs, list):
             new_rt = ep["enrichment"].get("runtime")
             incoming_denied = (
@@ -1574,6 +1585,7 @@ def _restamp_runtime_endpoint_evidence(
         incoming = ep.get("evidences")
         incoming = incoming if isinstance(incoming, list) else []
         before_s, before_x = _surviving_passive_pcap_fps(evs)
+        before_c = _surviving_passive_cert_templates(evs)
         pre_known_fps = _collect_capture_fps(evs)
         # 显式翻案（TARGET 恢复）走原位替换：同一观测只留一条、来源换成本轮结论，
         # 不靠"撤销+追加"拼两条——那会让升档后旧的 runtime-derived 与新的 runtime-pcap 并存。
@@ -1602,7 +1614,9 @@ def _restamp_runtime_endpoint_evidence(
                 evs.append(e)
                 added += 1
         after_s, after_x = _surviving_passive_pcap_fps(evs)
-        fps_stripped = not (before_s <= after_s and before_x <= after_x)
+        fps_stripped = not (
+            before_s <= after_s and before_x <= after_x and before_c <= _surviving_passive_cert_templates(evs)
+        )
         # ★enrichment.runtime 的**归因结论键**同样要跟上本轮结论——幂等闸冻的是
         #   字节数/连接数（观测强度），不是归因结论。此前这里对 enrichment 一概不碰，
         #   于是 TARGET→DENIED 反转后 `target_attributed` 永远留着旧 True，
@@ -1824,13 +1838,14 @@ def _strip_same_source_retracted_pcap_fps(
         if not cands:
             continue
         old_s, old_x = _raw_passive_pcap_fps(ev)
-        if not (old_s or old_x):
+        old_c = _raw_passive_cert_templates(ev)
+        if not (old_s or old_x or old_c):
             continue
         for cand in cands:
             if not _observations_match(ev, cand, allow_legacy_unfingerprinted=allow_legacy):
                 continue
             new_s, new_x = _raw_passive_pcap_fps(cand)
-            if not (old_s <= new_s and old_x <= new_x):
+            if not (old_s <= new_s and old_x <= new_x and old_c <= _raw_passive_cert_templates(cand)):
                 existing[idx] = dict(cand)
                 changed += 1
                 break
@@ -2212,6 +2227,7 @@ def _inherit_recorded_downgrades(
                 if isinstance(ev.provenance, dict):
                     ev.provenance.pop("passive_ja4s", None)
                     ev.provenance.pop("passive_ja4x", None)
+                    ev.provenance.pop("passive_cert_templates", None)
     for ep in fresh_eps:
         ep_evs = ep.get("evidences") or []
         ep_downgraded = False
@@ -2225,6 +2241,7 @@ def _inherit_recorded_downgrades(
                 if isinstance(prov, dict):
                     prov.pop("passive_ja4s", None)
                     prov.pop("passive_ja4x", None)
+                    prov.pop("passive_cert_templates", None)
                     if not prov:
                         ev.pop("provenance", None)
         if ep_downgraded:
@@ -2234,7 +2251,7 @@ def _inherit_recorded_downgrades(
                 if isinstance(cur_tls, dict) and cur_tls.get("tls_verified") is True:
                     continue
                 surv_s, surv_x = _surviving_passive_pcap_fps(ep_evs)
-                rebuilt = _pcap_tls_enrichment(surv_s, surv_x)
+                rebuilt = _pcap_tls_enrichment(surv_s, surv_x, _surviving_passive_cert_templates(ep_evs))
                 if rebuilt:
                     enr["tls"] = rebuilt
                 else:

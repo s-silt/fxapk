@@ -89,7 +89,7 @@ markers = [
     "real_adb_path: 需要 tools.adb_path 的真实行为（退出 conftest 的 _no_real_adb 夹具）",
     # 只影响 --dist worksteal 下的执行顺序（见 tests/conftest.py 的 pytest_collection_modifyitems），不跳过、不改判定。
     "heavy(seconds, group=None): 长耗时用例的预估秒数；同 group 的用例排进同一进程",
-    "wallclock: 断言实测耗时上限的用例（Windows、macOS 与 Linux py3.11 CI 串行跑；tests/test_wallclock_marker.py 守门）",
+    "wallclock: 断言实测耗时上限的用例（Windows、macOS 与 Linux py3.11、py3.12 CI 串行跑；tests/test_wallclock_marker.py 守门）",
 ]
 
 [tool.ruff]

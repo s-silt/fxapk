@@ -198,6 +198,7 @@ def test_concurrent_matches_serial_field_for_field(
 # --- 并发确实加速 ----------------------------------------------------------
 
 
+@pytest.mark.wallclock
 def test_concurrency_speeds_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """8 个端点，每个 enrich 睡 0.1s。串行需 ~0.8s；并发(8 worker)应远小于串行累加。
 

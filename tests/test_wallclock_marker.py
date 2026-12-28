@@ -1,10 +1,11 @@
 """Every test that bounds measured elapsed time from above carries ``@pytest.mark.wallclock``.
 
-Windows, macOS and Linux py3.11 CI run ``-m wallclock`` serially before the parallel
+Windows, macOS and Linux py3.11 and py3.12 CI run ``-m wallclock`` serially before the parallel
 ``-m "not wallclock"`` step, so an unmarked timing assertion would compete with other workers for
 CPU. A test is timing-bound when an
 ``assert`` compares, as the smaller side, an expression that subtracts from a ``time.monotonic`` /
 ``time.perf_counter`` / ``time.time`` reading (directly or through a local name assigned from one).
+Elapsed time returned by a same-file helper, and a subscript whose key contains ``elapsed``, count as measured too.
 """
 
 from __future__ import annotations
@@ -25,22 +26,53 @@ def _is_clock(node: ast.AST) -> bool:
     return isinstance(f, ast.Name) and f.id in {"monotonic", "perf_counter", "monotonic_ns", "perf_counter_ns"}
 
 
+def _ordered(fn: ast.AST) -> list[ast.AST]:
+    return sorted(ast.walk(fn), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+
+
 def _measures(node: ast.AST, names: set[str]) -> bool:
     for n in ast.walk(node):
         if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Sub) and _is_clock(n.left):
             return True
         if isinstance(n, ast.Name) and n.id in names:
             return True
+        if (isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant)
+                and isinstance(n.slice.value, str) and "elapsed" in n.slice.value):
+            return True
     return False
 
 
-def _upper_bounds_elapsed(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    names: set[str] = set()
-    nodes = sorted(ast.walk(fn), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
-    for n in nodes:
-        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and n.value is not None and _measures(n.value, names):
-            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-            names.update(t.id for target in targets for t in ast.walk(target) if isinstance(t, ast.Name))
+def _track(n: ast.AST, names: set[str]) -> None:
+    if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and n.value is not None and _measures(n.value, names):
+        targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+        names.update(t.id for target in targets for t in ast.walk(target) if isinstance(t, ast.Name))
+
+
+def _returns_elapsed(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: frozenset[str]) -> bool:
+    names: set[str] = set(helpers)
+    for n in _ordered(fn):
+        _track(n, names)
+        if isinstance(n, ast.Return) and n.value is not None and _measures(n.value, names):
+            return True
+    return False
+
+
+def _module_helpers(tree: ast.Module) -> frozenset[str]:
+    return frozenset(
+        n.name for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("test_")
+        and _returns_elapsed(n, frozenset())
+    )
+
+
+def _upper_bounds_elapsed(fn: ast.FunctionDef | ast.AsyncFunctionDef, helpers: frozenset[str] = frozenset()) -> bool:
+    names: set[str] = set(helpers)
+    names.update(
+        n.name for n in ast.walk(fn)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not fn and _returns_elapsed(n, helpers)
+    )
+    for n in _ordered(fn):
+        _track(n, names)
         if isinstance(n, ast.Assert) and isinstance(n.test, ast.Compare):
             sides = [n.test.left, *n.test.comparators]
             for i, op in enumerate(n.test.ops):
@@ -85,9 +117,10 @@ def scan() -> tuple[list[str], list[str]]:
     for path in sorted(TESTS.rglob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         module_marked = _module_marked(tree)
+        helpers = _module_helpers(tree)
         for fn, cls_marked in _tests(tree):
             where = f"{path.relative_to(TESTS.parent).as_posix()}::{fn.name}"
-            bound, marked = _upper_bounds_elapsed(fn), _has_mark(fn.decorator_list) or cls_marked or module_marked
+            bound, marked = _upper_bounds_elapsed(fn, helpers), _has_mark(fn.decorator_list) or cls_marked or module_marked
             if bound and not marked:
                 missing.append(where)
             elif marked and not bound and not (cls_marked or module_marked):
@@ -117,3 +150,22 @@ def test_detector_ignores_lower_bounds_and_deadlines() -> None:
     assert not _flags("def test_a():\n    t0 = time.monotonic()\n    assert time.monotonic() - t0 >= 0.04\n")
     assert not _flags("def test_a():\n    assert not wait(root, time.monotonic() + 5)\n")
     assert not _flags("def test_a():\n    assert not fresh({'at': time.time() + 1000})\n")
+
+
+def test_detector_follows_same_file_helpers_and_reported_elapsed() -> None:
+    assert _flags("def test_a():\n    def elapsed(n):\n        t0 = time.monotonic()\n        work(n)\n        return time.monotonic() - t0\n    par = elapsed(8)\n    assert par < 0.5\n")
+    assert _flags("def test_a():\n    report = run()\n    assert report['deobf_elapsed_ms'] < 300.0\n")
+    assert _flags("def test_a():\n    ms = stats['elapsed_ms']\n    assert ms <= 50\n")
+    tree = ast.parse("def _timed(fn):\n    t0 = time.perf_counter()\n    fn()\n    return (time.perf_counter() - t0) * 1000\n\n\ndef test_a():\n    assert _timed(work) < 5\n")
+    helpers = _module_helpers(tree)
+    assert helpers == frozenset({"_timed"})
+    fn = tree.body[1]
+    assert isinstance(fn, ast.FunctionDef)
+    assert _upper_bounds_elapsed(fn, helpers)
+    assert not _upper_bounds_elapsed(fn)
+
+
+def test_detector_ignores_helpers_and_fields_that_are_not_elapsed_bounds() -> None:
+    assert not _flags("def test_a():\n    def count(n):\n        return n * 2\n    assert count(3) < 10\n")
+    assert not _flags("def test_a():\n    def deadline():\n        return time.monotonic() + 5\n    assert not expired(deadline())\n")
+    assert not _flags("def test_a():\n    assert stats['elapsed_ms'] >= 0\n")

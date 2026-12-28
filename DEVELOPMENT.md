@@ -29,6 +29,21 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 - 分析器并行（`core/pipeline.py` + `snapshot.py`）守「串行 == 并行 逐字节一致」；set 派生顺序显式排序。逃生开关：`FXAPK_NO_PARALLEL=1`、`FXAPK_MAX_WORKERS=N`、`FXAPK_WORKER_BASE_MB`、`FXAPK_MEM_SAFETY`。
 - 合并前等 CI 绿（`gh run watch <id> --exit-status`）；不 `--no-verify`，不 force push master；未经指示不主动 commit。
 
+## 复发规则
+
+`tests/contracts/test_recurrence_rules.py` 按基线拦截五种在修复历史里反复出现的写法。规则实现在 `tests/contracts/recurrence_rules.py`，只看语法形态，不做数据流分析。
+
+| 规则 | 拦什么 | 范围 | 改法 |
+|---|---|---|---|
+| `silent_limit_exit` | 循环里因限额常量 `break` / `continue`，分支内除了日志什么都没记 | `fxapk/analyzers/` | 先计数或置位，并写进该分析器的覆盖缺口键 |
+| `unbounded_read` | `read_text()`、`read_bytes()`、`json.load()`、不带长度的 `read()` | `fxapk/`、`plugins/*/src/` | 用 `fxapk.core.json_io` 的有界读取并给出上限 |
+| `evidence_hand_copy` | `Evidence(...)` / `scoped_evidence(...)` 有三个以上字段从同一个对象逐字段抄来 | 同上 | `dataclasses.replace` 或 `report_io._evidence_from_dict` |
+| `status_default` | 状态类键缺失时给了确定取值，如 `.get("status", "failed")`、`.get("status") or "ok"` | 同上，另含 `fxapk/` 下的 `.j2` 模板 | 保留 `None` 或“未记录”类取值 |
+| `fake_clock_reads_real_clock` | 用例把被测模块的时钟换成假的，同一用例里又读 `time.monotonic()` / `time.time()` | `tests/` | 假时钟的起点用固定数值 |
+
+- 存量记在 `tests/contracts/recurrence_rules_baseline.json`，与现实双向比对：新增立刻变红，消除后也要同步。`silent_limit_exit`、`evidence_hand_copy`、`fake_clock_reads_real_clock` 三条的每个条目必须写 `reason`（说明为什么可以保留，或它是哪一种待补的存量缺口）。
+- 新增项先改代码。确认可以保留或已经消除时，运行 `python -m tests.contracts.recurrence_rules --write`，补上 `reason`，并同步 `test_recurrence_rules.py` 里的 `EXPECTED_TOTALS`。
+
 ## CI 安装方式
 
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
@@ -45,6 +60,20 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 - 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对由 [发行包清单](tools/release_preflight.py) 声明的 8 个发行包共 16 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes`、`fxapk-mcp` 与 `fxapk-ebpf`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 8 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
 
 构建清单的留存与回读约定见 [.github/RELEASE-EVIDENCE.md](.github/RELEASE-EVIDENCE.md)。
+
+## 发版基线对照
+
+发版前用真实样本对上一个标签做一次离线对照：
+
+```bash
+python tools/release_baseline_diff.py --base v2.9.0 --sample <样本1> --sample <样本2> --out <目录>
+```
+
+- 基准版本由 `git archive` 导出到临时目录，不动工作树；两边都只跑 `analyze --offline`，子进程拦截全部套接字调用与 adb / frida 等外部工具。
+- 端点、线索、发现相对基准少了条目，分析器状态或 `analysis_status` 变差，退出码由 0 变成非 0，或出现基准没有的出网尝试，退出码为 1；多出来的条目只列出。基准或候选自身跑不起来时退出码为 2。
+- `--out` 须为不存在或空的目录，否则退出码为 2；分析子进程非零退出时不采信目录里的 `summary.json`，避免把上一轮的摘要当成本轮结果。
+- 确属计划内去掉的条目，把输出里的条目编号连同原因写进 JSON（`{"<编号>": "<原因>"}`），用 `--allow-removed` 传入。
+- 默认只打印取值的长度与摘要前缀；`--show-values` 打印原值，输出只留本机。样本与对照结果不入库。
 
 ## JADX 报告固定回归
 

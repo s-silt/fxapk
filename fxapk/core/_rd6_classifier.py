@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeGuard
 
 from fxapk.core.recognition_codec import canonical_json_v1, parse_json_v1
 from fxapk.core.recognition_contract import CanonicalCodecError
@@ -1313,6 +1313,36 @@ def _is_admitted_flag(value: object) -> bool:
     return value is None or value is True
 
 
+def usable_hermes_feature_candidates(hermes: object) -> list[object]:
+    """Feature candidates of every decoded, admitted Hermes receipt: the top level, then each scanned extra split.
+
+    The top-level gate covers the whole receipt; an extra split counts only when it decoded on its own.
+    Duplicate strings are kept once so later splits do not spend the consumers' caps on repeats.
+    """
+    def usable(receipt: object) -> TypeGuard[Mapping[str, Any]]:
+        return (
+            isinstance(receipt, Mapping)
+            and receipt.get("status") in ("ok", "partial")
+            and _is_admitted_flag(receipt.get("admitted"))
+        )
+
+    if not usable(hermes):
+        return []
+    extras = hermes.get("additional_split_members")
+    receipts = [hermes, *(row for row in extras if usable(row))] if isinstance(extras, list) else [hermes]
+    out: list[object] = []
+    seen: set[str] = set()
+    for receipt in receipts:
+        raw = receipt.get("feature_candidates")
+        for item in raw if isinstance(raw, (list, tuple)) else ():
+            if isinstance(item, str):
+                if item in seen:
+                    continue
+                seen.add(item)
+            out.append(item)
+    return out
+
+
 def _evidence_item_is_direct(ev: object) -> bool:
     source = ev.get("source") if isinstance(ev, dict) else _safe_field(ev, "source", None)
     if isinstance(source, str) and source.strip().casefold() in _NON_DIRECT_CASE_SOURCES:
@@ -2514,13 +2544,9 @@ def _build_signal_fields(
                         "dropped": dropped,
                     }
 
-            hermes_meta = _safe_map_get(raw_meta, "hermes_analysis")
-            if (
-                isinstance(hermes_meta, dict)
-                and hermes_meta.get("status") in ("ok", "partial")
-                and _is_admitted_flag(hermes_meta.get("admitted"))
-            ):
-                _ingest_derived_candidates(hermes_meta.get("feature_candidates"), "derived-hermes")
+            hermes_candidates = usable_hermes_feature_candidates(_safe_map_get(raw_meta, "hermes_analysis"))
+            if hermes_candidates:
+                _ingest_derived_candidates(hermes_candidates, "derived-hermes")
 
             flutter_meta = _safe_map_get(raw_meta, "flutter_analysis")
             if (

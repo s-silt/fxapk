@@ -313,6 +313,62 @@ def _characteristic_headers(header_map: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+ERROR_PAGE_SKELETON_MAX_BYTES = 256 * 1024
+_SKELETON_DYNAMIC_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{16,}"
+    r"|[a-z0-9+/_=-]{24,}"
+    r"|\d+"
+)
+_GENERIC_ERROR_PAGE_MARKERS = (
+    "<center>nginx", "<center>openresty", "<center>tengine", "<address>apache", "apache tomcat",
+    "whitelabel error page", "microsoft-iis", "iis windows server", "litespeed web server", "thinkphp",
+    "not found on this server",
+)
+_GENERIC_ERROR_PAGE_MIN_CHARS = 96
+
+
+def error_page_skeleton(body: bytes, request: Mapping[str, Any]) -> tuple[str, bool] | None:
+    """Skeleton digest of an error page and whether it looks like a stock default page."""
+    if not body or len(body) > ERROR_PAGE_SKELETON_MAX_BYTES:
+        return None
+    text = body.decode("utf-8", errors="replace").lower()
+    target = str(request.get("request_target") or "")
+    host_header = str(request.get("host_header") or "")
+    echoes = {target, target.split("?", 1)[0], host_header, host_header.rsplit(":", 1)[0],
+              str(request.get("host") or ""), str(request.get("connect_ip") or "")}
+    for echo in sorted((e.lower() for e in echoes if len(e) >= 2), key=len, reverse=True):
+        text = text.replace(echo, " \x00t ")
+    text = " ".join(_SKELETON_DYNAMIC_RE.sub(" \x00d ", text).split())
+    if not text:
+        return None
+    generic = len(text) < _GENERIC_ERROR_PAGE_MIN_CHARS or any(marker in text for marker in _GENERIC_ERROR_PAGE_MARKERS)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest(), generic
+
+
+def _error_page_corroboration(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[str, Any] | None:
+    rows = (reference, candidate)
+    if not all(row.get("status") == "observed" and row.get("body_complete") is True for row in rows):
+        return None
+    status = reference.get("http_status")
+    if type(status) is not int or status != candidate.get("http_status") or not 400 <= status <= 599:
+        return None
+    digests = [row.get("error_page_skeleton_sha256") for row in rows]
+    if not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in digests):
+        return None
+    ref_ip = reference.get("connected_ip") or reference.get("peer_ip")
+    cand_ip = candidate.get("connected_ip") or candidate.get("peer_ip")
+    if not ref_ip or not cand_ip or ref_ip == cand_ip or _candidate_edge_observation(candidate) is not None:
+        return None
+    match = digests[0] == digests[1]
+    generic = any(row.get("error_page_generic") is not False for row in rows)
+    reason = ("error_page_skeleton_differs" if not match
+              else "error_page_skeleton_match_generic_page" if generic
+              else "error_page_skeleton_match")
+    return {"http_status": status, "skeleton_match": match, "generic_default_page": generic,
+            "corroboration_only": True, "reason": reason}
+
+
 def build_plan(reference_url: str, candidate_url: str, *, case_id: str,
                source_note: str, candidate_ip: str = "") -> dict[str, Any]:
     """Pure offline plan. URL authority controls Host/SNI even with a pinned IP.
@@ -485,6 +541,11 @@ def fetch_resource(
             if not encoding_ok:
                 result["body_complete"] = False
             result["status"] = "observed"
+            status_code = result.get("http_status")
+            if result["body_complete"] and type(status_code) is int and 400 <= status_code <= 599:
+                skeleton = error_page_skeleton(bytes(body), effective_request)
+                if skeleton is not None:
+                    result["error_page_skeleton_sha256"], result["error_page_generic"] = skeleton
         finally:
             path = directory / f"{label}.body"
             if not atomic_create_bytes(path, bytes(body)):
@@ -763,6 +824,10 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
     if not ref_ip or not cand_ip or ref_ip == cand_ip:
         result["reasons"].append("same_network_endpoint_not_independent")
     if result["reasons"]:
+        error_page = _error_page_corroboration(reference, candidate)
+        if error_page is not None:
+            result["error_page"] = error_page
+            result["reasons"].append(error_page["reason"])
         return result
 
     cand_edge = _candidate_edge_observation(candidate)

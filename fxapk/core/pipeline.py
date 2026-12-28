@@ -21,6 +21,7 @@ from fxapk.config.fetch import fetch_config_object
 from fxapk.core import appframework, config_probe_run
 from fxapk.core.appcrypto import CryptoRecipe
 from fxapk.core.attribution import build_domain_control, build_endpoint_attribution, cluster_fronting
+from fxapk.core.container_time import container_entry_time
 from fxapk.core.coverage_lattice import STEP_GAP_RANK, StageReceipt
 from fxapk.core.dex_records import DecodeLimits
 from fxapk.core.models import (
@@ -124,6 +125,7 @@ META_WRITE_CATEGORIES = {
     'web_capture_visibility': 'coverage',
     'main_dex_visibility': 'coverage',
     'dex_decode_visibility': 'coverage',
+    'container_entry_time': 'record',
     'jadx_judgment_ledger': 'coverage',
     'missing_analyzers': 'coverage',
     'mode': 'signal',
@@ -689,7 +691,18 @@ def _stage_degradation_flags(state: _PipelineState) -> None:
         meta["main_dex_visibility"] = main_dex_report
     dex_decode_report = getattr(ctx, "dex_decode_report", None)
     if isinstance(dex_decode_report, dict) and dex_decode_report:
-        meta["dex_decode_visibility"] = dex_decode_report
+        if "deobf_elapsed_ms" in dex_decode_report:
+            logger.info("[dex] 字符串反混淆耗时 %s ms（仅记日志，不入报告）", dex_decode_report["deobf_elapsed_ms"])
+        meta["dex_decode_visibility"] = {k: v for k, v in dex_decode_report.items() if k != "deobf_elapsed_ms"}
+    apk_path = getattr(ctx, "apk_path", "")
+    if (
+        state.platform == "android"
+        and not getattr(ctx, "_split_container_path", "")
+        and isinstance(apk_path, str)
+        and apk_path
+        and (entry_time := container_entry_time(Path(apk_path))) is not None
+    ):
+        meta["container_entry_time"] = entry_time
     parser_execution = getattr(ctx, "parser_execution", None)
     if isinstance(parser_execution, dict) and parser_execution:
         meta["parser_execution"] = parser_execution
@@ -1783,8 +1796,8 @@ STAGES = StageRegistry(
     (
         StageSpec("analyze", writes_meta=_ANALYZE_META_KEYS),
         StageSpec("degradation_flags", writes_meta=frozenset({
-            "apk_validation_ok", "apk_validation_warning", "dex_decode_visibility", "dex_parse_failed",
-            "extra_dex_visibility", "main_dex_visibility", "parser_execution", "web_capture_visibility",
+            "apk_validation_ok", "apk_validation_warning", "container_entry_time", "dex_decode_visibility",
+            "dex_parse_failed", "extra_dex_visibility", "main_dex_visibility", "parser_execution", "web_capture_visibility",
         })),
         StageSpec("flutter", writes_meta=_FLUTTER_META_KEYS),
         StageSpec("hermes", writes_meta=_HERMES_META_KEYS),
