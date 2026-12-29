@@ -112,6 +112,7 @@ def _native_cases():
     assert guest.once_completed == 0 and guest.ptr(0x2000) == 0
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_guest_returns_and_unresolved_transfers():
     if importlib.util.find_spec("unicorn") is None:
         pytest.skip("optional review dependency unavailable")

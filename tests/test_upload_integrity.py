@@ -192,6 +192,7 @@ def test_case_collisions_do_not_overwrite_or_drop_letters(tmp_path):
     _check_drafts(other / "letters", drafts)
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_offline_default_companions_with_real_input(tmp_path, monkeypatch):
     sample = tmp_path / "defaults.apk"
     _make_apk(sample, **{"assets/profile": json.dumps({"submitMnemonicUrl": URL}).encode()})

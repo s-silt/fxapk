@@ -294,6 +294,7 @@ def _check_guest(scenario: str):
         raise AssertionError(scenario)
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 @pytest.mark.parametrize(
     "scenario", ["sequential", "repeat", "unknown_object", "fault", "limits", "resources"]
 )

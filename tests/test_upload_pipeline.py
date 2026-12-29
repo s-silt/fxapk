@@ -5,24 +5,31 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from pathlib import Path
+import sys
 import zipfile
 
 import pytest
 from typer.testing import CliRunner
 
 from fxapk.cli import app
-from fxapk.core import apk, pipeline, visibility
+from fxapk.core import apk, pipeline, upload_config, visibility
 from fxapk.core.coverage import collect_coverage
 from fxapk.core.models import AnalysisConfig
 from fxapk.core.parser_worker import _config_from_request, _parser_config
+from fxapk.core.proctree import OwnedRun
 from fxapk.core.upload_config import integration
 from fxapk.core.upload_config.model import sha
 from fxapk.report.digest import build_digest
+from fxapk.report.html import render_to_string
 from tests.conftest import FakeContext
 
 
+class _Snapshot(FakeContext):
+    sample_sha256: str
+
+
 @pytest.fixture
-def snapshot(tmp_path, monkeypatch):
+def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Snapshot:
     p = tmp_path / "unit.apk"
     entries = {
         "AndroidManifest.xml": b"<manifest/>",
@@ -31,7 +38,7 @@ def snapshot(tmp_path, monkeypatch):
     with zipfile.ZipFile(p, "w") as archive:
         for name, data in entries.items():
             archive.writestr(name, data)
-    ctx = FakeContext(apk_path=str(p), files=entries)
+    ctx = _Snapshot(apk_path=str(p), files=entries)
     ctx.sample_sha256 = sha(p.read_bytes())
     monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [])
     monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [])
@@ -39,6 +46,7 @@ def snapshot(tmp_path, monkeypatch):
     return ctx
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_default_pipeline_shared_result(snapshot):
     report = pipeline.run(snapshot, AnalysisConfig(online=False))
     review = report.meta["upload_config"]
@@ -88,12 +96,87 @@ def test_auto_gate(snapshot, monkeypatch, case):
     assert integration.run(snapshot, config, snapshot.platform, snapshot.sample_sha256) is None
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_report_identity_mismatch(snapshot):
     snapshot.sample_sha256 = "f" * 64
     report = pipeline.run(snapshot, AnalysisConfig(online=False, upload_config=True))
     assert report.meta["upload_config"]["gaps"] == ["sample_hash_mismatch"]
     assert not report.endpoints and not report.meta["upload_config"]["targets"]
     assert report.analysis_status in {"partial", "failed"}
+
+
+@pytest.fixture
+def unavailable_memory_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = OwnedRun(None, "", "", False, False, True, False, ("memory_limit_unavailable",))
+    monkeypatch.setattr(upload_config, "run_owned", lambda *args, **kwargs: job)
+
+
+@pytest.mark.parametrize(
+    "mode,execution,health", [(None, "skipped", "complete"), (True, "error", "partial")]
+)
+def test_unsupported_upload_coverage(
+    snapshot: _Snapshot, unavailable_memory_limit: None, monkeypatch: pytest.MonkeyPatch,
+    mode: bool | None, execution: str, health: str,
+) -> None:
+    def successful_analyzer(state: pipeline._PipelineState) -> None:
+        state.analyzer_status.append({"name": "synthetic", "status": "ran"})
+        state.meta.update(native_files_scanned=3, resource_files_scanned=3)
+
+    monkeypatch.setattr(pipeline, "_stage_run_analyzers", successful_analyzer)
+    report = pipeline.run(snapshot, AnalysisConfig(online=False, upload_config=mode))
+    review = report.meta["upload_config"]
+    assert review["status"] == "unsupported"
+    assert review["gaps"] == ["platform_memory_limit_unavailable"]
+    assert not review["targets"] and not review["unique_ips"]
+    (row,) = (s for s in report.analyzer_status if s["name"] == "upload_config")
+    assert row["status"] == execution and row["coverage_status"] == "unsupported"
+    assert row["reason"] == "platform_memory_limit_unavailable"
+    assert report.analysis_status == health
+    assert report.completeness == (1.0 if mode is None else 0.5)
+    assert visibility._native_visibility(report.meta)[0] == "complete"
+    assert visibility._resource_visibility(report.meta)[0] == "complete"
+    digest = build_digest({"meta": report.meta})["upload_config"]
+    assert digest["status"] == "unsupported" and not digest["candidate_ips"]
+    assert digest["reason"] == "platform_memory_limit_unavailable"
+    assert "未运行上传配置核查" in render_to_string(report)
+
+
+@pytest.mark.parametrize("phase", ["parser", "worker"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_unsupported_upload_cli_preserves_failure_exit(
+    snapshot: _Snapshot, unavailable_memory_limit: None, monkeypatch: pytest.MonkeyPatch,
+    phase: str, strict: bool,
+) -> None:
+    def load_sample(path: str, config: AnalysisConfig) -> _Snapshot:
+        if phase == "parser":
+            raise apk.ApkParseError(parser_receipt={"reason": "parser_memory_limit_unavailable"})
+        return snapshot
+
+    monkeypatch.setattr(apk, "load_sample", load_sample)
+    args = ["upload-config", str(snapshot.apk_path)]
+    if strict:
+        args.append("--strict")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2, result.output
+    review = json.loads(result.stdout)
+    assert review["status"] == "unsupported"
+    assert review["gaps"] == ["platform_memory_limit_unavailable"]
+    assert not review["targets"] and not review["unique_ips"]
+
+
+@pytest.mark.parametrize("code,enforced,reasons", [
+    (1, True, ()), (None, True, ()), (0, False, ()), (1, True, ("memory_limit_unavailable",)),
+])
+def test_incomplete_worker_is_still_a_failure(
+    snapshot: _Snapshot, monkeypatch: pytest.MonkeyPatch,
+    code: int | None, enforced: bool, reasons: tuple[str, ...],
+) -> None:
+    job = OwnedRun(code, "", "", False, True, True, False, reasons, memory_limit_enforced=enforced)
+    monkeypatch.setattr(upload_config, "run_owned", lambda *args, **kwargs: job)
+    review = upload_config.inspect(
+        Path(snapshot.apk_path), snapshot.sample_sha256, "android", snapshot.package_name
+    )
+    assert review["status"] == "failed" and review["gaps"] == ["worker_incomplete"]
 
 
 @pytest.mark.parametrize("mode", [False, None])
@@ -140,9 +223,8 @@ def test_companion_paths_are_never_accepted_from_parser(snapshot):
         _config_from_request({**wire, "upload_peer": None})
     with pytest.raises(ValueError, match="invalid_request"):
         _config_from_request({**wire, "unexpected": True})
-    assert (
-        integration.run(snapshot, config, "android", snapshot.sample_sha256)["status"] == "failed"
-    )
+    review = integration.run(snapshot, config, "android", snapshot.sample_sha256)
+    assert review is not None and review["status"] == "failed"
     with pytest.raises(ValueError, match="invalid_request"):
         _config_from_request(asdict(config))
     raw = asdict(AnalysisConfig())

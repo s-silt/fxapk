@@ -6,6 +6,7 @@ import base64
 import json
 import plistlib
 import struct
+import sys
 import zipfile
 from types import SimpleNamespace
 
@@ -167,6 +168,7 @@ def test_ipa_configuration_survives_missing_executable(tmp_path):
     )
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_isolated_worker_and_safe_digest(tmp_path, monkeypatch):
     f = tmp_path / "test.apk"
     digest = apk(f, {"assets/item": b"upload_ip=192.0.2.19"})
@@ -431,6 +433,7 @@ def test_unavailable_library_is_reported(monkeypatch):
     assert r["libraries"][0]["status"] == "incomplete"
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_cli_strict_and_no_overwrite(tmp_path, monkeypatch):
     from typer.testing import CliRunner
     from fxapk.cli import app
@@ -463,9 +466,9 @@ def test_cli_strict_and_no_overwrite(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_guest_return_without_destination_cannot_succeed():
     import importlib.util
-    import sys
     from fxapk.core.proctree import run_owned
 
     if importlib.util.find_spec("unicorn") is None:
@@ -494,6 +497,7 @@ def _check_return():
 
     image = Image(_image([ENTRY], {ENTRY: [RET]}))
     vm = Initializer(image, "Payload/Unit.app/", BUNDLE, {})
+    assert vm.u.ctl_get_tcg_buffer_size() == 32 * 1024**2
     with pytest.raises(Gap, match="resource_out_of_scope"):
         vm.resource("/private/file")
     with pytest.raises(Gap, match="no_observed_destination"):

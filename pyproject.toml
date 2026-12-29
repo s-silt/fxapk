@@ -53,7 +53,7 @@ dev = ["pytest", "ruff", "pyright", "packaging>=22", "build>=1.2", "setuptools>=
 pcap = ["cryptography>=42.0"]
 dynamic = ["cryptography>=42.0"]
 # Optional offline evidence queries; missing libraries produce explicit unsupported receipts.
-review = ["pyelftools>=0.31,<1", "capstone>=5,<6", "cryptography>=42.0", "unicorn>=2.1,<3"]
+review = ["pyelftools>=0.31,<1", "capstone>=5,<6", "cryptography>=42.0", "unicorn>=2.1.2,<3"]
 # 串案学习排序仅在独立标签门槛通过后才惰性导入；普通分析/评测不安装重量级 ML 栈。
 # 锁住次版本，避免求解器或默认值漂移在同一训练数据上静默改变模型产物。
 ml = ["scikit-learn>=1.8,<1.9"]

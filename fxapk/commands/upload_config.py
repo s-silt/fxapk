@@ -64,6 +64,7 @@ def upload_config_review(
     """离线专项核查上传地址和配置文件，跳过联网富化、设备探测和完整反编译。"""
     from fxapk.core.apk import load_sample
     from fxapk.core.upload_config import inspect as inspect_upload
+    from fxapk.core.upload_config.model import unsupported_memory_limit
 
     if vdex and not trace:
         raise typer.BadParameter("--vdex requires --trace")
@@ -72,17 +73,20 @@ def upload_config_review(
     try:
         context = load_sample(str(sample), AnalysisConfig(online=False))
     except ApkParseError as exc:
-        typer.echo("原件解析失败，无法绑定样本指纹。", err=True)
-        raise typer.Exit(code=2) from exc
-    review = inspect_upload(
-        sample,
-        getattr(context, "sample_sha256", ""),
-        getattr(context, "platform", "android"),
-        context.package_name or "",
-        peer=peer,
-        trace=trace,
-        vdex=vdex,
-    )
+        if (exc.parser_receipt or {}).get("reason") != "parser_memory_limit_unavailable":
+            typer.echo("原件解析失败，无法绑定样本指纹。", err=True)
+            raise typer.Exit(code=2) from exc
+        review = unsupported_memory_limit()
+    else:
+        review = inspect_upload(
+            sample,
+            getattr(context, "sample_sha256", ""),
+            getattr(context, "platform", "android"),
+            context.package_name or "",
+            peer=peer,
+            trace=trace,
+            vdex=vdex,
+        )
     payload = json.dumps(review, ensure_ascii=False, allow_nan=False, indent=2)
     if output is None:
         typer.echo(payload)
@@ -96,7 +100,7 @@ def upload_config_review(
         typer.echo(
             f"专项核查 {review['status']}，候选 {len(review['targets'])} 项。结果已写入 {output}"
         )
-    if review["status"] == "failed":
+    if review["status"] in ("failed", "unsupported"):
         raise typer.Exit(code=2)
     if strict and review["status"] == "partial":
         raise typer.Exit(code=3)

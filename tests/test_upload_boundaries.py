@@ -287,6 +287,7 @@ def _guest_lifecycle():
     assert run["stop"] == "objc_selector_not_modeled" and "runtime_boundary" not in run
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
 def test_lifecycle_stops_before_any_post_call_and_tracks_tail_site():
     if importlib.util.find_spec("unicorn") is None:
         pytest.skip("optional review dependency unavailable")

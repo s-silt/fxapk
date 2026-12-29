@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fxapk.core.proctree import run_owned
 from fxapk.core.bounded_io import has_unsafe_link_in_chain
-from .model import Row
+from .model import Row, unsupported_memory_limit
 
 
 def _failure(code: str) -> Row:
@@ -93,9 +93,12 @@ def inspect(
         return _failure("worker_unavailable")
     if job.timed_out:
         return _failure("review_timeout")
+    if job.returncode is None and job.reason_codes == ("memory_limit_unavailable",):
+        return unsupported_memory_limit()
     if (
         job.reason_codes
-        or job.returncode
+        or job.returncode != 0
+        or not job.memory_limit_enforced
         or job.forced_tree_kill
         or not (job.ownership_complete and job.termination_complete)
     ):

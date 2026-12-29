@@ -759,10 +759,14 @@ def _stage_upload_config(state: _PipelineState) -> None:
     state.meta["upload_config"] = review
     if excluded := review.get("large_resources_excluded"):
         state.meta["upload_config_oversize_skipped"] = excluded
-    state.analyzer_status.append({
+    row = {
         "name": "upload_config", "status": "error" if review["status"] == "failed" else "ran",
         "coverage_status": review["status"], "gaps": list(review["gaps"]),
-    })
+    }
+    if review["status"] == "unsupported":
+        row["status"] = "error" if state.config.upload_config is True else "skipped"
+        row["reason"] = review["gaps"][0]
+    state.analyzer_status.append(row)
     if item := finding(review):
         state.findings.append(item)
 

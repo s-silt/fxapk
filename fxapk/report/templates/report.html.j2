@@ -901,6 +901,8 @@
     <h3>上传地址配置核查</h3>
     {% if upload.get("status") == "unverified" %}
     <div class="harden-warn">专项记录与样本身份或证据结构不一致，已隐藏候选地址及连接次数。</div>
+    {% elif upload.get("status") == "unsupported" %}
+    <div class="harden-warn">当前平台无法强制执行内存上限，未运行上传配置核查。</div>
     {% else %}
     {% set purposes = {"mnemonic":"助记词相关","private_key":"私钥相关","wallet_candidate":"钱包相关候选","upload":"一般上传"} %}
     {% set sources = {"config":"配置文件","initializer":"离线模拟初始化","native_window":"原生库相邻字符串"} %}

@@ -3,6 +3,11 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## Unreleased
+
+- ARM64 离线仿真为每个 Unicorn 引擎设置 32 MiB 翻译缓存，避免 Linux 下多个引擎占满隔离进程的地址空间。`review` 依赖要求 Unicorn 2.1.2 或更高的 2.x 版本。
+- macOS 无法强制执行子进程内存上限，`upload-config` 返回 `unsupported` 和 `platform_memory_limit_unavailable`，退出码为 2。自动核查跳过此项，保留 Flutter 等其他分析器的覆盖结论。
+
 ## 2.10.0
 
 ### 源站核验与反代聚簇（补齐 C3）

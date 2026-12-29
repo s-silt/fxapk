@@ -236,8 +236,8 @@ def arm64_engine(uc: ModuleType) -> Any:
         if probe is None:
             raise ValueError("unicorn_runtime_marker_missing")
     machine = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+    machine.ctl_set_tcg_buffer_size(_CACHE_BYTES)
     if selected:
-        machine.ctl_set_tcg_buffer_size(_CACHE_BYTES)
         probe.argtypes = (ctypes.c_void_p,)
         probe.restype = ctypes.c_size_t
         if machine.ctl_get_tcg_buffer_size() != _CACHE_BYTES or probe(machine._uch) != _CACHE_BYTES:

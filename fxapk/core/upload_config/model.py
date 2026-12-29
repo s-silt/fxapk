@@ -20,6 +20,16 @@ class Gap(Exception):
     """Only fixed reason codes may cross the worker boundary."""
 
 
+def unsupported_memory_limit() -> Row:
+    return {
+        "schema": "upload-config/1",
+        "status": "unsupported",
+        "targets": [],
+        "gaps": ["platform_memory_limit_unavailable"],
+        "unique_ips": [],
+    }
+
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -197,7 +207,7 @@ def projection(review: Row) -> Row:
             if dest and dest["ip"] and dest["ip"] == item.get("ip"):
                 ips.add(dest["ip"])
     return {
-        "status": state if state in ("hit", "partial", "no_match", "failed") else "unknown",
+        "status": state if state in ("hit", "partial", "no_match", "failed", "unsupported") else "unknown",
         "candidate_ips": sorted(ips),
         "connect_attempts": len(events) if isinstance(events, list) else None,
         "body_verified": False,

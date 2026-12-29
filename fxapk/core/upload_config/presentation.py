@@ -12,7 +12,7 @@ import re
 from typing import Any
 
 from .boundary_view import argument_view, boundary_view, engine_view
-from .model import MAX_ROWS, Row, projection, target
+from .model import MAX_ROWS, Row, projection, target, unsupported_memory_limit
 
 
 def _require(condition: object) -> None:
@@ -522,8 +522,11 @@ def project_upload(meta: object, *, compact: bool = False) -> Row | None:
     raw = meta["upload_config"]
     try:
         _require(isinstance(raw, dict) and raw.get("schema") == "upload-config/1")
-        if raw["status"] == "failed":
-            view: Row = {
+        if raw["status"] == "unsupported":
+            _require(raw == unsupported_memory_limit())
+            view = {**raw, "gap_count": 1}
+        elif raw["status"] == "failed":
+            view = {
                 "schema": "upload-config/1",
                 "status": "failed",
                 "targets": [],
@@ -545,6 +548,7 @@ def compact_upload(view: Row) -> Row:
     arguments = [r["argument_check"] for lib in libraries for r in lib["entries"] if "argument_check" in r]
     return {
         **projection(view),
+        **({"reason": view["gaps"][0]} if view["status"] == "unsupported" else {}),
         "scope": "offline_candidates",
         "gap_count": view["gap_count"],
         "large_resources_excluded": view.get("large_resources_excluded", 0),

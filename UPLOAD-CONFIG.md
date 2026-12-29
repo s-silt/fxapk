@@ -61,6 +61,8 @@ receipt = report.meta.get("upload_config")
 
 `hit` 表示支持范围内有候选。 `no_match` 表示在支持范围内未匹配。 `partial` 表示覆盖不完整，可同时存在有效候选。 `failed` 表示专项失败。专项命令解析失败返回 2，写入失败返回 1，默认保留部分结果并返回 0。开启 `--strict` 后部分结果写出并返回 3。完整分析沿用 analyze 的退出码规则。
 
+macOS 等无法强制执行子进程内存上限的平台不支持本专项。`upload-config` 返回 `unsupported`，在 `gaps` 中记录 `platform_memory_limit_unavailable`，无论是否开启 `--strict` 都退出 2。`analyze` 自动核查时将该项记为 `skipped`，不影响其他分析器的执行状态。显式指定 `--upload-config` 时，该项按执行错误计入整体状态。
+
 ## 覆盖范围
 
 - **通用配置**支持无扩展名资源、常见配置扩展名中的 JSON、plist、简单双列属性、纯文本 Android 字符串 XML 及单层 Base64 或十六进制编码。要求字段或上层对象具备上传语义。只保留受限的地址字段，省略查询串、片段和疑似敏感路径，拒绝带用户信息的 URL。成员名、IP 及路径仍可能涉及案情，结果应按受控材料管理。
