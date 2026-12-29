@@ -3,10 +3,20 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
-## Unreleased
+## 2.11.0
 
+### 上传配置解析（`upload-config`）
+- 新增 `fxapk upload-config` 离线专项命令，`fxapk analyze` 对带适用资源或原生库的单个 APK/IPA 默认自动核查，可用 `--no-upload-config` 关闭；`--upload-peer`、`--upload-trace`、`--upload-vdex` 提供对照包、观测记录与 VDEX 快照。结果并入技术发现、覆盖检查、主报告与摘要。用法见 [UPLOAD-CONFIG.md](UPLOAD-CONFIG.md)。
+- JADX 主反编译失败时按方法签名补查原始 DEX 指令，生成控制流图与异常保护区段，并在预算内定点运行 SIMPLE / RESTRUCTURE 及经 dex-tools 转换的派生反编译；Java 还原仍标 `meta.jadx_status=partial`，分项退出码原样保留。
+- iOS 初始化入口经 ARM64 离线仿真核验实参与中断现场；缺真实应用状态或运行时注册结果时保留 `initializer_incomplete`，不填入成功值。
+- Windows x64 可用 `tools/build_unicorn_windows.py` 构建并登记预提交翻译缓存的 Unicorn 2.1.4，登记后默认启用；未登记环境沿用标准库。
+
+### 平台与依赖
 - ARM64 离线仿真为每个 Unicorn 引擎设置 32 MiB 翻译缓存，避免 Linux 下多个引擎占满隔离进程的地址空间。`review` 依赖要求 Unicorn 2.1.2 或更高的 2.x 版本。
 - macOS 无法强制执行子进程内存上限，`upload-config` 返回 `unsupported` 和 `platform_memory_limit_unavailable`，退出码为 2。自动核查跳过此项，保留 Flutter 等其他分析器的覆盖结论。
+
+### 发行与打包清单
+- 核心版本升级为 `2.11.0`，7 个可选插件代码未变、维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI。
 
 ## 2.10.0
 

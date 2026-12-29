@@ -20,6 +20,8 @@ fxapk digest out/app.json
 - **离线静态分析与摘要**：无需设备即可静态分析 Android、iOS 与 Windows 样本、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
 - **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
+**2.11 新增：**离线专项 `upload-config` 上传配置解析（`analyze` 默认自动核查 APK/IPA），JADX 失败方法的原始 DEX 控制流与派生方法体复核，iOS 初始化入口 ARM64 离线仿真实参核验，以及 Windows x64 修复版 Unicorn 登记；macOS 上该专项标为不支持。详见[更新记录](CHANGELOG.md#2110)。
+
 **2.10 新增：**源站核验错误页骨架印证与被动 TLS 证书模板家族反代聚簇（补齐 C3）、NRD 样本容器构建时间基准、Split（`.xapk`/`.apks`）多分包 Hermes 逐个扫描且特征候选并入类型研判、大体积 Go PE 识别与字符串扫描预算修正、单 APK 组件顺序确定性，以及发版基线对照工具 `tools/release_baseline_diff.py`；`meta.dex_decode_visibility` 不再包含 `deobf_elapsed_ms`。详见[更新记录](CHANGELOG.md#2100)。
 
 **2.9 新增：**全栈有界解析与超大 `.ipa`/便携 `.zip` 隔离懒回读、`is_edge_layer` 五层归因防边缘污染、`StageHub` 与六大核心模块门面解耦；免凭据 `internetdb` 默认在线被动富化、`case close --incident-at` 被动 DNS 历史解析时间窗隔离（`historical_resolution_targets`）、`registration_age`（NRD）、`ct_related`、被动 `JA4S+JA4X` 反代簇、离线 `origin_check_plan`、`meta.closure.provider_routing` 五层服务商检索键与 `device_clock_skew_ms` 观测时间窗校准；Split（`.xapk`/`.apks`）Hermes 提取、Windows 桌面 `.zip` Flutter AOT 启发式静态回退、Unity IL2CPP 字面量解码、CompactDEX 共享字符串表与 `PT_DYNAMIC` 模拟、加密死信箱信封解密与 OkHttp WebSocket 帧观察；MSI 伴生 DLL 侧载与字符串提取、自解压覆盖缺口（`pe_installer_overlay_unextracted`）、`WIN-SCRIPT-PERSISTENCE` / PowerShell `-EncodedCommand` 解码、跨平台云凭据与 `IOS-PAYMENT-SCHEME-HIJACK`；`intake-fetch` 跨平台原包（APK/IPA/EXE/MSI/ZIP）离线接入与 `rea native` Mach-O 抽取；PE Authenticode 本地验签（`pe_static.authenticode_verification`）与三端同源强锚聚类（`platform_anchors`、`feature_schema_version` 1.4）。详见[更新记录](CHANGELOG.md#290)。
