@@ -357,6 +357,22 @@ _JAVA_CLASS = re.compile(r"\b(?:class|enum|interface|record) ([\w$]+)")
 _JAVA_INLINE = re.compile(
     r"\bnew\s+[\w$.]+(?:<[^{}\r\n]{1,512}>)?\([^;{}\r\n]{0,2048}\)\s*\{\s*// from class: ([\w$.]{1,1024})$"
 )
+_JAVA_ANON_OPEN = re.compile(
+    r"\bnew\s+[\w$.]+(?:<[^{}\r\n]{1,512}>)?\([^;{}\r\n]{0,2048}\)\s*\{(?:\s*(?://.*|/\*.*\*/))?$"
+)
+_JAVA_INDENTED_CLASS = re.compile(r"(?m)^[ \t]+[^\r\n]*\b(?:class|enum|interface|record) ")
+_NON_RETURN_KEYWORDS = frozenset({
+    "new", "return", "throw", "else", "case", "try", "catch", "finally",
+    "do", "while", "for", "if", "switch", "synchronized",
+})
+_JAVA_LANG_TYPES: dict[str, str] = {
+    name: f"java.lang.{name}"
+    for name in (
+        "Object", "String", "CharSequence", "Throwable", "Exception", "RuntimeException",
+        "Class", "Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double",
+        "Number", "Void", "StringBuilder", "StringBuffer", "Enum",
+    )
+}
 _JAVA_ALIAS_ID = re.compile(r"(?<![\w$])([A-Za-z_$]{0,32}C)\d{3,8}")
 _INSTRUCTION = re.compile(
     r"(?m)^[ \t]+(?:(?:[\w$.\[\]]+ )?r\d+ = (?!this;)|if \([^\r\n]{1,1024}\) goto "
@@ -391,7 +407,7 @@ def _method_header(line: str, owner: str) -> _MethodKey | None:
     method = left[-1]
     if method == owner.rsplit(".", 1)[-1]:
         method, returns = "<init>", "void"
-    elif len(left) >= 2:
+    elif len(left) >= 2 and left[-2] not in _NON_RETURN_KEYWORDS:
         returns = left[-2]
     else:
         return None
@@ -455,22 +471,35 @@ def _class_from_source(rel: str) -> str:
     return rel.removeprefix("sources/").removesuffix(".java").replace("/", ".")
 
 
+def _resolve_type(name: str, mapping: dict[str, str]) -> str:
+    base = name
+    while base.endswith("[]"):
+        base = base[:-2]
+    resolved = mapping.get(base, base)
+    return resolved + name[len(base):] if resolved else ""
+
+
 def _track_alias(
     aliases: dict[str, str], rel: str, text: str, *, shadowed: set[str] | None = None,
     sites: dict[int, _MethodKey] | None = None,
+    nested_types: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    # Associate a rename comment only with a class declaration at the same indentation.
-    # Java and instruction modes can number inner classes differently.
-    if "JADX INFO: renamed from:" not in text:
+    if (
+        sites is None
+        and "JADX INFO: renamed from:" not in text
+        and (nested_types is None or not _JAVA_INDENTED_CLASS.search(text))
+    ):
         return {}
-    package = _class_from_source(rel).rpartition(".")[0]
-    # The same name can occur beneath several inlined anonymous classes in one source.
-    # Each explicit "from class" opens its own scope; never let a sibling overwrite it.
+    source_class = _class_from_source(rel)
+    package = source_class.rpartition(".")[0]
     parents: list[tuple[int, str, str, str]] = []
     verified: dict[str, str] = {}
     generic: dict[str, set[str]] = {}
-    imports: dict[str, str] = {"Object": "java.lang.Object", "String": "java.lang.String"}
-    active: _MethodKey | None = None
+    imports: dict[str, str] = dict(_JAVA_LANG_TYPES)
+    explicit_imports: dict[str, str] = {}
+    local_types: dict[str, str] = {}
+    pending_sites: list[tuple[int, _MethodKey, set[str]]] = []
+    active: tuple[_MethodKey, set[str]] | None = None
     method_pad = 0
     rename, depth = "", 0
     for match in re.finditer(r"[^\n]+", text):
@@ -483,6 +512,9 @@ def _track_alias(
             target = line[7:-1]
             simple = target.rpartition(".")[2]
             imports[simple] = target if imports.get(simple, target) == target else ""
+            explicit_imports[simple] = (
+                target if explicit_imports.get(simple, target) == target else ""
+            )
             continue
         tag = _JAVA_RENAME.match(line)
         if tag:
@@ -493,8 +525,16 @@ def _track_alias(
         while parents and parents[-1][0] >= pad:
             parents.pop()
         inline = _JAVA_INLINE.search(line) if "// from class:" in line else None
-        if inline and parents and inline[1].startswith(parents[-1][2] + "$"):
-            parents.append((pad, inline[1], inline[1], parents[-1][3]))
+        if inline and parents:
+            if parents[-1][2] and inline[1].startswith(parents[-1][2] + "$"):
+                parents.append((pad, inline[1], inline[1], parents[-1][3]))
+            else:
+                parents.append((pad, "", "", parents[-1][3]))
+            active = None
+            rename = ""
+            continue
+        if parents and "{" in line and "new " in line and _JAVA_ANON_OPEN.search(line):
+            parents.append((pad, "", "", parents[-1][3]))
             active = None
             rename = ""
             continue
@@ -504,34 +544,78 @@ def _track_alias(
             if len(parents) >= 32:
                 rename = ""
                 continue
-            generated = ((parents[-1][1] if parents else package) + "." + cls[1]).lstrip(".")
+            had_parent = bool(parents)
+            parent_generated = parents[-1][1] if parents else package
+            generated = (parent_generated + "." + cls[1]).lstrip(".") if parent_generated else cls[1]
             explicit = bool(rename and depth == pad and rename.rpartition(".")[0] == package)
-            raw = rename if explicit else generated
-            linked = bool(parents and explicit and raw.startswith(parents[-1][2] + "$"))
             anonymous = re.fullmatch(r"AnonymousClass([0-9]+)", cls[1])
-            if anonymous and not raw.endswith("$" + anonymous[1]):
-                linked = False
+            if explicit:
+                raw_owner = rename
+                if parents:
+                    linked = bool(parents[-1][2] and raw_owner.startswith(parents[-1][2] + "$"))
+                    if anonymous and not raw_owner.endswith("$" + anonymous[1]):
+                        linked = False
+                else:
+                    linked = bool(generated == source_class and not anonymous)
+            elif parents:
+                parent_raw = parents[-1][2]
+                raw_owner = f"{parent_raw}${cls[1]}" if parent_raw else ""
+                linked = bool(
+                    parents[-1][1] in verified and parent_raw
+                    and not rename and not anonymous and generated not in aliases
+                )
+            else:
+                raw_owner = generated
+                linked = bool(
+                    generated == source_class and not rename and not anonymous and generated not in aliases
+                )
             flat = ((parents[-1][3] if parents else package) + "." + cls[1]).lstrip(".")
             if shadowed is not None and flat != generated and len(flat) <= 1024 and len(shadowed) < _MAX_JAVA_SCAN_FILES:
                 shadowed.add(flat)
-            parents.append((pad, generated, raw, flat))
+            parents.append((pad, generated, raw_owner, flat))
+            recorded_verified = False
             if explicit and len(generated) <= 1024 and len(aliases) < _MAX_JAVA_SCAN_FILES:
-                if generated in aliases and aliases[generated] != raw:
+                if generated in aliases and aliases[generated] != raw_owner:
                     aliases[generated] = ""
                     verified.pop(generated, None)
                 else:
-                    aliases[generated] = raw
+                    aliases[generated] = raw_owner
                     if linked:
-                        verified[generated] = raw
+                        verified[generated] = raw_owner
+                        recorded_verified = True
                         variables = re.match(r"<([\w$]+(?:,\s*[\w$]+)*)>", line[cls.end():])
                         if variables:
                             generic[generated] = {t.strip() for t in variables[1].split(",")}
+            elif not explicit and linked and len(generated) <= 1024:
+                verified[generated] = raw_owner
+                recorded_verified = True
+                variables = re.match(r"<([\w$]+(?:,\s*[\w$]+)*)>", line[cls.end():])
+                if variables:
+                    generic[generated] = {t.strip() for t in variables[1].split(",")}
+                if (
+                    had_parent
+                    and nested_types is not None
+                    and len(nested_types) < _MAX_JAVA_SCAN_FILES
+                ):
+                    if generated in nested_types and nested_types[generated] != raw_owner:
+                        nested_types[generated] = ""
+                    else:
+                        nested_types[generated] = raw_owner
+            if recorded_verified and sites is not None:
+                local_keys = [cls[1]]
+                if package and generated.startswith(package + "."):
+                    rel_name = generated[len(package) + 1:]
+                    if rel_name and rel_name != cls[1]:
+                        local_keys.append(rel_name)
+                for local_key in local_keys:
+                    if local_key in local_types and local_types[local_key] != generated:
+                        local_types[local_key] = ""
+                    else:
+                        local_types[local_key] = generated
         elif sites is not None and parents:
             if pad <= method_pad:
                 active = None
             if line.endswith("{"):
-                # A damaged method can leave subsequent declarations over-indented.
-                # Only an explicit constructor can re-establish a named enclosing owner.
                 ctor = re.match(r"^(?:(?:public|private|protected)\s+)?([\w$]+)\(", line)
                 if ctor:
                     positions = [i for i, frame in enumerate(parents) if frame[1].rsplit(".", 1)[-1] == ctor[1]]
@@ -540,26 +624,47 @@ def _track_alias(
                 name = parents[-1][1]
                 header = _method_header(line, name)
                 if header and name in verified:
-                    mapping = dict(imports)
-                    if "<" not in line.partition("(")[0]:
-                        mapping.update({t: "java.lang.Object" for t in generic.get(name, ())})
-                    active = (
-                        name, header[1], tuple(mapping.get(t, t) for t in header[2]), mapping.get(header[3], header[3]),
-                    )
+                    erased_vars = set(generic.get(name, ())) if "<" not in line.partition("(")[0] else set()
+                    active = (header, erased_vars)
                     method_pad = pad
-            elif active and parents[-1][1] == active[0] and _JAVA_STUB.fullmatch(raw):
-                sites[match.start()] = active
+            elif (
+                active
+                and parents[-1][1] == active[0][0]
+                and pad in (method_pad + 4, method_pad + 1)
+                and _JAVA_STUB.fullmatch(raw)
+            ):
+                pending_sites.append((match.start(), active[0], active[1]))
         rename = ""
+    if sites is not None and pending_sites:
+        base_mapping = dict(imports)
+        for local_key, target_name in local_types.items():
+            if local_key in explicit_imports:
+                if explicit_imports[local_key] != target_name:
+                    base_mapping[local_key] = ""
+            else:
+                base_mapping[local_key] = target_name
+        for offset, header, erased_vars in pending_sites:
+            if header[0] not in verified:
+                continue
+            mapping = dict(base_mapping)
+            mapping.update({t: "java.lang.Object" for t in erased_vars})
+            sites[offset] = (
+                header[0],
+                header[1],
+                tuple(_resolve_type(t, mapping) for t in header[2]),
+                _resolve_type(header[3], mapping),
+            )
     return verified
 
 
 def _canonical_method(key: _MethodKey, aliases: dict[str, str]) -> _MethodKey:
-    def original(name: str) -> str:
-        base = name.removesuffix("[]")
-        return aliases.get(base, base) + name[len(base):]
-
     owner, method, params, returns = key
-    return original(owner), method, tuple(original(t) for t in params), original(returns)
+    return (
+        _resolve_type(owner, aliases),
+        method,
+        tuple(_resolve_type(t, aliases) for t in params),
+        _resolve_type(returns, aliases),
+    )
 
 
 _JAVA_OPEN = re.compile(r"""//|/\*|"{3}|["']""")
@@ -609,16 +714,22 @@ class _JavaGaps:
     passes: Counter[str] = field(default_factory=Counter)
     targets: list[tuple[str, list[_MethodKey]]] = field(default_factory=list)
     aliases: dict[str, str] = field(default_factory=dict)
+    nested_types: dict[str, str] = field(default_factory=dict)
+    top_level_classes: set[str] = field(default_factory=set)
     inline_owners: dict[int, str] = field(default_factory=dict)
     declared_sites: dict[int, _MethodKey] = field(default_factory=dict)
     shadowed: set[str] = field(default_factory=set)
     recheck: set[int] = field(default_factory=set)
 
     def collect(self, text: str, rel: str) -> None:
+        source_class = _class_from_source(rel)
+        if len(source_class) <= 1024 and len(self.top_level_classes) < _MAX_JAVA_SCAN_FILES:
+            self.top_level_classes.add(source_class)
         sites: dict[int, _MethodKey] = {}
         verified = _track_alias(
             self.aliases, rel, text, shadowed=self.shadowed,
             sites=sites if "Method not decompiled:" in text else None,
+            nested_types=self.nested_types,
         )
         if "JADX ERROR:" not in text and "Method not decompiled:" not in text:
             return
@@ -781,19 +892,32 @@ def _verify_unresolved_dex(
     """Verify original instructions separately. Never promote them to Java or fallback coverage."""
     from fxapk.analyzers.jadx_method_proof import verify_code
 
+    dex_types: dict[str, str] = {}
+    for key, value in gaps.nested_types.items():
+        dex_types[key] = "" if key in gaps.top_level_classes else value
+    for key, value in gaps.aliases.items():
+        if key in dex_types and dex_types[key] != value:
+            dex_types[key] = ""
+        else:
+            dex_types[key] = value
     targets: dict[int, _MethodKey] = {}
     for index in sorted(unresolved | gaps.recheck):
         alias = gaps.inline_owners.get(index)
         source = gaps.targets[index][1][0]
-        # Require a unique, explicit owner recorded in the same source. Do not
-        # expand a missing/renumbered class by suffix or a method by arity alone.
         declared = gaps.declared_sites.get(index)
+        if not alias or not declared:
+            continue
+        if source[0] in dex_types and dex_types[source[0]] != alias:
+            continue
+        canonical_source = _canonical_method(source, dex_types)
+        canonical_declared = _canonical_method(declared, dex_types)
         if (
-            alias and declared and gaps.aliases.get(source[0]) == alias
-            and source[1:] == _canonical_method(source, gaps.aliases)[1:]
-            and _canonical_method(declared, gaps.aliases) == (alias, *source[1:])
+            declared[0] == source[0]
+            and all(canonical_source[2])
+            and bool(canonical_source[3])
+            and canonical_declared[1:] == canonical_source[1:]
         ):
-            targets[index] = (alias, *source[1:])
+            targets[index] = (alias, canonical_source[1], canonical_source[2], canonical_source[3])
     report = verify_code(apk_path, dex, staged_digest, targets, emit=emit, overlap=gaps.recheck)
     summary["dex_review"] = report
     records = report["records"]
@@ -2146,9 +2270,7 @@ class JadxAnalyzer(BaseAnalyzer):
         cmd = [*launch_cmd, "--no-res", "--threads-count", "1"]
         if fallback:
             cmd.extend(["--decompilation-mode", "fallback"])
-        elif staged_dex:
-            # dump DEX 常从进程内存抓取，checksum/signature 与磁盘态不一致，jadx 默认
-            # verify-checksum=yes 会拒载它们。关掉校验让脱壳 DEX 也能反编译（正规 APK 无副作用）。
+        if staged_dex:
             cmd.append("-Pdex-input.verify-checksum=no")
         cmd += ["-d", out_dir, staged_apk, *staged_dex]
         # 插件包自带 JRE 时把 JAVA_HOME 注入子进程环境（在系统环境基础上覆盖）。
@@ -2454,9 +2576,10 @@ def _options_digest(apk_path: str, dex_inputs: list[str], timeout: float, *, fal
         return {"name": os.path.basename(path), "size": size}
 
     payload = {
-        "jadx_args": ["--no-res", "--threads-count", "1"] + (
-            ["--decompilation-mode", "fallback"] if fallback else
-            ["-Pdex-input.verify-checksum=no"] if dex_inputs else []
+        "jadx_args": (
+            ["--no-res", "--threads-count", "1"]
+            + (["--decompilation-mode", "fallback"] if fallback else [])
+            + (["-Pdex-input.verify-checksum=no"] if dex_inputs else [])
         ),
         "apk": _identity(apk_path),
         "extra_dex": [_identity(p) for p in dex_inputs],

@@ -230,3 +230,54 @@ def test_literal_markers_do_not_change_original_body(tmp_path, body):
     items = _write_output(tmp_path, body)
     errors, rows = focus._decode(tmp_path, "SIMPLE", items, 0)
     assert errors == 0 and len(rows) == 1 and rows[0][1].encode("utf-8") == body
+
+
+def test_jadx_method_review_disables_checksum_verification_only_for_extra_dex() -> None:
+    import re
+
+    driver = (Path(__file__).resolve().parents[1] / "fxapk" / "analyzers" / "JadxMethodReview.java").read_text("utf-8")
+    code = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", driver)
+    expected = 'if (!derived && inputs.size() > 1) options.getPluginOptions().put("dex-input.verify-checksum", "no");'
+    set_inputs = "options.setInputFiles(inputs);"
+    assert expected in code
+    assert code.index(expected) < code.index(set_inputs)
+
+
+def test_jadx_method_review_loads_extra_dex_with_stale_checksum_when_runtime_available(
+    tmp_path: Path,
+) -> None:
+    from fxapk.analyzers import jadx, jadx_method_proof as proof
+    from fxapk.core import tools
+    from tests.test_jadx_method_proof import _apk, _single_method_dex
+
+    resolved = tools.resolve_jadx()
+    if not resolved or not focus._runtime(resolved):
+        pytest.skip("matching jadx jar or JDK not installed locally")
+    apk_dex = _single_method_dex(b"Ldemo/Shell;", b"noop", b"I", b"I", b"II")
+    extra_dex = _single_method_dex(
+        b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI", zero_checksum=True,
+    )
+    apk, _ = _apk(tmp_path, apk_dex)
+    extra = tmp_path / "dumped.dex"
+    extra.write_bytes(extra_dex)
+    identity = jadx._staged_identity(apk, [str(extra)])
+    key = ("demo.Vault", "read", ("int",), "java.lang.String")
+    descriptors: dict[int, str] = {}
+    verified = proof.verify_code(apk, [str(extra)], identity, {0: key}, emit=descriptors.__setitem__)
+    assert verified["status"] == "ok" and verified["records"]
+    tmp_dirs: list[str] = []
+    consumed: list[tuple[str, str]] = []
+    review = focus.review(
+        apk,
+        [str(extra)],
+        identity,
+        resolved,
+        tmp_dirs,
+        descriptors,
+        verified["records"],
+        lambda body, loc: consumed.append((body, loc)) or 0,
+    )
+    assert review["status"] == "ok"
+    assert len(review["runs"]) == 2
+    assert all(run["status"] == "ok" and run["scanned"] == 1 for run in review["runs"])
+    assert consumed

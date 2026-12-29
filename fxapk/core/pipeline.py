@@ -746,8 +746,12 @@ def _stage_degradation_flags(state: _PipelineState) -> None:
 
 
 def _stage_upload_config(state: _PipelineState) -> None:
-    """Run once per eligible snapshot. Do not seed network or lead queues."""
-    from fxapk.core.upload_config.integration import finding, run as review_snapshot
+    """Run once per eligible snapshot and feed verified targets into the endpoint pipeline."""
+    from fxapk.core.upload_config.integration import (
+        endpoints as upload_endpoints,
+        finding,
+        run as review_snapshot,
+    )
 
     review = review_snapshot(state.ctx, state.config, state.platform, state.meta.get("sample_sha256"))
     if review is None:
@@ -767,6 +771,7 @@ def _stage_upload_config(state: _PipelineState) -> None:
         row["status"] = "error" if state.config.upload_config is True else "skipped"
         row["reason"] = review["gaps"][0]
     state.analyzer_status.append(row)
+    state.endpoints.extend(upload_endpoints(review))
     if item := finding(review):
         state.findings.append(item)
 
@@ -776,7 +781,10 @@ def invalidate_upload_config(report: Report) -> None:
     if not isinstance(report.meta, dict) or "upload_config" not in report.meta:
         return
     from fxapk.core.upload_config import _failure
-    from fxapk.core.upload_config.integration import FINDING_ID
+    from fxapk.core.upload_config.integration import (
+        FINDING_ID,
+        UPLOAD_CONFIG_EVIDENCE_SOURCE,
+    )
     from fxapk.core import visibility
 
     report.meta["upload_config"] = _failure("sample_identity_unverified")
@@ -787,6 +795,12 @@ def invalidate_upload_config(report: Report) -> None:
             row.update(status="error", coverage_status="failed", gaps=["sample_identity_unverified"])
     if report.analysis_status == ANALYSIS_STATUS_COMPLETE:
         report.analysis_status = ANALYSIS_STATUS_PARTIAL
+
+    def _is_upload_ref(ref: object) -> bool:
+        src = getattr(ref, "source", None)
+        return isinstance(src, str) and src.strip().casefold() == UPLOAD_CONFIG_EVIDENCE_SOURCE
+
+    _strip_evidence_source_and_reconcile(report, _is_upload_ref)
     report.meta["visibility"] = visibility.assess({"meta": report.meta})
 
 
@@ -1492,102 +1506,67 @@ def _stage_config_probe_plan(state: _PipelineState) -> None:
         state.meta["config_probe_plan"] = plan
 
 
-def reconcile_hermes_identity_mismatch(report: Report) -> None:
-    """Recompute or drop Hermes-dependent projections after post-analysis APK identity mismatch."""
+def _strip_evidence_source_and_reconcile(
+    report: Report,
+    predicate: "Callable[[object], bool]",
+    *,
+    force_reconcile: bool = False,
+) -> bool:
+    """Remove matching evidences from endpoints/leads and recompute downstream projections."""
     from fxapk.analyzers.classify import _is_classifier_lead, classify_app
     from fxapk.attribution.assemble import build_network_attribution
-    from fxapk.core import visibility
+    from fxapk.core import infra, visibility
     from fxapk.core.admission import PURPOSES, evaluate_usage
     from fxapk.core.config_probe import build_plan
-    from fxapk.core.hermes_analysis import _base_metadata as _hermes_base_metadata
     from fxapk.core.models import DOWNGRADE_REPACK_IDENTITY
     from fxapk.core.web_supplement import clamp_web_only_leads
 
     meta = report.meta
     if not isinstance(meta, dict):
-        return
+        return False
 
-    # 0) Self-contained idempotent strip of derived-hermes evidences/leads, receipt, and status row.
-    def _is_hermes_ref(ref: object) -> bool:
-        src = getattr(ref, "source", None)
-        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
-
-    hermes_meta = meta.get("hermes_analysis")
-    raw_vis = meta.get("visibility")
-    raw_supp = raw_vis.get("supplemental") if isinstance(raw_vis, dict) else None
-    raw_dp_trace = meta.get("decode_provenance")
-    had_hermes_trace = (
-        isinstance(hermes_meta, dict)
-        or any(
-            _is_hermes_ref(ev)
-            for ep in report.endpoints
-            for ev in (getattr(ep, "evidences", []) or [])
-        )
-        or any(
-            _is_hermes_ref(ref)
-            for lead in report.leads
-            for ref in (getattr(lead, "source_refs", []) or [])
-        )
-        or any(
-            isinstance(row, dict) and row.get("name") == "hermes"
-            for row in report.analyzer_status
-        )
-        or (
-            isinstance(raw_dp_trace, list)
-            and any(
-                isinstance(item, dict) and item.get("framework") == "hermes"
-                for item in raw_dp_trace
-            )
-        )
-        or (isinstance(raw_supp, dict) and "hermes" in raw_supp)
-    )
-    if had_hermes_trace and (
-        not isinstance(hermes_meta, dict)
-        or hermes_meta.get("status") != "failed"
-        or hermes_meta.get("reason") != "sample_sha256_mismatch"
-    ):
-        meta["hermes_analysis"] = _hermes_base_metadata(
-            status="failed",
-            reason="sample_sha256_mismatch",
-            coverage_gaps=["sample_sha256_mismatch"],
-        )
-
+    stripped = False
+    is_web = meta.get("platform") == "web"
     surviving_endpoints = []
     for ep in report.endpoints:
         evidences = list(getattr(ep, "evidences", []) or [])
-        if any(_is_hermes_ref(ev) for ev in evidences):
-            kept = [ev for ev in evidences if not _is_hermes_ref(ev)]
+        if any(predicate(ev) for ev in evidences):
+            stripped = True
+            kept = [ev for ev in evidences if not predicate(ev)]
             if not kept:
                 continue
             ep.evidences = kept
+            if isinstance(ep.enrichment, dict) and "tier" in ep.enrichment:
+                restored_tier = infra.recompute_endpoint_tier(kept, is_web=is_web)
+                if restored_tier is not None:
+                    ep.enrichment["tier"] = restored_tier
         surviving_endpoints.append(ep)
     report.endpoints = surviving_endpoints
 
     recompute_cls = "app_classification" in meta
-    dropped_hermes_cls = False
+    dropped_cls = False
     surviving_leads = []
     for lead in report.leads:
         is_cls_lead = _is_classifier_lead(lead)
         refs = list(getattr(lead, "source_refs", []) or [])
-        has_hermes_ref = any(_is_hermes_ref(ref) for ref in refs)
-        if is_cls_lead and (recompute_cls or has_hermes_ref):
-            if has_hermes_ref:
-                dropped_hermes_cls = True
+        has_ref = any(predicate(ref) for ref in refs)
+        if has_ref:
+            stripped = True
+        if is_cls_lead and ((recompute_cls and (stripped or force_reconcile)) or has_ref):
+            if has_ref:
+                dropped_cls = True
             continue
-        if has_hermes_ref:
-            kept_refs = [ref for ref in refs if not _is_hermes_ref(ref)]
+        if has_ref:
+            kept_refs = [ref for ref in refs if not predicate(ref)]
             if not kept_refs:
                 continue
             lead.source_refs = kept_refs
         surviving_leads.append(lead)
     report.leads = surviving_leads
 
-    for row in report.analyzer_status:
-        if isinstance(row, dict) and row.get("name") == "hermes":
-            row["status"] = "error"
-            row["reason"] = "sample_sha256_mismatch"
+    if not stripped and not force_reconcile:
+        return False
 
-    # 1) Refresh endpoint admission summaries and attribution layers after stripping derived-hermes.
     had_attribution = False
     for ep in report.endpoints:
         admission = ep.enrichment.get("evidence_admission")
@@ -1608,7 +1587,7 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
                     build_domain_control(ep.value, ep.enrichment) if ep.kind == "domain" else None
                 )
             except Exception:  # noqa: BLE001 — 单端点归因刷新失败不得中断身份失配回收
-                logger.debug("Hermes 身份失配后刷新端点归因失败，跳过：%s", ep.value, exc_info=True)
+                logger.debug("身份失配后刷新端点归因失败，跳过：%s", ep.value, exc_info=True)
                 continue
             if att is not None:
                 ep.enrichment["attribution"] = att
@@ -1628,9 +1607,8 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
             ]
             cluster_fronting(all_ips)
         except Exception:  # noqa: BLE001 — 聚类失败不影响已刷新的单端点归因
-            logger.debug("Hermes 身份失配后刷新 fronting-cluster 失败，跳过", exc_info=True)
+            logger.debug("身份失配后刷新 fronting-cluster 失败，跳过", exc_info=True)
 
-    # 1b) Recompute aggregate enrichment_plan / execution admission counts from surviving endpoints.
     plan_meta = meta.get("enrichment_plan")
     if isinstance(plan_meta, dict):
         targets = _enrichment_targets(report.endpoints)
@@ -1665,6 +1643,101 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
             updated_plan["low_tier_static_excluded"] = sum(
                 1 for endpoint in report.endpoints if _low_tier_static_suppressed(endpoint)
             )
+        raw_provider_plan = updated_plan.get("provider_plan")
+        if isinstance(raw_provider_plan, dict):
+            applies_by_provider = {
+                (getattr(enricher, "name", "") or type(enricher).__name__): set(
+                    getattr(enricher, "applies_to", []) or []
+                )
+                for enricher in discover_enrichers()
+            }
+            raw_limits = updated_plan.get("provider_limits")
+            provider_limits = (
+                raw_limits if isinstance(raw_limits, dict) else DEFAULT_ANALYZE_PROVIDER_LIMITS
+            )
+            raw_target_limit = updated_plan.get("target_limit")
+            target_limit = (
+                raw_target_limit
+                if isinstance(raw_target_limit, int) and not isinstance(raw_target_limit, bool)
+                else 32
+            )
+            raw_static_ip_limit = updated_plan.get("static_ip_limit")
+            static_ip_limit = (
+                raw_static_ip_limit
+                if isinstance(raw_static_ip_limit, int) and not isinstance(raw_static_ip_limit, bool)
+                else 16
+            )
+            static_ip_targets = [
+                endpoint
+                for endpoint in targets
+                if endpoint.kind == "ip" and not _endpoint_runtime_observed(endpoint)
+            ]
+            over_cap = len(targets) > target_limit or len(static_ip_targets) > static_ip_limit
+            new_provider_plan: dict[str, dict[str, object]] = {}
+            new_estimated: dict[str, int] = {}
+            for provider, prev_row in raw_provider_plan.items():
+                if not isinstance(prev_row, dict):
+                    continue
+                if provider in applies_by_provider:
+                    applies_to = applies_by_provider[provider]
+                    applicable = sum(1 for endpoint in targets if endpoint.kind in applies_to)
+                elif not targets:
+                    applicable = 0
+                else:
+                    prev_applicable = prev_row.get("applicable")
+                    applicable = (
+                        min(prev_applicable, len(targets))
+                        if isinstance(prev_applicable, int) and not isinstance(prev_applicable, bool)
+                        else len(targets)
+                    )
+                raw_limit = provider_limits.get(provider)
+                limit = (
+                    raw_limit
+                    if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                    else None
+                )
+                configured = bool(prev_row.get("configured", True))
+                mode_allowed = bool(prev_row.get("mode_allowed", True))
+                selected = min(applicable, limit) if limit is not None else applicable
+                deferred = max(0, applicable - selected)
+                disabled = 0
+                skipped = 0
+                status = "selected" if selected else "not_applicable"
+                reason: str | None = None
+                if not configured:
+                    selected = 0
+                    deferred = 0
+                    disabled = applicable
+                    status = "disabled"
+                    reason = "credential_not_configured"
+                elif not mode_allowed:
+                    selected = 0
+                    deferred = 0
+                    skipped = applicable
+                    status = "skipped"
+                    reason = "active_mode_blocked"
+                elif over_cap:
+                    selected = 0
+                    deferred = applicable
+                    status = "deferred"
+                    reason = "target_cap"
+                elif deferred:
+                    status = "partially_selected"
+                    reason = "provider_budget_exhausted"
+                new_provider_plan[provider] = {
+                    "applicable": applicable,
+                    "selected": selected,
+                    "deferred": deferred,
+                    "disabled": disabled,
+                    "skipped": skipped,
+                    "configured": configured,
+                    "mode_allowed": mode_allowed,
+                    "status": status,
+                    **({"reason": reason} if reason else {}),
+                }
+                new_estimated[provider] = selected
+            updated_plan["provider_plan"] = new_provider_plan
+            updated_plan["estimated_provider_invocations"] = new_estimated
         meta["enrichment_plan"] = updated_plan
 
     exec_meta = meta.get("enrichment_execution")
@@ -1676,10 +1749,23 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
             updated_exec["provider_deferred"] = provider_deferred
         meta["enrichment_execution"] = updated_exec
 
-    # 2) Rebuild DOMAIN/IP endpoint leads from surviving endpoints so mixed-evidence
-    #    lead grades, downgrades, and is_c2 match a fresh surviving-only build.
     framework = appframework.framework_from_meta(meta.get(appframework.META_KEY))
-    online = bool(meta.get("online", True))
+    if "online" in meta:
+        online = bool(meta["online"])
+    elif meta.get("enrichment_skipped_offline"):
+        online = False
+    elif (
+        isinstance(meta.get("enrichment_execution"), dict)
+        and meta["enrichment_execution"].get("reason") == "offline"
+    ):
+        online = False
+    elif (
+        isinstance(meta.get("enrichment_plan"), dict)
+        and meta["enrichment_plan"].get("status") == "offline"
+    ):
+        online = False
+    else:
+        online = True
     rebuilt_endpoint_leads = build_endpoint_leads(
         report.endpoints, online=online, framework=framework
     )
@@ -1714,11 +1800,9 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
     elif "repack_quarantine" in meta:
         meta.pop("repack_quarantine", None)
 
-    # 3) Recompute classification after leads are reconciled.
-    if recompute_cls or dropped_hermes_cls:
+    if recompute_cls or dropped_cls:
         classify_app(report)
 
-    # 4) Recompute or drop downstream overseas/chain/asset/probe/attribution/provenance/visibility projections.
     if "overseas_targets" in meta:
         if online:
             meta["overseas_targets"] = _build_overseas_targets(report.endpoints)
@@ -1768,6 +1852,72 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
         else:
             meta.pop("network_attribution", None)
 
+    coverage = meta.get("visibility")
+    if isinstance(coverage, dict):
+        meta["visibility"] = visibility.reassess_derived(coverage, meta)
+    return True
+
+
+def reconcile_hermes_identity_mismatch(report: Report) -> None:
+    """Recompute or drop Hermes-dependent projections after post-analysis APK identity mismatch."""
+    from fxapk.core import visibility
+    from fxapk.core.hermes_analysis import _base_metadata as _hermes_base_metadata
+
+    meta = report.meta
+    if not isinstance(meta, dict):
+        return
+
+    def _is_hermes_ref(ref: object) -> bool:
+        src = getattr(ref, "source", None)
+        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
+
+    hermes_meta = meta.get("hermes_analysis")
+    raw_vis = meta.get("visibility")
+    raw_supp = raw_vis.get("supplemental") if isinstance(raw_vis, dict) else None
+    raw_dp_trace = meta.get("decode_provenance")
+    had_hermes_trace = (
+        isinstance(hermes_meta, dict)
+        or any(
+            _is_hermes_ref(ev)
+            for ep in report.endpoints
+            for ev in (getattr(ep, "evidences", []) or [])
+        )
+        or any(
+            _is_hermes_ref(ref)
+            for lead in report.leads
+            for ref in (getattr(lead, "source_refs", []) or [])
+        )
+        or any(
+            isinstance(row, dict) and row.get("name") == "hermes"
+            for row in report.analyzer_status
+        )
+        or (
+            isinstance(raw_dp_trace, list)
+            and any(
+                isinstance(item, dict) and item.get("framework") == "hermes"
+                for item in raw_dp_trace
+            )
+        )
+        or (isinstance(raw_supp, dict) and "hermes" in raw_supp)
+    )
+    if had_hermes_trace and (
+        not isinstance(hermes_meta, dict)
+        or hermes_meta.get("status") != "failed"
+        or hermes_meta.get("reason") != "sample_sha256_mismatch"
+    ):
+        meta["hermes_analysis"] = _hermes_base_metadata(
+            status="failed",
+            reason="sample_sha256_mismatch",
+            coverage_gaps=["sample_sha256_mismatch"],
+        )
+
+    for row in report.analyzer_status:
+        if isinstance(row, dict) and row.get("name") == "hermes":
+            row["status"] = "error"
+            row["reason"] = "sample_sha256_mismatch"
+
+    _strip_evidence_source_and_reconcile(report, _is_hermes_ref, force_reconcile=True)
+
     raw_dp = meta.get("decode_provenance")
     if isinstance(raw_dp, list):
         kept_dp = [
@@ -1781,13 +1931,10 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
             meta.pop("decode_provenance", None)
 
     coverage = meta.get("visibility")
-    if isinstance(coverage, dict):
-        refreshed_vis = visibility.reassess_derived(coverage, meta)
-        if isinstance(meta.get("hermes_analysis"), dict):
-            refreshed_vis = visibility.with_hermes_coverage(
-                refreshed_vis, meta["hermes_analysis"]
-            )
-        meta["visibility"] = refreshed_vis
+    if isinstance(coverage, dict) and isinstance(meta.get("hermes_analysis"), dict):
+        meta["visibility"] = visibility.with_hermes_coverage(
+            coverage, meta["hermes_analysis"]
+        )
 
 
 def _assemble_report(state: _PipelineState) -> Report:

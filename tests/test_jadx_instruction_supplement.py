@@ -233,3 +233,35 @@ def test_supplement_has_separate_bounded_bytes_and_rejects_partial_body(
     assert sub["truncated_files"] == 1 and sub["bytes_total"] > sub["bytes_scanned"] == 100
     assert sub["status"] == "partial" and sub["unresolved_methods"] == 1
     assert _URL not in {item.value for item in result.endpoints}
+
+
+def test_extra_dex_preserves_verify_checksum_no_in_fallback_and_options_digest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    ctx = _ctx(tmp_path)
+    extra_dex = tmp_path / "dumped.dex"
+    extra_dex.write_bytes(b"dex\n037\0" + b"\x00" * 104)
+    ctx.extra_dex_paths = [str(extra_dex)]
+    calls: list[list[str]] = []
+
+    def producer(cmd: list[str], *, timeout: float, env=None, **limits: int) -> proctree.OwnedRun:
+        calls.append(cmd)
+        listing_mode = "--decompilation-mode" in cmd
+        out = Path(cmd[cmd.index("-d") + 1]) / "sources" / "demo"
+        out.mkdir(parents=True)
+        (out / "Vault.java").write_text(_LISTING if listing_mode else _PRIMARY, encoding="utf-8")
+        if listing_mode:
+            return _owned()
+        return _owned(1, stdout="ERROR - finished with errors, count: 1\n")
+
+    monkeypatch.setattr(jadx.proctree, "run_owned", producer)
+    result = jadx.JadxAnalyzer().analyze(ctx)
+    assert len(calls) == 2
+    assert "-Pdex-input.verify-checksum=no" in calls[0]
+    assert "-Pdex-input.verify-checksum=no" in calls[1]
+    assert calls[1][calls[1].index("--decompilation-mode") + 1] == "fallback"
+    receipt = result.meta["jadx_receipt"]
+    sub = receipt["supplement"]
+    assert sub["status"] == "ok"
+    assert sub["run"]["options_digest"] != receipt["options_digest"]
+    assert _URL in {item.value for item in result.endpoints}

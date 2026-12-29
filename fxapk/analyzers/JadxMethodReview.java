@@ -103,6 +103,7 @@ class JadxMethodReview {
         for (int n = 3; n < args.length; n++) inputs.add(new File(args[n]));
         JadxArgs options = new JadxArgs();
         if (derived) options.setUseDxInput(false);
+        if (!derived && inputs.size() > 1) options.getPluginOptions().put("dex-input.verify-checksum", "no");
         options.setInputFiles(inputs);
         options.setSkipResources(true);
         options.setShowInconsistentCode(false);

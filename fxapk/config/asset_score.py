@@ -21,7 +21,7 @@ from fxapk.core import infra
 from fxapk.core.models import EvidenceScope
 
 #: 静态引用来源（端点值硬编码在 APK 内）——见 analyzers/endpoints.py 的四路数据源。
-_STATIC_SOURCES = frozenset({"dex", "resource", "native", "manifest"})
+_STATIC_SOURCES = frozenset({"dex", "resource", "native", "manifest", "upload-config"})
 
 _W_STATIC = 30
 _W_RUNTIME = 20

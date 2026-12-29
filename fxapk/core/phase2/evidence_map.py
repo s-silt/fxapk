@@ -16,7 +16,7 @@ from fxapk.core.phase2.inventory import ReviewCandidate, _stable_parent_id
 from fxapk.core.phase2.triage import normalize_host
 
 _KINDS = {"DOMAIN": "domain", "IP": "ip", "URL": "url"}
-_STATIC_SOURCES = frozenset({"dex", "resource", "native", "manifest", "cert", "static-dex-xref"})
+_STATIC_SOURCES = frozenset({"dex", "resource", "native", "manifest", "cert", "static-dex-xref", "upload-config"})
 _SCOPES = frozenset({"case_evidence", "batch_reference", "legacy_unspecified", "parent"})
 
 

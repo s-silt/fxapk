@@ -19,6 +19,7 @@ import math
 import re
 from urllib.parse import urlsplit
 from collections import Counter
+from collections.abc import Iterable
 from fnmatch import fnmatch
 from typing import NamedTuple
 
@@ -620,6 +621,29 @@ def best_tier(a: str | None, b: str | None) -> str:
     ra = _TIER_RANK.get(a or "", 99)
     rb = _TIER_RANK.get(b or "", 99)
     return a if ra <= rb else b  # type: ignore[return-value]
+
+
+def recompute_endpoint_tier(evidences: Iterable[object], *, is_web: bool = False) -> str | None:
+    """Recompute the best trust tier from surviving endpoint evidences."""
+    best: str | None = None
+    for ev in evidences:
+        raw_src = ev.get("source") if isinstance(ev, dict) else getattr(ev, "source", None)
+        src = raw_src.strip().casefold() if isinstance(raw_src, str) else ""
+        if src.startswith("runtime"):
+            tier = TIER_APP
+        else:
+            raw_loc = ev.get("location") if isinstance(ev, dict) else getattr(ev, "location", None)
+            raw_snip = ev.get("snippet") if isinstance(ev, dict) else getattr(ev, "snippet", None)
+            loc = raw_loc if isinstance(raw_loc, str) else ""
+            snip_len = len(raw_snip) if isinstance(raw_snip, str) else 0
+            ctx_name = (
+                "web"
+                if is_web or src in ("web", "http", "browser", "external-web-observation")
+                else "apk"
+            )
+            tier = domain_source_tier(loc, snip_len, context=ctx_name)
+        best = best_tier(best, tier) if best else tier
+    return best
 
 
 def _normalize_domain(domain: str) -> str:
