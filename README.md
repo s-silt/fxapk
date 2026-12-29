@@ -20,6 +20,8 @@ fxapk digest out/app.json
 - **离线静态分析与摘要**：无需设备即可静态分析 Android、iOS 与 Windows 样本、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
 - **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
+**2.12 新增：**动态解析连接手机后默认打开只读 scrcpy 实时投屏（`--no-mirror` 关闭），`auto`、`capture`、`analyze --dynamic`、`batch`、`ui run-plan` 统一支持。详见[更新记录](CHANGELOG.md#2120)。
+
 **2.11 新增：**离线专项 `upload-config` 上传配置解析（`analyze` 默认自动核查 APK/IPA），JADX 失败方法的原始 DEX 控制流与派生方法体复核，iOS 初始化入口 ARM64 离线仿真实参核验，以及 Windows x64 修复版 Unicorn 登记；macOS 上该专项标为不支持。详见[更新记录](CHANGELOG.md#2110)。
 
 **2.10 新增：**源站核验错误页骨架印证与被动 TLS 证书模板家族反代聚簇（补齐 C3）、NRD 样本容器构建时间基准、Split（`.xapk`/`.apks`）多分包 Hermes 逐个扫描且特征候选并入类型研判、大体积 Go PE 识别与字符串扫描预算修正、单 APK 组件顺序确定性，以及发版基线对照工具 `tools/release_baseline_diff.py`；`meta.dex_decode_visibility` 不再包含 `deobf_elapsed_ms`。详见[更新记录](CHANGELOG.md#2100)。
