@@ -6,14 +6,25 @@ import re
 from pathlib import Path
 from typing import Any
 
-from fxapk.core.models import AnalysisConfig, Confidence, Evidence, Finding, Severity
+from fxapk.core import infra
+from fxapk.core.models import (
+    AnalysisConfig,
+    Confidence,
+    Endpoint,
+    Evidence,
+    Finding,
+    Severity,
+    endpoint_value_matches_kind,
+)
 from fxapk.core.sample_intake import detect_sample_kind
+from fxapk.core.textutil import host_is_private
 
 from . import inspect, _failure
 from .model import Row
 from .resources import interesting
 
 FINDING_ID = "UPLOAD_CONFIG_CANDIDATE"
+UPLOAD_CONFIG_EVIDENCE_SOURCE = "upload-config"
 
 
 def run(ctx: Any, config: AnalysisConfig, platform: str, expected: object) -> Row | None:
@@ -78,8 +89,94 @@ def run(ctx: Any, config: AnalysisConfig, platform: str, expected: object) -> Ro
     )
 
 
+def endpoints(data: Row) -> list[Endpoint]:
+    """Project verified upload-config targets into static Endpoints for enrichment and leads."""
+    if data.get("status") not in ("hit", "partial"):
+        return []
+    targets = data.get("targets")
+    if not isinstance(targets, list):
+        return []
+    sample_sha256 = data.get("sample_sha256")
+    sample_digest = sample_sha256 if isinstance(sample_sha256, str) else ""
+    emitted: list[Endpoint] = []
+    for index, row in enumerate(targets):
+        if not isinstance(row, dict):
+            continue
+        raw_url = row.get("url") if isinstance(row.get("url"), str) and row.get("url") else None
+        raw_ip = row.get("ip") if isinstance(row.get("ip"), str) and row.get("ip") else None
+        raw_host = raw_ip or (row.get("host") if isinstance(row.get("host"), str) else "")
+        if not raw_host:
+            continue
+        host_kind = "ip" if raw_ip else "domain"
+        host_val = raw_host if host_kind == "ip" else raw_host.lower()
+        if not endpoint_value_matches_kind(host_val, host_kind):
+            continue
+        is_priv = host_is_private(host_val)
+        raw_member = row.get("member")
+        member = raw_member if isinstance(raw_member, str) else ""
+        raw_role = row.get("role")
+        role = raw_role if isinstance(raw_role, str) and raw_role else "upload"
+        raw_origin = row.get("source")
+        origin = raw_origin if isinstance(raw_origin, str) and raw_origin else "config"
+        has_request_ref = bool(row.get("request_reference"))
+        url_redacted = row.get("redacted") is True
+        tier = infra.domain_source_tier(member, len(raw_url or host_val))
+        provenance: dict[str, Any] = {
+            "producer": "upload_config",
+            "upload_source": origin,
+            "role": role,
+        }
+        if origin == "initializer":
+            provenance["request_reference_resolved"] = has_request_ref
+        if url_redacted:
+            provenance["url_redacted"] = True
+        if sample_digest:
+            provenance["sample_sha256"] = sample_digest
+        member_sha256 = row.get("member_sha256")
+        if isinstance(member_sha256, str) and member_sha256:
+            provenance["member_sha256"] = member_sha256
+        locator: dict[str, Any] = {"json_pointer": f"/meta/upload_config/targets/{index}"}
+        if member:
+            locator["member"] = member
+        evidence = Evidence(
+            source=UPLOAD_CONFIG_EVIDENCE_SOURCE,
+            location=member or f"meta.upload_config.targets[{index}]",
+            snippet=f"upload_config({role}/{origin}): {raw_url or host_val}"[:200],
+            provenance=provenance,
+            locator=locator,
+            structure_status="parsed",
+            reference_status=(
+                "resolved"
+                if origin == "config" or (origin == "initializer" and has_request_ref)
+                else "referenced"
+            ),
+            reachability="unknown",
+        )
+        if raw_url and not url_redacted:
+            emitted.append(
+                Endpoint(
+                    value=raw_url,
+                    kind="url",
+                    is_cleartext=raw_url.startswith("http://"),
+                    is_private=is_priv,
+                    evidences=[evidence],
+                    enrichment={"tier": tier},
+                )
+            )
+        emitted.append(
+            Endpoint(
+                value=host_val,
+                kind=host_kind,
+                is_private=is_priv,
+                evidences=[evidence],
+                enrichment={"tier": tier},
+            )
+        )
+    return emitted
+
+
 def finding(data: Row) -> Finding | None:
-    """Keep candidate-only observations out of endpoint, attribution and provider queues."""
+    """Create a low-confidence candidate finding for wallet-related upload targets."""
     selected = [
         (i, q)
         for i, q in enumerate(data["targets"])

@@ -219,9 +219,10 @@ def verify_code(
         graph_budget = [dex_flow.MAX_TOTAL_UNITS]
         for member in members:
             data = member.data
-            if (
-                len(data) < 112 or dq._u32(data, 32) != len(data)
-                or dq._u32(data, 8) != zlib.adler32(data[12:])
+            if len(data) < 112 or dq._u32(data, 32) != len(data):
+                raise _Invalid("dex_integrity_failed")
+            if member.name and (
+                dq._u32(data, 8) != zlib.adler32(data[12:])
                 or data[12:32] != hashlib.sha1(data[32:], usedforsecurity=False).digest()
             ):
                 raise _Invalid("dex_integrity_failed")

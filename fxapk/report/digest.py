@@ -1256,9 +1256,17 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         return {"error": "report 非 dict", "leads": []}
     raw_meta = report.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-    from fxapk.core.upload_config.presentation import compact_upload, project_findings, project_upload
+    from fxapk.core.upload_config.presentation import (
+        compact_upload,
+        filter_serialized_upload_report,
+        project_findings,
+        project_upload,
+    )
 
     upload = project_upload(meta)
+    report = filter_serialized_upload_report(report, upload)
+    if isinstance(report.get("meta"), dict):
+        meta = report["meta"]
     if isinstance(report.get("findings"), list):
         report = {**report, "findings": project_findings(report["findings"], upload, serialized=True)}
     # digest intentionally consumes raw JSON for tolerance.  Project scope

@@ -7,6 +7,8 @@ Never render arbitrary saved URLs, claims, exception text or labels.
 from __future__ import annotations
 
 from collections import Counter
+from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 import re
 from typing import Any
@@ -610,3 +612,253 @@ def project_findings(items: list[Any], view: Row | None, *, serialized: bool) ->
                     result.append(canonical)
             replaced = True
     return result
+
+
+def _is_upload_config_ref(ref: object) -> bool:
+    from .integration import UPLOAD_CONFIG_EVIDENCE_SOURCE
+
+    src = ref.get("source") if isinstance(ref, dict) else getattr(ref, "source", None)
+    return isinstance(src, str) and src.strip().casefold() == UPLOAD_CONFIG_EVIDENCE_SOURCE
+
+
+def _bound_upload_values(view: Row | None) -> tuple[set[str], set[str]] | None:
+    if not isinstance(view, dict) or view.get("status") not in ("hit", "partial"):
+        return None
+    raw_targets = view.get("targets")
+    if not isinstance(raw_targets, list):
+        return None
+    hosts: set[str] = set()
+    urls: set[str] = set()
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        raw_ip = item.get("ip")
+        raw_host = item.get("host")
+        if isinstance(raw_ip, str) and raw_ip:
+            hosts.add(raw_ip)
+        elif isinstance(raw_host, str) and raw_host:
+            hosts.add(raw_host.lower())
+        raw_url = item.get("url")
+        if isinstance(raw_url, str) and raw_url and item.get("redacted") is not True:
+            urls.add(raw_url)
+    return hosts, urls
+
+
+def _upload_value_bound(kind: str, value: str, bound: tuple[set[str], set[str]] | None) -> bool:
+    if bound is None:
+        return False
+    from fxapk.core import infra
+
+    hosts, urls = bound
+    norm_kind = kind.strip().lower()
+    if norm_kind == "url":
+        return value in urls
+    if norm_kind == "domain":
+        return value.strip().lower() in hosts
+    if norm_kind == "ip":
+        return value.strip() in hosts or infra.match_key("ip", value) in hosts
+    return False
+
+
+def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) -> dict[str, Any]:
+    """Copy-on-write strip unbound upload-config evidences from a serialized report."""
+    from fxapk.core import infra
+
+    bound = _bound_upload_values(view)
+    raw_meta = report.get("meta")
+    is_web = isinstance(raw_meta, dict) and raw_meta.get("platform") == "web"
+    changed = False
+    dropped_endpoints: set[tuple[str, str]] = set()
+    surviving_endpoint_keys: set[tuple[str, str]] = set()
+
+    raw_endpoints = report.get("endpoints")
+    new_endpoints: list[Any] | None = None
+    if isinstance(raw_endpoints, list):
+        filtered_eps: list[Any] = []
+        for ep in raw_endpoints:
+            if not isinstance(ep, dict):
+                filtered_eps.append(ep)
+                continue
+            kind = str(ep.get("kind") or "").strip().lower()
+            value = str(ep.get("value") or "")
+            evidences = ep.get("evidences")
+            if (
+                isinstance(evidences, list)
+                and any(_is_upload_config_ref(ev) for ev in evidences)
+                and not _upload_value_bound(kind, value, bound)
+            ):
+                changed = True
+                kept = [ev for ev in evidences if not _is_upload_config_ref(ev)]
+                if not kept:
+                    dropped_endpoints.add((kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value))
+                    continue
+                ep_copy = dict(ep)
+                ep_copy["evidences"] = kept
+                enrichment = ep.get("enrichment")
+                if isinstance(enrichment, dict) and "tier" in enrichment:
+                    restored = infra.recompute_endpoint_tier(kept, is_web=is_web)
+                    if restored is not None:
+                        ep_copy["enrichment"] = {**enrichment, "tier": restored}
+                filtered_eps.append(ep_copy)
+                surviving_endpoint_keys.add(
+                    (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
+                )
+            else:
+                filtered_eps.append(ep)
+                surviving_endpoint_keys.add(
+                    (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
+                )
+        if changed:
+            new_endpoints = filtered_eps
+
+    raw_leads = report.get("leads")
+    new_leads: list[Any] | None = None
+    leads_changed = False
+    if isinstance(raw_leads, list):
+        filtered_leads: list[Any] = []
+        for lead in raw_leads:
+            if not isinstance(lead, dict):
+                filtered_leads.append(lead)
+                continue
+            category = str(lead.get("category") or "").strip().lower()
+            value = str(lead.get("value") or "")
+            refs = lead.get("source_refs")
+            if (
+                isinstance(refs, list)
+                and any(_is_upload_config_ref(ref) for ref in refs)
+                and not _upload_value_bound(category, value, bound)
+            ):
+                leads_changed = True
+                kept_refs = [ref for ref in refs if not _is_upload_config_ref(ref)]
+                if not kept_refs:
+                    continue
+                filtered_leads.append({**lead, "source_refs": kept_refs})
+                continue
+            if (
+                category in ("domain", "ip")
+                and (not isinstance(refs, list) or not refs)
+                and (category, infra.match_key(category, value)) in dropped_endpoints
+                and (category, infra.match_key(category, value)) not in surviving_endpoint_keys
+            ):
+                leads_changed = True
+                continue
+            filtered_leads.append(lead)
+        if leads_changed:
+            new_leads = filtered_leads
+
+    new_meta: dict[str, Any] | None = None
+    if dropped_endpoints and isinstance(raw_meta, dict):
+        net_att = raw_meta.get("network_attribution")
+        if isinstance(net_att, dict) and isinstance(net_att.get("endpoints"), list):
+            kept_att_eps = [
+                row
+                for row in net_att["endpoints"]
+                if not (
+                    isinstance(row, dict)
+                    and (
+                        str(row.get("kind") or "").strip().lower(),
+                        infra.match_key(
+                            str(row.get("kind") or "").strip().lower(),
+                            str(row.get("endpoint") or ""),
+                        ),
+                    )
+                    in dropped_endpoints
+                    and (
+                        str(row.get("kind") or "").strip().lower(),
+                        infra.match_key(
+                            str(row.get("kind") or "").strip().lower(),
+                            str(row.get("endpoint") or ""),
+                        ),
+                    )
+                    not in surviving_endpoint_keys
+                )
+            ]
+            if len(kept_att_eps) != len(net_att["endpoints"]):
+                new_meta = {**raw_meta, "network_attribution": {**net_att, "endpoints": kept_att_eps}}
+
+    if not changed and not leads_changed and new_meta is None:
+        return report
+    updated = dict(report)
+    if new_endpoints is not None:
+        updated["endpoints"] = new_endpoints
+    if new_leads is not None:
+        updated["leads"] = new_leads
+    if new_meta is not None:
+        updated["meta"] = new_meta
+    return updated
+
+
+def filter_upload_report(report: Any, view: Row | None) -> Any:
+    """Copy-on-write strip unbound upload-config evidences from a Report instance."""
+    from fxapk.core import infra
+
+    bound = _bound_upload_values(view)
+    raw_meta = getattr(report, "meta", None)
+    is_web = isinstance(raw_meta, dict) and raw_meta.get("platform") == "web"
+    leads_copy = deepcopy(report.leads)
+    endpoints_copy: list[Any] | None = None
+    dropped_endpoints: set[tuple[str, str]] = set()
+    surviving_endpoint_keys: set[tuple[str, str]] = set()
+
+    any_ep_changed = False
+    candidate_endpoints: list[Any] = []
+    for ep in report.endpoints:
+        kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
+        value = ep.value if isinstance(ep.value, str) else ""
+        key = (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
+        evidences = list(getattr(ep, "evidences", []) or [])
+        if any(_is_upload_config_ref(ev) for ev in evidences) and not _upload_value_bound(
+            kind, value, bound
+        ):
+            any_ep_changed = True
+            kept = [ev for ev in evidences if not _is_upload_config_ref(ev)]
+            if not kept:
+                dropped_endpoints.add(key)
+                continue
+            ep_copy = deepcopy(ep)
+            ep_copy.evidences = deepcopy(kept)
+            if isinstance(ep_copy.enrichment, dict) and "tier" in ep_copy.enrichment:
+                restored = infra.recompute_endpoint_tier(kept, is_web=is_web)
+                if restored is not None:
+                    ep_copy.enrichment["tier"] = restored
+            candidate_endpoints.append(ep_copy)
+            surviving_endpoint_keys.add(key)
+        else:
+            candidate_endpoints.append(ep)
+            surviving_endpoint_keys.add(key)
+    if any_ep_changed:
+        endpoints_copy = candidate_endpoints
+
+    filtered_leads: list[Any] = []
+    for lead in leads_copy:
+        raw_cat = getattr(lead, "raw_category", None)
+        cat_obj = getattr(lead, "category", None)
+        cat_val = getattr(cat_obj, "value", None)
+        cat_str = (
+            raw_cat
+            if isinstance(raw_cat, str) and raw_cat
+            else (str(cat_val) if cat_val is not None else str(cat_obj or ""))
+        ).strip().lower()
+        value = lead.value if isinstance(lead.value, str) else ""
+        refs = list(getattr(lead, "source_refs", []) or [])
+        if any(_is_upload_config_ref(ref) for ref in refs) and not _upload_value_bound(
+            cat_str, value, bound
+        ):
+            kept_refs = [ref for ref in refs if not _is_upload_config_ref(ref)]
+            if not kept_refs:
+                continue
+            lead.source_refs = kept_refs
+            filtered_leads.append(lead)
+            continue
+        if (
+            cat_str in ("domain", "ip")
+            and not refs
+            and (cat_str, infra.match_key(cat_str, value)) in dropped_endpoints
+            and (cat_str, infra.match_key(cat_str, value)) not in surviving_endpoint_keys
+        ):
+            continue
+        filtered_leads.append(lead)
+
+    if endpoints_copy is not None:
+        return replace(report, leads=filtered_leads, endpoints=endpoints_copy)
+    return replace(report, leads=filtered_leads)

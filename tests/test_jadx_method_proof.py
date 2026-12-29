@@ -262,3 +262,246 @@ def test_two_distinct_methods_sharing_code_cannot_be_reported_twice(tmp_path: Pa
     review = proof.verify_code(apk, [], digest, targets, emit=emitted.__setitem__)
     assert "dex_code_overlap" in review["reason_codes"]
     assert review["status"] == "partial" and not emitted and not review["records"]
+
+
+def _single_method_dex(
+    owner_desc: bytes,
+    method_name: bytes,
+    param_desc: bytes,
+    ret_desc: bytes,
+    shorty: bytes,
+    *,
+    zero_checksum: bool = False,
+) -> bytes:
+    words = (0x1012, 0x000F)
+    type_list = [owner_desc, param_desc]
+    if ret_desc not in type_list:
+        type_list.append(ret_desc)
+    ret_idx = type_list.index(ret_desc)
+    strings = [*type_list, method_name, shorty]
+    method_str_idx = len(type_list)
+    shorty_str_idx = method_str_idx + 1
+    code_off = 256
+    data = bytearray(code_off + 16 + len(words) * 2)
+    data[:8] = b"dex\n037\0"
+    struct.pack_into("<II", data, 36, 112, 0x12345678)
+    str_ids_off = 112
+    type_ids_off = str_ids_off + 4 * len(strings)
+    proto_ids_off = type_ids_off + 4 * len(type_list)
+    method_ids_off = proto_ids_off + 12
+    class_defs_off = method_ids_off + 8
+    params_off = class_defs_off + 32
+    class_data_off = params_off + 8
+    struct.pack_into(
+        "<IIIIII", data, 56,
+        len(strings), str_ids_off, len(type_list), type_ids_off, 1, proto_ids_off,
+    )
+    struct.pack_into("<IIII", data, 88, 1, method_ids_off, 1, class_defs_off)
+    for i in range(len(type_list)):
+        struct.pack_into("<I", data, type_ids_off + 4 * i, i)
+    struct.pack_into("<III", data, proto_ids_off, shorty_str_idx, ret_idx, params_off)
+    struct.pack_into("<HHI", data, method_ids_off, 0, 0, method_str_idx)
+    struct.pack_into("<8I", data, class_defs_off, 0, 1, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, class_data_off, 0)
+    struct.pack_into("<IH", data, params_off, 1, 1)
+    data[class_data_off : class_data_off + 6] = bytes([0, 0, 0, 1, 0, 1])
+    data[class_data_off + 6 : class_data_off + 8] = bytes([(code_off & 0x7F) | 0x80, code_off >> 7])
+    struct.pack_into("<HHHHII", data, code_off, 3, 2, 0, 0, 0, len(words))
+    struct.pack_into(f"<{len(words)}H", data, code_off + 16, *words)
+    for i, item in enumerate(strings):
+        struct.pack_into("<I", data, str_ids_off + 4 * i, len(data))
+        data.extend(bytes([len(item)]) + item + b"\0")
+    struct.pack_into("<I", data, 32, len(data))
+    struct.pack_into("<II", data, 104, len(data) - params_off, params_off)
+    if not zero_checksum:
+        data[12:32] = hashlib.sha1(data[32:], usedforsecurity=False).digest()
+        struct.pack_into("<I", data, 8, zlib.adler32(data[12:]))
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("rel", "primary", "dex_args", "expected_sig"),
+    [
+        (
+            "sources/demo/Vault.java",
+            """package demo;
+public class Vault {
+    public String read(int r1) {
+        throw new UnsupportedOperationException("Method not decompiled: demo.Vault.read(int):java.lang.String");
+    }
+}
+""",
+            (b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI"),
+            "Ldemo/Vault;->read(I)Ljava/lang/String;",
+        ),
+        (
+            "sources/demo/Outer.java",
+            """package demo;
+public class Outer {
+    public static class Inner {
+        public int work(int r1) {
+            throw new UnsupportedOperationException("Method not decompiled: demo.Outer.Inner.work(int):int");
+        }
+    }
+}
+""",
+            (b"Ldemo/Outer$Inner;", b"work", b"I", b"I", b"II"),
+            "Ldemo/Outer$Inner;->work(I)I",
+        ),
+        (
+            "sources/demo/C0001a.java",
+            """package demo;
+/* JADX INFO: renamed from: demo.a */
+public class C0001a {
+    public int go(int r1) {
+        throw new UnsupportedOperationException("Method not decompiled: demo.C0001a.go(int):int");
+    }
+}
+""",
+            (b"Ldemo/a;", b"go", b"I", b"I", b"II"),
+            "Ldemo/a;->go(I)I",
+        ),
+    ],
+    ids=["top-level", "nested-class", "renamed-top-level"],
+)
+def test_ordinary_top_level_nested_and_renamed_classes_reach_dex_proof_and_cfg(
+    tmp_path: Path, rel: str, primary: str, dex_args: tuple[bytes, ...], expected_sig: str,
+) -> None:
+    apk, digest = _apk(tmp_path, _single_method_dex(*dex_args))
+    gaps = jadx._JavaGaps()
+    gaps.collect(primary, rel)
+    listing = tmp_path / "listing"
+    empty_file = listing / rel
+    empty_file.parent.mkdir(parents=True)
+    empty_file.write_text("package demo;\npublic class Empty {}\n", encoding="utf-8")
+    stats: dict = Counter()
+    unresolved = jadx._scan_instruction_targets(listing, gaps, lambda text, path: 0, stats)
+    emitted: dict[int, str] = {}
+    jadx._verify_unresolved_dex(apk, [], digest, gaps, unresolved, stats, emit=emitted.__setitem__)
+    assert emitted == {0: expected_sig}
+    assert stats["dex_review"]["status"] == "ok"
+    assert stats["dex_matched_methods"] == 1
+    assert stats["remaining_unverified_methods"] == 0
+    (record,) = stats["dex_review"]["records"]
+    assert record["control_flow"]["status"] == "ok"
+
+
+def test_unannotated_anonymous_class_cannot_impersonate_enclosing_method(tmp_path: Path) -> None:
+    dex = _single_method_dex(b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI")
+    apk, digest = _apk(tmp_path, dex)
+    for idx, opener in enumerate(
+        (
+            "new Runnable() {",
+            "new Runnable() { // from class: demo.Other$1",
+        )
+    ):
+        forged = f"""package demo;
+public class Vault {{
+    public void start() {{
+        {opener}
+            public String read(int r1) {{
+                throw new UnsupportedOperationException("Method not decompiled: demo.Vault.read(int):java.lang.String");
+            }}
+        }};
+    }}
+}}
+"""
+        rel = "sources/demo/Vault.java"
+        gaps = jadx._JavaGaps()
+        gaps.collect(forged, rel)
+        listing = tmp_path / f"listing_{idx}"
+        (listing / rel).parent.mkdir(parents=True)
+        (listing / rel).write_text("package demo;\npublic class Vault {}\n", encoding="utf-8")
+        stats: dict = Counter()
+        unresolved = jadx._scan_instruction_targets(listing, gaps, lambda text, path: 0, stats)
+        emitted: dict[int, str] = {}
+        jadx._verify_unresolved_dex(apk, [], digest, gaps, unresolved, stats, emit=emitted.__setitem__)
+        assert emitted == {}
+        assert stats["dex_review"]["records"] == []
+        assert stats["remaining_unverified_methods"] == 1
+
+
+def test_nested_class_parameter_maps_to_dollar_dex_descriptor_and_rejects_decoy_or_collision(
+    tmp_path: Path,
+) -> None:
+    primary = """package demo;
+public class Outer {
+    public static class Options {
+    }
+    public static class Inner {
+        public int work(Options opt) {
+            throw new UnsupportedOperationException("Method not decompiled: demo.Outer.Inner.work(demo.Outer.Options):int");
+        }
+    }
+}
+"""
+    rel = "sources/demo/Outer.java"
+    real_dex = _single_method_dex(b"Ldemo/Outer$Inner;", b"work", b"Ldemo/Outer$Options;", b"I", b"IL")
+    decoy_dex = _single_method_dex(b"Ldemo/Outer$Inner;", b"work", b"Ldemo/Outer/Options;", b"I", b"IL")
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_apk, real_digest = _apk(real_dir, real_dex)
+    gaps = jadx._JavaGaps()
+    gaps.collect(primary, rel)
+    listing = real_dir / "listing"
+    (listing / rel).parent.mkdir(parents=True)
+    (listing / rel).write_text("package demo;\npublic class Outer {}\n", encoding="utf-8")
+    stats: dict = Counter()
+    unresolved = jadx._scan_instruction_targets(listing, gaps, lambda text, path: 0, stats)
+    emitted: dict[int, str] = {}
+    jadx._verify_unresolved_dex(real_apk, [], real_digest, gaps, unresolved, stats, emit=emitted.__setitem__)
+    assert emitted == {0: "Ldemo/Outer$Inner;->work(Ldemo/Outer$Options;)I"}
+    assert stats["dex_matched_methods"] == 1 and stats["remaining_unverified_methods"] == 0
+
+    decoy_dir = tmp_path / "decoy"
+    decoy_dir.mkdir()
+    decoy_apk, decoy_digest = _apk(decoy_dir, decoy_dex)
+    decoy_stats: dict = Counter()
+    decoy_emitted: dict[int, str] = {}
+    jadx._verify_unresolved_dex(
+        decoy_apk, [], decoy_digest, gaps, unresolved, decoy_stats, emit=decoy_emitted.__setitem__,
+    )
+    assert decoy_emitted == {}
+    assert decoy_stats["dex_review"]["records"] == []
+
+    conflict_gaps = jadx._JavaGaps()
+    conflict_gaps.collect("package demo.Outer;\npublic class Options {}\n", "sources/demo/Outer/Options.java")
+    conflict_gaps.collect(primary, rel)
+    conflict_stats: dict = Counter()
+    conflict_unresolved = jadx._scan_instruction_targets(listing, conflict_gaps, lambda text, path: 0, conflict_stats)
+    conflict_emitted: dict[int, str] = {}
+    jadx._verify_unresolved_dex(
+        real_apk, [], real_digest, conflict_gaps, conflict_unresolved, conflict_stats,
+        emit=conflict_emitted.__setitem__,
+    )
+    assert conflict_emitted == {}
+    assert conflict_stats["dex_review"]["records"] == []
+    assert conflict_stats["remaining_unverified_methods"] == 1
+
+
+def test_extra_dumped_dex_with_stale_checksum_verified_while_apk_dex_remains_strict(
+    tmp_path: Path,
+) -> None:
+    apk_dex = _single_method_dex(b"Ldemo/Shell;", b"noop", b"I", b"I", b"II")
+    extra_dex = _single_method_dex(
+        b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI", zero_checksum=True,
+    )
+    apk, _ = _apk(tmp_path, apk_dex)
+    extra = tmp_path / "dumped.dex"
+    extra.write_bytes(extra_dex)
+    combined = jadx._staged_identity(apk, [str(extra)])
+    key = ("demo.Vault", "read", ("int",), "java.lang.String")
+    emitted: dict[int, str] = {}
+    review = proof.verify_code(apk, [str(extra)], combined, {0: key}, emit=emitted.__setitem__)
+    assert review["status"] == "ok"
+    assert emitted == {0: "Ldemo/Vault;->read(I)Ljava/lang/String;"}
+    (record,) = review["records"]
+    assert record["dex_ordinal"] == 1
+    assert record["control_flow"]["status"] == "ok"
+
+    strict_dir = tmp_path / "strict"
+    strict_dir.mkdir()
+    bad_apk, bad_digest = _apk(strict_dir, extra_dex)
+    strict_review = proof.verify_code(bad_apk, [], bad_digest, {0: key})
+    assert strict_review["status"] == "failed"
+    assert strict_review["reason_codes"] == ["dex_integrity_failed"]

@@ -13,7 +13,7 @@ fxapk upload-config sample.ipa --peer other.ipa --output ios.json
 fxapk upload-config sample.apk --trace observation --vdex snapshot.vdex --output checked.json
 ```
 
-需在原分析报告中展示时使用以下命令。普通分析默认对已绑定原件、含可检查资源或原生库的单个 APK / IPA 自动运行。`--upload-config` 显式核查并允许提供对照包、观察记录，`--no-upload-config` 关闭此阶段。可在报告 JSON 的 `meta.upload_config`、HTML 的“上传地址配置核查”以及紧凑摘要的 `upload_config` 中查看。常规分析自身的联网开关仍由 `--offline` 控制。专项结果不会自动进入联网富化或归属判定。示例保留默认配套输出。遇到仅大小写不同的草稿文件名，程序追加序号并分别写入索引。若明确只要主报告，可另加 `--no-companion`。需要摘要时，可对生成的主报告执行 `fxapk digest`。
+需在原分析报告中展示时使用以下命令。普通分析默认对已绑定原件、含可检查资源或原生库的单个 APK / IPA 自动运行。`--upload-config` 显式核查并允许提供对照包、观察记录，`--no-upload-config` 关闭此阶段。可在报告 JSON 的 `meta.upload_config`、HTML 的“上传地址配置核查”以及紧凑摘要的 `upload_config` 中查看。常规分析自身的联网开关仍由 `--offline` 控制。核查命中的候选地址会作为静态端点（`source="upload-config"`）并入常规端点去重、被动联网富化、五层归属与线索链；它们仍属静态候选，不视作运行时实连或闭环直接接触证据。示例保留默认配套输出。遇到仅大小写不同的草稿文件名，程序追加序号并分别写入索引。若明确只要主报告，可另加 `--no-companion`。需要摘要时，可对生成的主报告执行 `fxapk digest`。
 
 ```console
 fxapk analyze sample.apk --offline --out report-auto
@@ -39,7 +39,7 @@ receipt = report.meta.get("upload_config")
 
 程序接口的 `upload_config` 为 `None` 时自动选择，为 `True` 时明确启用，为 `False` 时关闭。附件参数 `upload_peer`、`upload_trace`、`upload_vdex` 使用本地路径字符串，交给主进程核查。解析器不能从样本注入附件路径。
 
-发现钱包相关线索时，技术发现中增加一条低置信度的 `UPLOAD_CONFIG_CANDIDATE`，按索引指向具体证据。记录检查范围、未完成原因和超大资源数。配置或原生库覆盖不足会反馈到相关可见性和分析状态。错配日志不会提高静态证据等级。原件变更时撤回相关结果。摘要和 HTML 重读报告时先核对平台、样本指纹及记录内部一致性，校验失败时隐藏地址和事件。
+发现钱包相关线索时，技术发现中增加一条低置信度的 `UPLOAD_CONFIG_CANDIDATE`，按索引指向具体证据；同时所有命中的候选地址会进入 `endpoints`、`leads` 及常规被动富化与归属流程。记录检查范围、未完成原因和超大资源数。配置或原生库覆盖不足会反馈到相关可见性和分析状态。错配日志不会提高静态证据等级。原件变更时一并撤回相关结果、由专项产出的端点与线索。摘要和 HTML 重读报告时先核对平台、样本指纹及记录内部一致性，校验失败时隐藏地址和事件。
 
 ## 如何读结果
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 import importlib.resources
 import ipaddress
 from copy import deepcopy
-from dataclasses import replace
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -621,9 +620,16 @@ def _render_template(template: Any, report: Report) -> str:
     )
     from fxapk.core.leads import quarantine_reference_only_leads
     from fxapk.core.report_io import _evidence_from_dict
+    from fxapk.core.upload_config.presentation import (
+        filter_upload_report,
+        project_findings,
+        project_upload,
+    )
     from fxapk.report import json as report_json
 
-    report = replace(report, leads=deepcopy(report.leads))
+    meta_map: dict[str, Any] = dict(report.meta) if isinstance(report.meta, dict) else {}
+    upload_view = project_upload(meta_map)
+    report = filter_upload_report(report, upload_view)
     quarantine_reference_only_leads(report.leads, report.endpoints)
     raw_endpoint_refs: dict[tuple[str, str], list[Any]] = {}
     for ep in report.endpoints:
@@ -725,10 +731,7 @@ def _render_template(template: Any, report: Report) -> str:
     network_leads = network_leads_by_advice(report.leads)
     from fxapk.core.dex_query import project_dex_handoff, project_dex_query
     from fxapk.core.runtime_diagnostics import project_runtime_diagnostics
-    from fxapk.core.upload_config.presentation import project_findings, project_upload
 
-    meta_map: dict[str, Any] = dict(report.meta) if isinstance(report.meta, dict) else {}
-    upload_view = project_upload(meta_map)
     findings = project_findings(report.findings or [], upload_view, serialized=False)
     closure_status = None
     if "closure" in meta_map:

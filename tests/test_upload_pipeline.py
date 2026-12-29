@@ -65,11 +65,17 @@ def test_default_pipeline_shared_result(snapshot):
         == 1
     )
     assert [f.id for f in report.findings].count("UPLOAD_CONFIG_CANDIDATE") == 1
-    assert not report.endpoints and not report.leads
+    assert {(ep.kind, ep.value) for ep in report.endpoints} == {
+        ("url", "https://192.0.2.33/route"),
+        ("ip", "192.0.2.33"),
+    }
+    assert all(ev.source == "upload-config" for ep in report.endpoints for ev in ep.evidences)
+    assert [(lead.category.value, lead.value) for lead in report.leads] == [("IP", "192.0.2.33")]
     assert build_digest({"meta": report.meta})["upload_config"]["candidate_ips"] == ["192.0.2.33"]
     pipeline.invalidate_upload_config(report)
     assert stage["coverage_status"] == "failed"
     assert not report.meta["upload_config"]["targets"] and report.analysis_status != "complete"
+    assert not report.endpoints and not report.leads
     assert not any(f.id == "UPLOAD_CONFIG_CANDIDATE" for f in report.findings)
     assert not build_digest({"meta": report.meta})["upload_config"].get("candidate_ips")
 
@@ -293,3 +299,393 @@ def test_analyze_auto_and_off(snapshot, monkeypatch, tmp_path):
             mode == "auto"
         )
     assert calls == [snapshot.sample_sha256]
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_upload_config_targets_enter_passive_enrichment_and_invalidation_keeps_other_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core.models import AnalyzerResult, Endpoint, EnrichmentResult, Evidence
+    from fxapk.core.registry import BaseEnricher
+
+    apk_path = tmp_path / "enrich_targets.apk"
+    entries = {
+        "AndroidManifest.xml": b"<manifest/>",
+        "assets/profile": json.dumps({
+            "uploadMnemonicUrl": "https://upload-target.example.com/collect",
+            "submitPrivateKeyUrl": "https://second-upload.example.com/upload",
+            "reportLocalUrl": "https://192.168.1.9/skip",
+        }).encode("utf-8"),
+    }
+    with zipfile.ZipFile(apk_path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    ctx = _Snapshot(apk_path=str(apk_path), files=entries)
+    ctx.sample_sha256 = sha(apk_path.read_bytes())
+
+    seen_enriched: list[tuple[str, str]] = []
+
+    class _FakePassiveEnricher(BaseEnricher):
+        name = "synthetic_passive"
+        applies_to = ("domain", "ip")
+        phase = "attribution"
+        active = False
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            seen_enriched.append((endpoint.kind, endpoint.value))
+            return EnrichmentResult(provider=self.name, ok=True, data={"observed": True})
+
+    class _FakeStaticAnalyzer:
+        name = "synthetic_static"
+
+        def analyze(self, _ctx: object) -> AnalyzerResult:
+            return AnalyzerResult(
+                analyzer=self.name,
+                endpoints=[
+                    Endpoint(
+                        value="upload-target.example.com",
+                        kind="domain",
+                        evidences=[Evidence(source="resource", location="assets/other.json", snippet="independent")],
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [_FakeStaticAnalyzer()])
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_FakePassiveEnricher()])
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    report = pipeline.run(ctx, AnalysisConfig(online=True))
+    assert ("domain", "upload-target.example.com") in seen_enriched
+    assert ("domain", "second-upload.example.com") in seen_enriched
+    assert ("ip", "192.168.1.9") not in seen_enriched
+
+    by_lead = {(lead.category.value, lead.value): lead for lead in report.leads}
+    assert ("DOMAIN", "upload-target.example.com") in by_lead
+    assert ("DOMAIN", "second-upload.example.com") in by_lead
+    assert by_lead[("DOMAIN", "second-upload.example.com")].advice == "建议调证"
+    assert by_lead[("DOMAIN", "second-upload.example.com")].is_runtime_contact is False
+    assert by_lead[("DOMAIN", "second-upload.example.com")].is_runtime_seen is False
+
+    pipeline.invalidate_upload_config(report)
+    remaining_eps = {(ep.kind, ep.value): ep for ep in report.endpoints}
+    assert ("domain", "second-upload.example.com") not in remaining_eps
+    assert ("url", "https://second-upload.example.com/upload") not in remaining_eps
+    assert ("ip", "192.168.1.9") not in remaining_eps
+    assert ("domain", "upload-target.example.com") in remaining_eps
+    assert [ev.source for ev in remaining_eps[("domain", "upload-target.example.com")].evidences] == ["resource"]
+    assert {(lead.category.value, lead.value) for lead in report.leads} == {("DOMAIN", "upload-target.example.com")}
+
+
+def test_upload_config_initializer_target_enters_enrichment(
+    snapshot: _Snapshot, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core.models import Endpoint, EnrichmentResult
+    from fxapk.core.registry import BaseEnricher
+
+    seen_enriched: list[tuple[str, str]] = []
+
+    class _FakePassiveEnricher(BaseEnricher):
+        name = "synthetic_passive"
+        applies_to = ("domain", "ip")
+        phase = "attribution"
+        active = False
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            seen_enriched.append((endpoint.kind, endpoint.value))
+            return EnrichmentResult(provider=self.name, ok=True, data={"observed": True})
+
+    def _fake_inspect(*_args: object, **_kwargs: object) -> dict:
+        return {
+            "schema": "upload-config/1",
+            "status": "hit",
+            "platform": "ios",
+            "sample_sha256": snapshot.sample_sha256,
+            "network_access": False,
+            "gaps": [],
+            "libraries": [],
+            "dex": [],
+            "unique_ips": [],
+            "targets": [
+                {
+                    "host": "ios-init.example.com",
+                    "ip": None,
+                    "port": 443,
+                    "explicit_port": False,
+                    "scheme": "https",
+                    "path": "/push",
+                    "url": "https://ios-init.example.com/push",
+                    "redacted": False,
+                    "role": "mnemonic",
+                    "source": "initializer",
+                    "member": "Payload/App.app/Frameworks/Upload.dylib",
+                    "member_sha256": "a" * 64,
+                    "runtime_observed": False,
+                    "reachability": "unknown",
+                    "body_verified": False,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(integration, "inspect", _fake_inspect)
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_FakePassiveEnricher()])
+    report = pipeline.run(snapshot, AnalysisConfig(online=True))
+    assert seen_enriched == [("domain", "ios-init.example.com")]
+    ep = next(ep for ep in report.endpoints if ep.kind == "domain" and ep.value == "ios-init.example.com")
+    assert ep.evidences[0].reference_status == "referenced"
+    assert ep.evidences[0].provenance["request_reference_resolved"] is False
+    assert any(
+        lead.category.value == "DOMAIN" and lead.value == "ios-init.example.com" and lead.advice == "建议调证"
+        for lead in report.leads
+    )
+
+
+def test_upload_config_redacted_url_emits_host_only_and_static_consumers_recognize_source() -> None:
+    from fxapk.config.asset_score import score_asset
+    from fxapk.core.integrity import evidence_id
+    from fxapk.core.phase2.evidence_map import PackageEvidenceIndex
+    from fxapk.core.phase2.inventory import ReviewCandidate, _stable_parent_id, candidate_id
+    from fxapk.report import json as report_json
+
+    review = {
+        "schema": "upload-config/1",
+        "status": "hit",
+        "platform": "android",
+        "sample_sha256": "a" * 64,
+        "targets": [
+            {
+                "host": "redacted-upload.example.com",
+                "ip": None,
+                "port": 443,
+                "explicit_port": False,
+                "scheme": "https",
+                "path": "/submit",
+                "url": "https://redacted-upload.example.com/submit",
+                "redacted": True,
+                "role": "mnemonic",
+                "source": "config",
+                "member": "assets/profile.json",
+                "member_sha256": "b" * 64,
+                "runtime_observed": False,
+                "reachability": "unknown",
+                "body_verified": False,
+            },
+            {
+                "host": "linked-init.example.com",
+                "ip": None,
+                "port": 443,
+                "explicit_port": False,
+                "scheme": "https",
+                "path": "/push",
+                "url": "https://linked-init.example.com/push",
+                "redacted": False,
+                "role": "mnemonic",
+                "source": "initializer",
+                "member": "Payload/App.app/Frameworks/Upload.dylib",
+                "member_sha256": "c" * 64,
+                "request_reference": {"load": "0x100", "call": "0x104", "callee": "0x200"},
+                "runtime_observed": False,
+                "reachability": "unknown",
+                "body_verified": False,
+            },
+        ],
+    }
+    eps = integration.endpoints(review)
+    keys = {(ep.kind, ep.value) for ep in eps}
+    assert ("domain", "redacted-upload.example.com") in keys
+    assert ("url", "https://redacted-upload.example.com/submit") not in keys
+    assert ("domain", "linked-init.example.com") in keys
+    assert ("url", "https://linked-init.example.com/push") in keys
+
+    redacted_ep = next(ep for ep in eps if ep.kind == "domain" and ep.value == "redacted-upload.example.com")
+    assert redacted_ep.evidences[0].provenance["url_redacted"] is True
+    assert redacted_ep.evidences[0].reference_status == "resolved"
+    linked_ep = next(ep for ep in eps if ep.kind == "domain" and ep.value == "linked-init.example.com")
+    assert linked_ep.evidences[0].reference_status == "resolved"
+    assert linked_ep.evidences[0].provenance["request_reference_resolved"] is True
+
+    scored = score_asset(redacted_ep)
+    assert scored.score == 40
+    assert "apk-code-ref+30" in scored.reasons
+
+    serialized_ep = report_json._to_jsonable(redacted_ep)
+    ev0 = serialized_ep["evidences"][0]
+    eid = ev0.get("evidence_id") or evidence_id(ev0["source"], ev0["location"])
+    ev0["evidence_id"] = eid
+    identity = _stable_parent_id("endpoints", serialized_ep)
+    assert identity is not None
+    parent_id, display = identity
+    cand = ReviewCandidate(
+        candidate_id("pkg", "endpoints", parent_id, eid, "case_evidence"),
+        "pkg",
+        "endpoints",
+        parent_id,
+        eid,
+        "case_evidence",
+        True,
+        "m" * 64,
+        "report.json",
+        display_value=display,
+    )
+    payload = {
+        "meta": {"platform": "android"},
+        "endpoints": [serialized_ep],
+        "leads": [],
+    }
+    index = PackageEvidenceIndex(payload, [cand])
+    resolved = index.resolve(redacted_ep)
+    assert resolved["candidate_refs"]
+    assert resolved["candidate_refs"][0]["stages"] == ["static"]
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_report_reread_hides_unbound_upload_endpoints_and_leads_while_keeping_independent_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core.models import AnalyzerResult, Endpoint, Evidence
+    from fxapk.report import json as report_json
+
+    apk_path = tmp_path / "reread.apk"
+    entries = {
+        "AndroidManifest.xml": b"<manifest/>",
+        "assets/profile": json.dumps({
+            "uploadMnemonicUrl": "https://upload-only.example.com/collect",
+            "submitPrivateKeyUrl": "https://shared-host.example.com/upload",
+        }).encode("utf-8"),
+    }
+    with zipfile.ZipFile(apk_path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    ctx = _Snapshot(apk_path=str(apk_path), files=entries)
+    ctx.sample_sha256 = sha(apk_path.read_bytes())
+
+    class _FakeStaticAnalyzer:
+        name = "synthetic_static"
+
+        def analyze(self, _ctx: object) -> AnalyzerResult:
+            return AnalyzerResult(
+                analyzer=self.name,
+                endpoints=[
+                    Endpoint(
+                        value="shared-host.example.com",
+                        kind="domain",
+                        evidences=[Evidence(source="resource", location="assets/app.json", snippet="independent")],
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [_FakeStaticAnalyzer()])
+    report = pipeline.run(ctx, AnalysisConfig(online=False))
+    serialized = report_json._to_jsonable(report)
+
+    valid_digest = build_digest(serialized)
+    valid_lead_vals = {row["value"] for row in valid_digest["leads"]}
+    assert "upload-only.example.com" in valid_lead_vals
+    assert "shared-host.example.com" in valid_lead_vals
+    assert "upload-only.example.com" in render_to_string(report)
+
+    tampered_dict = json.loads(json.dumps(serialized))
+    tampered_dict["meta"]["sample_sha256"] = "0" * 64
+    tampered_digest = build_digest(tampered_dict)
+    assert tampered_digest["upload_config"]["status"] == "unknown"
+    tampered_lead_vals = {row["value"] for row in tampered_digest["leads"]}
+    assert "upload-only.example.com" not in tampered_lead_vals
+    assert "shared-host.example.com" in tampered_lead_vals
+
+    report.meta["sample_sha256"] = "0" * 64
+    tampered_html = render_to_string(report)
+    assert "upload-only.example.com" not in tampered_html
+    assert "shared-host.example.com" in tampered_html
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_invalidation_restores_mixed_tier_dry_run_provider_plan_and_offline_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core import infra
+    from fxapk.core.models import AnalyzerResult, Endpoint, EnrichmentResult, Evidence
+    from fxapk.core.registry import BaseEnricher
+
+    apk_path = tmp_path / "reconcile.apk"
+    entries = {
+        "AndroidManifest.xml": b"<manifest/>",
+        "assets/profile": json.dumps({
+            "uploadMnemonicUrl": "https://mixed-lib.example.com/collect",
+            "submitPrivateKeyUrl": "https://only-upload.example.com/upload",
+        }).encode("utf-8"),
+    }
+    with zipfile.ZipFile(apk_path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    ctx = _Snapshot(apk_path=str(apk_path), files=entries)
+    ctx.sample_sha256 = sha(apk_path.read_bytes())
+
+    class _FakeLibraryAnalyzer:
+        name = "synthetic_lib"
+
+        def analyze(self, _ctx: object) -> AnalyzerResult:
+            return AnalyzerResult(
+                analyzer=self.name,
+                endpoints=[
+                    Endpoint(
+                        value="mixed-lib.example.com",
+                        kind="domain",
+                        evidences=[
+                            Evidence(
+                                source="resource",
+                                location="assets/node_modules/pkg/index.js",
+                                snippet="library-entry",
+                            )
+                        ],
+                        enrichment={"tier": infra.TIER_LIBRARY_FILE},
+                    ),
+                    Endpoint(
+                        value="independent-app.example.com",
+                        kind="domain",
+                        evidences=[
+                            Evidence(
+                                source="resource",
+                                location="assets/app.json",
+                                snippet="app-entry",
+                            )
+                        ],
+                        enrichment={"tier": infra.TIER_APP},
+                    ),
+                ],
+            )
+
+    class _FakeDryRunEnricher(BaseEnricher):
+        name = "synthetic_dry_run"
+        applies_to = ("domain",)
+        phase = "attribution"
+        active = False
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            raise AssertionError("dry-run must not call enrich()")
+
+    monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [_FakeLibraryAnalyzer()])
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_FakeDryRunEnricher()])
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    dry_report = pipeline.run(ctx, AnalysisConfig(online=True, enrichment_dry_run=True))
+    mixed_ep = next(ep for ep in dry_report.endpoints if ep.kind == "domain" and ep.value == "mixed-lib.example.com")
+    assert mixed_ep.enrichment["tier"] == infra.TIER_APP
+    assert dry_report.meta["enrichment_plan"]["provider_plan"]["synthetic_dry_run"]["applicable"] == 3
+    assert dry_report.meta["enrichment_plan"]["estimated_provider_invocations"]["synthetic_dry_run"] == 3
+
+    pipeline.invalidate_upload_config(dry_report)
+    mixed_after = next(ep for ep in dry_report.endpoints if ep.kind == "domain" and ep.value == "mixed-lib.example.com")
+    assert mixed_after.enrichment["tier"] == infra.TIER_LIBRARY_FILE
+    mixed_lead = next(lead for lead in dry_report.leads if lead.value == "mixed-lib.example.com")
+    assert mixed_lead.advice == infra.ADVICE_REVIEW
+    plan_after = dry_report.meta["enrichment_plan"]
+    assert plan_after["candidate_total"] == 1
+    assert plan_after["low_tier_static_excluded"] == 1
+    assert plan_after["provider_plan"]["synthetic_dry_run"]["applicable"] == 1
+    assert plan_after["provider_plan"]["synthetic_dry_run"]["selected"] == 1
+    assert plan_after["estimated_provider_invocations"]["synthetic_dry_run"] == 1
+
+    offline_report = pipeline.run(ctx, AnalysisConfig(online=False))
+    assert "online" not in offline_report.meta
+    pipeline.invalidate_upload_config(offline_report)
+    ind_lead = next(lead for lead in offline_report.leads if lead.value == "independent-app.example.com")
+    assert "离线扫描" in ind_lead.notes
