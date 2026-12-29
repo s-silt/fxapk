@@ -579,22 +579,21 @@ def test_report_reread_hides_unbound_upload_endpoints_and_leads_while_keeping_in
 
     valid_digest = build_digest(serialized)
     valid_lead_vals = {row["value"] for row in valid_digest["leads"]}
-    assert "upload-only.example.com" in valid_lead_vals
-    assert "shared-host.example.com" in valid_lead_vals
-    assert "upload-only.example.com" in render_to_string(report)
+    assert {"upload-only.example.com", "shared-host.example.com"} <= valid_lead_vals
+    assert render_to_string(report).count("upload-only.example.com") >= 1
 
     tampered_dict = json.loads(json.dumps(serialized))
     tampered_dict["meta"]["sample_sha256"] = "0" * 64
     tampered_digest = build_digest(tampered_dict)
     assert tampered_digest["upload_config"]["status"] == "unknown"
     tampered_lead_vals = {row["value"] for row in tampered_digest["leads"]}
-    assert "upload-only.example.com" not in tampered_lead_vals
-    assert "shared-host.example.com" in tampered_lead_vals
+    assert tampered_lead_vals.isdisjoint({"upload-only.example.com"})
+    assert {"shared-host.example.com"} <= tampered_lead_vals
 
     report.meta["sample_sha256"] = "0" * 64
     tampered_html = render_to_string(report)
-    assert "upload-only.example.com" not in tampered_html
-    assert "shared-host.example.com" in tampered_html
+    assert tampered_html.count("upload-only.example.com") == 0
+    assert tampered_html.count("shared-host.example.com") >= 1
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
