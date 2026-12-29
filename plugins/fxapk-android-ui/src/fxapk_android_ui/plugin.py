@@ -6,8 +6,10 @@ import json
 import math
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +65,7 @@ def _load_plan(path: Path, *, package: str, serial: str) -> tuple[dict[str, Any]
 
 def _run_plan(
     plan: dict[str, Any], *, out: Path, plan_sha256: str | None = None,
-    root_actions: bool = False,
+    root_actions: bool = False, mirror: bool = True,
 ) -> dict[str, Any]:
     started = time.monotonic()
     binding = {
@@ -84,8 +86,6 @@ def _run_plan(
                 "elapsed_ms": round((time.monotonic() - started) * 1000),
                 "finished_at_utc": _utc_now()}
 
-    rows: list[dict[str, Any]] = []
-    status = "complete"
     # Validate every step before the first device operation, including later steps.
     for index, step in enumerate(plan["actions"], 1):
         try:
@@ -93,11 +93,29 @@ def _run_plan(
         except ValueError:
             return finish("failed", [
                 {"index": index, "status": "failed", "reason": "invalid_action"}])
-    deadline = started + plan["max_duration_sec"]
     actions = AndroidActions(
-        serial=str(plan["serial"]), package=str(plan["package"]), deadline=deadline,
+        serial=str(plan["serial"]), package=str(plan["package"]),
         root_actions=root_actions,
     )
+    if mirror and find_spec("fxapk.dynamic.mirror") is not None:
+        from fxapk.dynamic.mirror import mirror_session
+
+        preview = mirror_session(actions.serial, enabled=True, wait_for_frame=True)
+    else:
+        preview = nullcontext()
+    with preview:
+        started = time.monotonic()
+        binding["started_at_utc"] = _utc_now()
+        deadline = started + plan["max_duration_sec"]
+        actions.deadline = deadline
+        return finish(*_execute_actions(plan, out, actions, deadline))
+
+
+def _execute_actions(
+    plan: dict[str, Any], out: Path, actions: AndroidActions, deadline: float,
+) -> tuple[str, list[dict[str, Any]]]:
+    rows: list[dict[str, Any]] = []
+    status = "complete"
     for index, step in enumerate(plan["actions"], 1):
         remaining = deadline - time.monotonic()
         kind = step["kind"]
@@ -140,7 +158,7 @@ def _run_plan(
             break
     if status == "complete" and time.monotonic() > deadline:
         status = "partial"
-    return finish(status, rows)
+    return status, rows
 
 
 def _command_diagnostics(
@@ -318,9 +336,12 @@ def run_plan(
     root_actions: bool = typer.Option(
         False, "--root-actions", help="Explicitly use root for fixed tap/text/back actions on the selected device.",
     ),
+    mirror: bool = typer.Option(
+        True, "--mirror/--no-mirror", help="执行计划时默认用 scrcpy 只读投屏，无音频、无录像。",
+    ),
 ) -> None:
     payload, plan_sha256 = _load_plan(plan, package=package, serial=serial)
-    result = _run_plan(payload, out=out, plan_sha256=plan_sha256, root_actions=root_actions)
+    result = _run_plan(payload, out=out, plan_sha256=plan_sha256, root_actions=root_actions, mirror=mirror)
     _write_result(out / "operations.json", result)
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] != "complete":

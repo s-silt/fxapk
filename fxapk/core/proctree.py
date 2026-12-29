@@ -1727,7 +1727,10 @@ class OwnedProcessSession:
         return self._closed
 
     def is_alive(self) -> bool:
-        return not self._closed and self._proc.poll() is None
+        return not self._closed and self.poll() is None
+
+    def poll(self) -> int | None:
+        return self._proc.poll()
 
     def send_line(self, payload: bytes) -> None:
         if self._closed or self._proc.stdin is None:

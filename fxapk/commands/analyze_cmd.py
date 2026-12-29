@@ -151,6 +151,7 @@ def batch_impl(
     fmt: str,
     force: bool,
     mode: str,
+    mirror: bool = True,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # 批量逐个走 auto（含体检/脱壳/抓包），全经 adb；finally 收掉自起的 adb server。
@@ -173,6 +174,7 @@ def batch_impl(
             formats=formats,
             force=force,
             mode=mode,
+            mirror=mirror,
             on_progress=lambda m: typer.echo(f"... {m}"),
         )
         _facade()._print_batch_result(result)

@@ -125,6 +125,7 @@ def capture_impl(
     android_ui: bool,
     archive_out: Path | None,
     archive_compression: Compression,
+    mirror: bool = True,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # 抓包必经 adb（frida -U / mitmproxy 走设备），finally 收掉自起的 adb server。
@@ -162,7 +163,7 @@ def capture_impl(
                 result = _capture.run(
                     package, out=str(destination.path), duration=duration, serial=serial,
                     mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-                    android_ui=android_ui, **tls_extra,
+                    android_ui=android_ui, mirror=mirror, **tls_extra,
                 )
             if archive_out:
                 result = destination.display(result)
@@ -231,6 +232,7 @@ def auto_impl(
     deep_enrich: bool | None,
     web_supplement: str | None,
     typer_ctx: typer.Context,
+    mirror: bool = True,
 ) -> None:
     _facade()._require_single_apk(apk)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -317,6 +319,7 @@ def auto_impl(
             auto_bypass=effective_auto_bypass,
             strict_unmodified_closure=strict_unmodified_closure,
             android_ui=android_ui,
+            mirror=mirror,
             web_supplement=web_supplement,
             **tls_extra,
         )

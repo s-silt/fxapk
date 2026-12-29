@@ -1086,10 +1086,12 @@ def test_cli_capture_threads_behavior_flags(monkeypatch):
         allow_behavior_modification=False,
         antidetect="off",
         android_ui=True,
+        mirror=True,
     ) -> dict[str, Any]:
         seen["allow"] = allow_behavior_modification
         seen["antidetect"] = antidetect
         seen["android_ui"] = android_ui
+        seen["mirror"] = mirror
         return _done_result()
 
     monkeypatch.setattr(capture, "run", _fake_run)
@@ -1097,7 +1099,7 @@ def test_cli_capture_threads_behavior_flags(monkeypatch):
         cli.app, ["capture", "com.x", "--allow-behavior-modification", "--antidetect", "java"]
     )
     assert res.exit_code == 0
-    assert seen == {"allow": True, "antidetect": "java", "android_ui": True}
+    assert seen == {"allow": True, "antidetect": "java", "android_ui": True, "mirror": True}
 
 
 def test_resolve_out_cwd_absolutizes(tmp_path: Path, monkeypatch) -> None:

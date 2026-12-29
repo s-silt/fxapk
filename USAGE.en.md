@@ -378,6 +378,16 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 `review_required`, `partial` and `failed` are not confirmations of completion. The three capture rounds are filed separately; counts are not spliced across rounds. See [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Live Android screen preview
+
+`auto`, `capture`, `analyze --dynamic` and `batch` enable `--mirror` during live Android analysis. The updated Android UI plugin also supports it for `ui run-plan`. Static analysis opens no window. Use `--no-mirror` to disable the viewer independently of `--no-android-ui`.
+
+Get [scrcpy from the official repository](https://github.com/Genymobile/scrcpy) and keep its companion files together. Add its directory to PATH or set `tools.scrcpy` to an absolute path in [fxapk-tools.json](tools/TOOLCHAIN.en.md) (`scrcpy.exe` on Windows). fxapk supplies the same adb and device serial to the viewer. With multiple devices, `auto` and `batch` reuse their selected target. Use `capture --serial TEST_SERIAL` for standalone capture. Analysis continues if the target cannot be confirmed, the tool is missing or the viewer fails.
+
+The window shows the **entire display**, including notifications and other apps. Scrcpy temporarily runs a server on the device via adb. Confirm permission to run it and show the display. The viewer disables input, audio and automatic wake-up, records no video and requests at most 1280 pixels on the long edge and 30 fps. Protected windows may appear black. Automated taps may have no visible touch marker.
+
+All capture rounds within an `auto` run share one window. Closing it leaves analysis running and it stays closed through later rounds. Completion or cancellation cleans up only the viewer started for this run. Preview frames stay out of the evidence archive. Existing screenshot and report handling is unchanged.
+
 ## Optional Android UI plugin
 
 `fxapk-android-ui` provides `ui capabilities` / `ui snapshot` / `ui run-plan`; device commands take an explicit `--serial`, and observations/plans also require `--package` and a new `--out`. `auto` and `capture` enable `--android-ui` by default (use `--no-android-ui` to disable), lazily discovering the plugin only during live device runs with zero offline cold-start overhead, and run bounded target-UID WebView CDP DOM collection into dual-plane sideload assessment. Screenshots, layouts and diagnostics may contain raw values. See [ANDROID-UI.en.md](ANDROID-UI.en.md).

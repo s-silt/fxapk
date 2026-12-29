@@ -346,6 +346,16 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 `review_required`、`partial`、`failed` 均不是完成确认。三轮抓包分别留档，不跨轮拼接计数。详见 [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+## Android 实时投屏
+
+`auto`、`capture`、`analyze --dynamic` 和 `batch` 的真机动态阶段默认开启 `--mirror`。新版 Android UI 插件的 `ui run-plan` 也支持投屏。纯静态分析不会打开窗口。加 `--no-mirror` 可单独关闭投屏，`--no-android-ui` 只关闭交互插件。
+
+从 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy) 获取客户端并保留配套文件。将客户端所在目录加入 PATH，或在 [fxapk-tools.json](tools/TOOLCHAIN.md) 的 `tools` 中填写 `scrcpy` 的绝对路径（Windows 指向 `scrcpy.exe`）。fxapk 会将本次使用的 adb 和设备序列号传给客户端。多设备时，`auto` 和 `batch` 沿用各自选定的目标，单独抓包建议指定 `capture --serial TEST_SERIAL`。无法确认目标、工具缺失或投屏失败时继续解析。
+
+窗口显示**整个手机屏幕**，含通知和切换到其他应用后的内容。scrcpy 会通过 adb 在设备上临时运行服务端，请确认设备和屏幕展示已获授权。仅观看画面，不转发键鼠输入、音频，不自动亮屏，不录像。视频最长边上限 1280 像素，目标帧率上限 30 fps。受保护窗口可能显示黑屏，自动点击不一定显示触点。
+
+同一次 `auto` 的多轮采集共用一个窗口。手动关窗不会中止解析或在下一轮重新弹窗。任务结束或取消时仅清理本次启动的投屏进程。已有截图和报告仍按原规则保存，投屏画面不会加入证据包。
+
 ## 可选 Android UI 插件
 
 `fxapk-android-ui` 提供 `ui capabilities` / `ui snapshot` / `ui run-plan`；设备命令显式 `--serial`，观察/计划还须 `--package` 与新的 `--out`。`auto` 与 `capture` 默认 `--android-ui`（可用 `--no-android-ui` 关闭），仅在真机动态采集路径惰性发现插件（纯离线命令零开销），并自动执行 Root 目标 UID WebView CDP DOM 采集接入侧载双平面评估。截图、布局与诊断可能含原值。见 [ANDROID-UI.md](ANDROID-UI.md)。
