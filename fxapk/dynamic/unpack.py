@@ -502,6 +502,7 @@ def _reanalyze(apk_path: str, extra_dex: list[str], out_dir: str) -> tuple[list[
             if hasattr(report, "completeness"):
                 report.completeness = 0.0
             if hasattr(report, "endpoints") and hasattr(report, "leads"):
+                pipeline.invalidate_upload_config(report)  # type: ignore[arg-type]
                 pipeline.reconcile_hermes_identity_mismatch(report)  # type: ignore[arg-type]
         else:
             report.meta["evidence_manifest"] = manifest

@@ -143,6 +143,9 @@ META_WRITE_CATEGORIES = {
     'sample_sha256': 'record',
     'stage_status': 'coverage',
     'tool_version': 'record',
+    'upload_config': 'coverage',
+    'upload_config_oversize_skipped': 'coverage',
+    'upload_config_skip_reason': 'coverage',
     'tool_version_provenance': 'record',
     'visibility': 'signal',
 }
@@ -742,6 +745,51 @@ def _stage_degradation_flags(state: _PipelineState) -> None:
             )
 
 
+def _stage_upload_config(state: _PipelineState) -> None:
+    """Run once per eligible snapshot. Do not seed network or lead queues."""
+    from fxapk.core.upload_config.integration import finding, run as review_snapshot
+
+    review = review_snapshot(state.ctx, state.config, state.platform, state.meta.get("sample_sha256"))
+    if review is None:
+        if state.platform in {"android", "ios"}:
+            state.meta["upload_config_skip_reason"] = (
+                "disabled" if state.config.upload_config is False else "not_applicable_or_unbound"
+            )
+        return
+    state.meta["upload_config"] = review
+    if excluded := review.get("large_resources_excluded"):
+        state.meta["upload_config_oversize_skipped"] = excluded
+    row = {
+        "name": "upload_config", "status": "error" if review["status"] == "failed" else "ran",
+        "coverage_status": review["status"], "gaps": list(review["gaps"]),
+    }
+    if review["status"] == "unsupported":
+        row["status"] = "error" if state.config.upload_config is True else "skipped"
+        row["reason"] = review["gaps"][0]
+    state.analyzer_status.append(row)
+    if item := finding(review):
+        state.findings.append(item)
+
+
+def invalidate_upload_config(report: Report) -> None:
+    """A changed/unverifiable original must leave no actionable derived view."""
+    if not isinstance(report.meta, dict) or "upload_config" not in report.meta:
+        return
+    from fxapk.core.upload_config import _failure
+    from fxapk.core.upload_config.integration import FINDING_ID
+    from fxapk.core import visibility
+
+    report.meta["upload_config"] = _failure("sample_identity_unverified")
+    report.meta.pop("upload_config_oversize_skipped", None)
+    report.findings = [x for x in report.findings if x.id != FINDING_ID]
+    for row in report.analyzer_status:
+        if row.get("name") == "upload_config":
+            row.update(status="error", coverage_status="failed", gaps=["sample_identity_unverified"])
+    if report.analysis_status == ANALYSIS_STATUS_COMPLETE:
+        report.analysis_status = ANALYSIS_STATUS_PARTIAL
+    report.meta["visibility"] = visibility.assess({"meta": report.meta})
+
+
 def _stage_web_supplement(state: _PipelineState) -> None:
     """分析器之后、富化之前接入网页补采候选。无配置也写确定性 plan，不调用插件。"""
     from fxapk.core.web_supplement import apply_static
@@ -1296,6 +1344,10 @@ def _stage_credibility(state: _PipelineState) -> None:
         state.critical_failures,
         state.skipped_analyzers,
     ) = _analysis_health(state.analyzer_status)
+    review = state.meta.get("upload_config")
+    if (isinstance(review, dict) and review.get("status") == "partial"
+            and state.analysis_status == ANALYSIS_STATUS_COMPLETE):
+        state.analysis_status = ANALYSIS_STATUS_PARTIAL
     state.meta["tool_version"] = _tool_version()
     from fxapk import _FALLBACK_VERSION
     from fxapk._version import resolve_version
@@ -1801,6 +1853,9 @@ STAGES = StageRegistry(
         })),
         StageSpec("flutter", writes_meta=_FLUTTER_META_KEYS),
         StageSpec("hermes", writes_meta=_HERMES_META_KEYS),
+        StageSpec("upload_config", writes_meta=frozenset({
+            "upload_config", "upload_config_oversize_skipped", "upload_config_skip_reason",
+        })),
         StageSpec(
             "web_supplement",
             writes_meta=_WEB_SUPPLEMENT_META_KEYS,
@@ -1881,6 +1936,7 @@ def run(ctx: "AnalysisContext", config: AnalysisConfig) -> Report:
 
     _run_stage(state, "flutter", run_flutter_stage)                # serial offline optional AOT analysis
     _run_stage(state, "hermes", run_hermes_stage)                  # serial offline isolated HBC analysis
+    _run_stage(state, "upload_config", _stage_upload_config)       # file-bound candidates only
     state.endpoints = _dedup_endpoints(state.endpoints)
     _run_stage(state, "web_supplement", _stage_web_supplement)      # 自动网页补采；失败不中断主分析
     _run_stage(state, "remote_config_fetch", _stage_remote_config_fetch)  # 授权档：下载+解码远程配置，回灌端点

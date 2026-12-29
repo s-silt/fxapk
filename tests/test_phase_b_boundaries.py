@@ -250,6 +250,7 @@ BASELINE_STAGE_CALLS: tuple[tuple[str, str], ...] = (
     ("degradation_flags", "_stage_degradation_flags"),
     ("flutter", "run_flutter_stage"),
     ("hermes", "run_hermes_stage"),
+    ("upload_config", "_stage_upload_config"),
     ("web_supplement", "_stage_web_supplement"),
     ("remote_config_fetch", "_stage_remote_config_fetch"),
     ("enrich", "_stage_enrich"),

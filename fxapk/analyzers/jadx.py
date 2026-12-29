@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
 import ipaddress
 import json
 import logging
@@ -34,7 +35,7 @@ import unicodedata
 import zipfile
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
@@ -51,6 +52,7 @@ from fxapk.core.models import (
     Severity,
 )
 from fxapk.core import infra, proctree, tools
+from fxapk.core.bounded_io import has_unsafe_link_in_chain, read_limited
 from fxapk.core.tld_policy import BARE_STRICT_TLDS as _SAFE_BARE_TLDS
 from fxapk.core.tld_policy import url_host_tld_ok
 from fxapk.core.jadx_index import (
@@ -101,8 +103,18 @@ _TIMEOUT = 300.0
 # 按 DEX 数量线性伸缩、封顶，让大 dump 有机会跑完，同时不至于无限拖住批处理。
 _TIMEOUT_PER_EXTRA_DEX = 30.0
 _TIMEOUT_MAX = 1200.0
-_MAX_JAVA_FILES = 12000
-_MAX_FILE_BYTES = 4 * 1024 * 1024
+# 按有序路径划分连续窗口。单批限额可以独立收紧；若窗口未处理完，不能跨过缺口续扫。
+_JAVA_WINDOW_FILES = 12_000
+_MAX_JAVA_FILES = _JAVA_WINDOW_FILES
+_MAX_JAVA_SCAN_FILES = 48_000
+_MAX_JAVA_DISCOVERY = 250_000
+_MAX_JAVA_SCAN_BYTES = Limits().max_total_bytes  # 主扫描与可选结构索引各有独立的 512 MiB 总预算
+_MAX_FILE_BYTES = 8 * 1024 * 1024
+_INSTRUCTION_TIMEOUT = 120.0
+_INSTRUCTION_STREAM_BYTES = 1024 * 1024  # Independent hard limit for each supplemental process stream.
+_INSTRUCTION_MAX_FILES = 1_024
+_INSTRUCTION_MAX_BYTES = 32 * 1024 * 1024
+_INSTRUCTION_MAX_TARGETS = 2_048
 _SNIPPET_MAX = 200
 _MAX_STAGED_APK_BYTES = 512 * 1024 * 1024
 _STAGE_CHUNK_BYTES = 64 * 1024
@@ -184,6 +196,7 @@ class _JadxRun:
     options_digest: str
     process: proctree.OwnedRun | None = None
     producer_gaps: tuple[str, ...] = ()
+    staged_digest: str = ""
 
 
 @dataclass
@@ -195,8 +208,634 @@ class _ScanOutcome:
     n_files: int = 0  # 旧口径：成功扫描的非空 .java 数（meta.jadx_java_files）
     decrypt_candidates: list = field(default_factory=list)
     suppressed: dict = field(default_factory=dict)
-    truncated: bool = False  # 撞 _MAX_JAVA_FILES 上限（= scan_limit_hit）
+    truncated: bool = False  # 触及预算而有文件未选入（= scan_limit_hit）
     receipt: dict = field(default_factory=dict)
+    supplement: dict | None = None
+
+
+def _java_paths(root: Path) -> tuple[list[tuple[Path, str]], int, bool, bool]:
+    """确定性选取有界前缀，枚举失败或达到枚举预算时，文件总数只代表已见下界。"""
+    seen = 0
+    failed = False
+    capped = False
+
+    def candidates() -> Iterator[tuple[Path, str]]:
+        nonlocal seen, failed, capped
+        try:
+            for java in root.rglob("*.java"):
+                seen += 1
+                if seen > _MAX_JAVA_DISCOVERY:
+                    capped = True
+                    break
+                yield java, unicodedata.normalize("NFC", java.relative_to(root).as_posix())
+        except (OSError, ValueError, RecursionError):
+            logger.exception("[jadx] 枚举 .java 产物树失败，覆盖不完整：%s", root)
+            failed = True
+
+    # 不能先在文件系统枚举顺序上截断到扫描预算。保留全体已见候选中最小的有序前缀。
+    paths = heapq.nsmallest(
+        _MAX_JAVA_SCAN_FILES, candidates(),
+        key=lambda item: (item[1].casefold(), item[1], item[0].as_posix()),
+    )
+    return paths, seen, failed, capped
+
+
+def _java_paths_digest(paths: list[tuple[Path, str]]) -> str:
+    """保留旧的顺序敏感、NUL 分隔、小写路径摘要。分段更新，不拼接整棵树的路径。"""
+    digest = hashlib.sha256()
+    for i, (_, rel) in enumerate(paths):
+        if i:
+            digest.update(b"\0")
+        digest.update(rel.lower().encode("utf-8", errors="surrogatepass"))
+    return "sha256:" + digest.hexdigest()
+
+
+def _read_java(java: Path, limit: int) -> tuple[int, bytes]:
+    info = java.lstat()
+    if not stat.S_ISREG(info.st_mode) or has_unsafe_link_in_chain(java):
+        raise OSError("unsafe_java_path")
+    with java.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise OSError("java_path_changed")
+        return info.st_size, read_limited(stream, limit)
+
+
+def _scan_java_batches(
+    root: Path, consume: Callable[[str, str], int], diagnostics: _JavaGaps | None = None,
+) -> dict:
+    """只在完整窗口边界续扫，共用总预算；枚举、选入、读取及实际进入提取器分别记账。"""
+    paths, total, discovery_error, discovery_limit = _java_paths(root)
+    batches: list[dict] = []
+    counts: Counter[str] = Counter()
+    remaining = _MAX_JAVA_SCAN_BYTES
+    byte_limit_hit = False
+    window = max(_JAVA_WINDOW_FILES, _MAX_JAVA_FILES)
+    for start in range(0, len(paths), window):
+        batch: Counter[str] = Counter()
+        for java, rel_nfc in paths[start:start + _MAX_JAVA_FILES]:
+            if remaining <= 0:
+                byte_limit_hit = True
+                break
+            batch["files_selected"] += 1
+            limit = min(_MAX_FILE_BYTES, remaining)
+            try:
+                size, data = _read_java(java, limit)
+            except Exception:
+                logger.exception("[jadx] 读取 .java 失败，跳过：%s", java)
+                batch["read_failed"] += 1
+                continue
+            batch["files_scanned"] += 1
+            batch["bytes_total"] += size
+            if len(data) > limit or len(data) < size:
+                batch["truncated_files"] += 1
+                if limit < _MAX_FILE_BYTES and len(data) > limit:
+                    byte_limit_hit = True
+                data = data[:limit]
+            remaining -= len(data)
+            batch["bytes_scanned"] += len(data)
+            if data:
+                batch["files_processed"] += 1
+                # NTFS 落地大小写受 jadx 线程顺序影响，沿用小写 NFC 相对路径作为证据坐标。
+                text = data.decode("utf-8", errors="ignore")
+                errors = consume(text, rel_nfc.lower())
+                if diagnostics is not None:
+                    try:
+                        diagnostics.collect(text, rel_nfc)
+                    except Exception:
+                        errors += 1
+                        logger.exception("[jadx] 统计反编译诊断失败")
+                batch["scan_exceptions"] += errors
+                batch["files_with_scan_exceptions"] += int(errors > 0)
+            else:
+                batch["empty_files"] += 1
+        selected = batch["files_selected"]
+        if selected:
+            counts.update(batch)
+            batches.append({
+                "offset": start,
+                "selected_paths_digest": _java_paths_digest(paths[start:start + selected]),
+                **{key: batch[key] for key in _JAVA_SCAN_COUNTERS},
+            })
+        if selected < window:
+            break
+
+    selected = counts["files_selected"]
+    if selected < total:
+        logger.warning("[jadx] .java 文件扫描受限，已选择 %d / 已枚举 %d", selected, total)
+    return {
+        **{key: counts[key] for key in _JAVA_SCAN_COUNTERS},
+        "files_total": total,
+        "files_total_exact": not (discovery_error or discovery_limit),
+        "files_skipped": total - selected,
+        "scan_limit_hit": selected < total,
+        "byte_limit_hit": byte_limit_hit,
+        "file_limit_hit": not byte_limit_hit and (selected < len(paths) or total > _MAX_JAVA_SCAN_FILES),
+        "discovery_failed": discovery_error or discovery_limit,
+        "discovery_limit_hit": discovery_limit,
+        "selected_paths_digest": _java_paths_digest(paths[:selected]),
+        "batch_count": len(batches),
+        "batches": batches,
+    }
+
+
+_JAVA_SCAN_COUNTERS = (
+    "files_selected", "files_scanned", "files_processed", "empty_files", "read_failed",
+    "truncated_files", "bytes_total", "bytes_scanned", "scan_exceptions", "files_with_scan_exceptions",
+)
+
+
+# A fallback listing is an instruction view. Its filenames, aliases and method bodies can
+# differ from the structured Java tree. Only bind unambiguous declarations in both views.
+_MethodKey = tuple[str, str, tuple[str, ...], str]
+_JAVA_STUB = re.compile(
+    r'(?m)^[ \t]*throw new (?:java\.lang\.)?UnsupportedOperationException\('
+    r'"Method not decompiled: [^"\r\n]{1,8192}"\);[ \t]*\r?$'
+)
+_JAVA_ERROR = re.compile(r"(?m)^[ \t]*/\*[ \t]+JADX ERROR: ([^\r\n]{1,200})")
+_JAVA_RENAME = re.compile(r"/\* JADX INFO: renamed from: ([\w$.]{1,1024})(?:,| \*/)")
+_JAVA_CLASS = re.compile(r"\b(?:class|enum|interface|record) ([\w$]+)")
+_JAVA_INLINE = re.compile(
+    r"\bnew\s+[\w$.]+(?:<[^{}\r\n]{1,512}>)?\([^;{}\r\n]{0,2048}\)\s*\{\s*// from class: ([\w$.]{1,1024})$"
+)
+_JAVA_ALIAS_ID = re.compile(r"(?<![\w$])([A-Za-z_$]{0,32}C)\d{3,8}")
+_INSTRUCTION = re.compile(
+    r"(?m)^[ \t]+(?:(?:[\w$.\[\]]+ )?r\d+ = (?!this;)|if \([^\r\n]{1,1024}\) goto "
+    r"|goto L\w+|return r\d+\b|throw r\d+\b|switch\(r\d+|r\d+\.[\w$]+\()"
+)
+_ERROR_SUMMARY = re.compile(r"^ERROR\s*-\s*finished with errors,\s*count:\s*(\d{1,9})\s*$", re.I)
+
+
+def _method_header(line: str, owner: str) -> _MethodKey | None:
+    """Use the declared owner, method, erased parameter types and return type, never just arity."""
+    if line == "static {":
+        return (owner, "<clinit>", (), "void")
+    if len(line) > 8192 or not line.endswith("{") or "(" not in line:
+        return None
+    line = re.sub(r"@[\w$.]+\s+", "", line)
+    # Erase nested generics before splitting parameter types. Do not accept ambiguous syntax.
+    if "<" in line:
+        for _ in range(8):
+            reduced = re.sub(r"<[^<>]*>", "", line)
+            if line == reduced:
+                break
+            line = reduced
+        if "<" in line or ">" in line:
+            return None
+    prefix, _, tail = line.partition("(")
+    left = prefix.split()
+    args, end, suffix = tail.partition(")")
+    if not left or not end or "=" in prefix or not re.fullmatch(r"[\w$]+", left[-1]):
+        return None
+    if not re.fullmatch(r"\s*(?:throws [\w$., ]+)?\s*\{", suffix):
+        return None
+    method = left[-1]
+    if method == owner.rsplit(".", 1)[-1]:
+        method, returns = "<init>", "void"
+    elif len(left) >= 2:
+        returns = left[-2]
+    else:
+        return None
+    types: list[str] = []
+    for arg in args.split(",") if args.strip() else ():
+        words = arg.split()
+        if len(words) < 2:
+            return None
+        types.append(words[-2].replace("...", "[]"))
+    return owner, method, tuple(types), returns
+
+
+def _java_methods(
+    text: str, *, erased_keys: dict[_MethodKey, _MethodKey] | None = None,
+) -> Iterator[tuple[_MethodKey, str]]:
+    """Parse JADX's own indentation and require a closed method, including nested owners."""
+    package = ""
+    owners: list[tuple[int, str, frozenset[str]]] = []
+    opened: _MethodKey | None = None
+    offset = start = indent = 0
+    for match in re.finditer(r"[^\n]+\n?|\n", text):
+        raw = match[0]
+        offset = match.start()
+        pad = len(raw) - len(raw.lstrip(" \t"))
+        line = raw.strip()
+        if opened:
+            if pad == indent and line == "}":
+                yield opened, text[start:match.end()]
+                opened = None
+            continue
+        if not line or line.startswith(("/", "*", "@")):
+            continue
+        if pad == 0 and line.startswith("package ") and line.endswith(";"):
+            package = line[8:-1] + "."
+            continue
+        while owners and owners[-1][0] >= pad:
+            owners.pop()
+        if not line.endswith("{") or len(line) > 8192:
+            continue
+        cls = _JAVA_CLASS.search(line)
+        if cls:
+            # Only an explicit, unbounded class type parameter erases to Object.
+            # A type named T without such a declaration is an ordinary class.
+            generic = re.match(r"<([\w$]+(?:,\s*[\w$]+)*)>", line[cls.end():])
+            variables = frozenset(x.strip() for x in generic[1].split(",")) if generic else frozenset()
+            owners.append((pad, cls[1], variables))
+        elif owners and len(owners) <= 32:
+            owner = package + ".".join(name for _, name, _ in owners)
+            opened = _method_header(line, owner)
+            if erased_keys is not None and opened and owners[-1][2] and "<" not in line.partition("(")[0]:
+                original = opened
+                _, method, params, returns = opened
+                erased = {name: "java.lang.Object" for name in owners[-1][2]}
+                opened = (owner, method, tuple(erased.get(t, t) for t in params), erased.get(returns, returns))
+                if opened != original:
+                    erased_keys[opened] = original
+            start, indent = offset, pad
+
+
+def _class_from_source(rel: str) -> str:
+    return rel.removeprefix("sources/").removesuffix(".java").replace("/", ".")
+
+
+def _track_alias(
+    aliases: dict[str, str], rel: str, text: str, *, shadowed: set[str] | None = None,
+    sites: dict[int, _MethodKey] | None = None,
+) -> dict[str, str]:
+    # Associate a rename comment only with a class declaration at the same indentation.
+    # Java and instruction modes can number inner classes differently.
+    if "JADX INFO: renamed from:" not in text:
+        return {}
+    package = _class_from_source(rel).rpartition(".")[0]
+    # The same name can occur beneath several inlined anonymous classes in one source.
+    # Each explicit "from class" opens its own scope; never let a sibling overwrite it.
+    parents: list[tuple[int, str, str, str]] = []
+    verified: dict[str, str] = {}
+    generic: dict[str, set[str]] = {}
+    imports: dict[str, str] = {"Object": "java.lang.Object", "String": "java.lang.String"}
+    active: _MethodKey | None = None
+    method_pad = 0
+    rename, depth = "", 0
+    for match in re.finditer(r"[^\n]+", text):
+        raw = match[0]
+        line = raw.strip()
+        if not line or len(line) > 8192:
+            continue
+        pad = len(raw) - len(raw.lstrip(" \t"))
+        if sites is not None and not pad and line.startswith("import ") and line.endswith(";"):
+            target = line[7:-1]
+            simple = target.rpartition(".")[2]
+            imports[simple] = target if imports.get(simple, target) == target else ""
+            continue
+        tag = _JAVA_RENAME.match(line)
+        if tag:
+            rename, depth = tag[1], pad
+            continue
+        if line.startswith(("/", "*", "@")):
+            continue
+        while parents and parents[-1][0] >= pad:
+            parents.pop()
+        inline = _JAVA_INLINE.search(line) if "// from class:" in line else None
+        if inline and parents and inline[1].startswith(parents[-1][2] + "$"):
+            parents.append((pad, inline[1], inline[1], parents[-1][3]))
+            active = None
+            rename = ""
+            continue
+        cls = _JAVA_CLASS.search(line) if line.endswith("{") else None
+        if cls:
+            active = None
+            if len(parents) >= 32:
+                rename = ""
+                continue
+            generated = ((parents[-1][1] if parents else package) + "." + cls[1]).lstrip(".")
+            explicit = bool(rename and depth == pad and rename.rpartition(".")[0] == package)
+            raw = rename if explicit else generated
+            linked = bool(parents and explicit and raw.startswith(parents[-1][2] + "$"))
+            anonymous = re.fullmatch(r"AnonymousClass([0-9]+)", cls[1])
+            if anonymous and not raw.endswith("$" + anonymous[1]):
+                linked = False
+            flat = ((parents[-1][3] if parents else package) + "." + cls[1]).lstrip(".")
+            if shadowed is not None and flat != generated and len(flat) <= 1024 and len(shadowed) < _MAX_JAVA_SCAN_FILES:
+                shadowed.add(flat)
+            parents.append((pad, generated, raw, flat))
+            if explicit and len(generated) <= 1024 and len(aliases) < _MAX_JAVA_SCAN_FILES:
+                if generated in aliases and aliases[generated] != raw:
+                    aliases[generated] = ""
+                    verified.pop(generated, None)
+                else:
+                    aliases[generated] = raw
+                    if linked:
+                        verified[generated] = raw
+                        variables = re.match(r"<([\w$]+(?:,\s*[\w$]+)*)>", line[cls.end():])
+                        if variables:
+                            generic[generated] = {t.strip() for t in variables[1].split(",")}
+        elif sites is not None and parents:
+            if pad <= method_pad:
+                active = None
+            if line.endswith("{"):
+                # A damaged method can leave subsequent declarations over-indented.
+                # Only an explicit constructor can re-establish a named enclosing owner.
+                ctor = re.match(r"^(?:(?:public|private|protected)\s+)?([\w$]+)\(", line)
+                if ctor:
+                    positions = [i for i, frame in enumerate(parents) if frame[1].rsplit(".", 1)[-1] == ctor[1]]
+                    if len(positions) == 1:
+                        del parents[positions[0] + 1:]
+                name = parents[-1][1]
+                header = _method_header(line, name)
+                if header and name in verified:
+                    mapping = dict(imports)
+                    if "<" not in line.partition("(")[0]:
+                        mapping.update({t: "java.lang.Object" for t in generic.get(name, ())})
+                    active = (
+                        name, header[1], tuple(mapping.get(t, t) for t in header[2]), mapping.get(header[3], header[3]),
+                    )
+                    method_pad = pad
+            elif active and parents[-1][1] == active[0] and _JAVA_STUB.fullmatch(raw):
+                sites[match.start()] = active
+        rename = ""
+    return verified
+
+
+def _canonical_method(key: _MethodKey, aliases: dict[str, str]) -> _MethodKey:
+    def original(name: str) -> str:
+        base = name.removesuffix("[]")
+        return aliases.get(base, base) + name[len(base):]
+
+    owner, method, params, returns = key
+    return original(owner), method, tuple(original(t) for t in params), original(returns)
+
+
+_JAVA_OPEN = re.compile(r"""//|/\*|"{3}|["']""")
+_JAVA_END = {
+    '"': re.compile(r'\\[\s\S]|["\r\n]'),
+    "'": re.compile(r"\\[\s\S]|['\r\n]"),
+    '"""': re.compile(r'\\[\s\S]|"""'),
+}
+
+
+def _active_stubs(text: str) -> Iterator[re.Match[str]]:
+    """A generated throw must be code, not text inside a method dump, comment or literal."""
+    cursor = 0
+    for stub in _JAVA_STUB.finditer(text):
+        while cursor < stub.start():
+            token = _JAVA_OPEN.search(text, cursor, stub.start())
+            if token is None:
+                break
+            kind = token[0]
+            if kind in ("//", "/*"):
+                delimiter = "\n" if kind == "//" else "*/"
+                end = text.find(delimiter, token.end())
+                if end == -1:
+                    return
+                cursor = end + len(delimiter)
+            else:
+                cursor = token.end()
+                while True:
+                    close = _JAVA_END[kind].search(text, cursor)
+                    if close is None:
+                        return
+                    cursor = close.end()
+                    if not close[0].startswith("\\"):
+                        break
+        if cursor <= stub.start():
+            yield stub
+            cursor = stub.end()
+
+
+@dataclass
+class _JavaGaps:
+    errors: int = 0
+    error_files: int = 0
+    stubs: int = 0
+    target_limit_omitted: int = 0
+    affected_files: int = 0
+    passes: Counter[str] = field(default_factory=Counter)
+    targets: list[tuple[str, list[_MethodKey]]] = field(default_factory=list)
+    aliases: dict[str, str] = field(default_factory=dict)
+    inline_owners: dict[int, str] = field(default_factory=dict)
+    declared_sites: dict[int, _MethodKey] = field(default_factory=dict)
+    shadowed: set[str] = field(default_factory=set)
+    recheck: set[int] = field(default_factory=set)
+
+    def collect(self, text: str, rel: str) -> None:
+        sites: dict[int, _MethodKey] = {}
+        verified = _track_alias(
+            self.aliases, rel, text, shadowed=self.shadowed,
+            sites=sites if "Method not decompiled:" in text else None,
+        )
+        if "JADX ERROR:" not in text and "Method not decompiled:" not in text:
+            return
+        before = self.errors
+        for match in _JAVA_ERROR.finditer(text):
+            self.errors += 1
+            error = match[1]
+            if "RegionMakerVisitor" in error:
+                category = "region_maker"
+            elif "BlockProcessor" in error:
+                category = "block_processor"
+            elif error.startswith("Type"):
+                category = "type_inference"
+            elif error.startswith("Method"):
+                category = "method_processing"
+            else:
+                category = "other"
+            self.passes[category] += 1
+        self.error_files += int(before != self.errors)
+        count = 0
+        active = []
+        for match in _active_stubs(text):
+            count += 1
+            if len(active) < _INSTRUCTION_MAX_TARGETS:
+                active.append(match)
+        self.stubs += count
+        self.affected_files += int(bool(count) or before != self.errors)
+        if not count:
+            return
+        if len(self.targets) >= _INSTRUCTION_MAX_TARGETS:
+            self.target_limit_omitted += count
+            return
+        declarations: dict[int, _MethodKey] = {}
+        cursor = 0
+        for key, body in _java_methods(text):
+            start = text.find(body, cursor)
+            if start < 0:
+                continue
+            cursor = start + len(body)
+            for stub in _JAVA_STUB.finditer(body):
+                # Never bind an anonymous nested stub to the enclosing method.
+                if len(stub[0]) - len(stub[0].lstrip()) == len(body) - len(body.lstrip()) + 4:
+                    declarations[start + stub.start()] = key
+        self.target_limit_omitted += count - len(active)
+        for index, stub in enumerate(active):
+            if len(self.targets) >= _INSTRUCTION_MAX_TARGETS:
+                self.target_limit_omitted += len(active) - index
+                break
+            descriptor = stub[0].partition("Method not decompiled: ")[2].partition('"')[0]
+            prefix, _, tail = descriptor.partition("(")
+            owner, _, method = prefix.rpartition(".")
+            args, _, returns = tail.partition("):")
+            if not owner or not method or not returns:
+                continue
+            raw_key: _MethodKey = (owner, method, tuple(t.strip() for t in args.split(",")) if args else (), returns)
+            keys = [raw_key]
+            declared = declarations.get(stub.start())
+            if declared and declared != raw_key and declared[1] == method:
+                keys.append(declared)
+            site = sites.get(stub.start())
+            if owner in verified and site and site[:2] == raw_key[:2]:
+                self.inline_owners[len(self.targets)] = verified[owner]
+                self.declared_sites[len(self.targets)] = site
+            self.targets.append((rel, keys))
+
+    def receipt(self) -> dict:
+        return {
+            "error_markers": self.errors, "error_files": self.error_files,
+            "method_stubs": self.stubs, "affected_files": self.affected_files,
+            **({"target_limit_omitted": self.target_limit_omitted} if self.target_limit_omitted else {}),
+            "passes": dict(sorted(self.passes.items())),
+        }
+
+
+def _scan_instruction_targets(
+    root: Path, gaps: _JavaGaps, consume: Callable[[str, str], int], stats: dict,
+) -> set[int]:
+    """Inspect only target classes and aliases referenced by their signatures, with separate budgets."""
+    paths, total, failed, capped = _java_paths(root)
+    stats["files_total"] = total
+    stats["discovery_failed"] = failed or capped
+    stats["scan_limit_hit"] = total > len(paths) or gaps.target_limit_omitted > 0
+    candidates = [{_canonical_method(key, gaps.aliases) for key in keys} for _, keys in gaps.targets]
+    wanted = Counter(key for group in candidates for key in group)
+    names = {k[1] for k in wanted}
+    files = {_JAVA_ALIAS_ID.sub(r"\1", _class_from_source(rel)) for rel, _ in gaps.targets}
+    refs = {
+        _JAVA_ALIAS_ID.sub(r"\1", t) for _, keys in gaps.targets for key in keys
+        for t in (*key[2], key[3]) if t in gaps.aliases
+    }
+    # A parameter's alias may be declared in its enclosing class's source.
+    refs.update({name.rpartition(".")[0] for name in refs if "." in name})
+    aliases: dict[str, str] = {}
+    bodies: list[tuple[_MethodKey, str, str]] = []
+    erased_keys: dict[_MethodKey, _MethodKey] = {}
+    remaining = _INSTRUCTION_MAX_BYTES
+    for path, rel in paths:
+        candidate = _JAVA_ALIAS_ID.sub(r"\1", _class_from_source(rel))
+        if candidate not in files and candidate not in refs:
+            continue
+        if stats["files_selected"] >= _INSTRUCTION_MAX_FILES or remaining <= 0:
+            stats["scan_limit_hit"] = True
+            break
+        stats["files_selected"] += 1
+        limit = min(_MAX_FILE_BYTES, remaining)
+        try:
+            size, data = _read_java(path, limit)
+        except (OSError, ValueError):
+            stats["read_failed"] += 1
+            continue
+        stats["files_scanned"] += 1
+        stats["bytes_total"] += size
+        stats["bytes_scanned"] += min(len(data), limit)
+        remaining -= min(len(data), limit)
+        if len(data) > limit or len(data) != size:
+            stats["truncated_files"] += 1
+            continue
+        text = data.decode("utf-8", errors="replace")
+        _track_alias(aliases, rel, text)
+        if candidate in files:
+            for key, body in _java_methods(text, erased_keys=erased_keys):
+                if key[1] in names:
+                    bodies.append((key, rel, body))
+    matches: dict[_MethodKey, tuple[str, str] | None] = {}
+    for key, rel, body in bodies:
+        identity = _canonical_method(key, aliases)
+        if wanted[identity] == 1 and all((identity[0], identity[1], *identity[2], identity[3])):
+            matches[identity] = (rel, body) if identity not in matches else None
+    erased = {_canonical_method(key, aliases): _canonical_method(old, aliases) for key, old in erased_keys.items()}
+    unresolved: set[int] = set()
+    for index, group in enumerate(candidates):
+        bound = [matches[key] for key in group if key in matches]
+        if not bound and all(wanted[key] == 1 for key in group):
+            unresolved.add(index)
+        if len(bound) != 1 or bound[0] is None:
+            continue
+        rel, body = bound[0]
+        if "Method not decompiled:" in body or "JADX ERROR:" in body:
+            continue
+        lines = sum(1 for _ in _INSTRUCTION.finditer(body))
+        if not lines:
+            continue
+        errors = consume(body, "jadx-fallback/" + rel.lower())
+        stats["scan_exceptions"] += errors
+        if not errors:
+            stats["matched_methods"] += 1
+            stats["instruction_lines"] += lines
+            if gaps.targets[index][1][0][0] in gaps.shadowed or any(
+                key in erased and erased[key] not in group for key in group
+            ):
+                gaps.recheck.add(index)
+    stats["unresolved_methods"] = gaps.stubs - stats["matched_methods"]
+    return unresolved
+
+
+def _verify_unresolved_dex(
+    apk_path: str, dex: list[str], staged_digest: str, gaps: _JavaGaps, unresolved: set[int],
+    summary: dict, *, emit: Callable[[int, str], None] | None = None,
+) -> None:
+    """Verify original instructions separately. Never promote them to Java or fallback coverage."""
+    from fxapk.analyzers.jadx_method_proof import verify_code
+
+    targets: dict[int, _MethodKey] = {}
+    for index in sorted(unresolved | gaps.recheck):
+        alias = gaps.inline_owners.get(index)
+        source = gaps.targets[index][1][0]
+        # Require a unique, explicit owner recorded in the same source. Do not
+        # expand a missing/renumbered class by suffix or a method by arity alone.
+        declared = gaps.declared_sites.get(index)
+        if (
+            alias and declared and gaps.aliases.get(source[0]) == alias
+            and source[1:] == _canonical_method(source, gaps.aliases)[1:]
+            and _canonical_method(declared, gaps.aliases) == (alias, *source[1:])
+        ):
+            targets[index] = (alias, *source[1:])
+    report = verify_code(apk_path, dex, staged_digest, targets, emit=emit, overlap=gaps.recheck)
+    summary["dex_review"] = report
+    records = report["records"]
+    additional = [row for row in records if not row["also_in_fallback"]]
+    report["verified_methods"] = len(records)
+    report["overlap_methods"] = len(records) - len(additional)
+    report["instruction_count"] = sum(row["instruction_count"] for row in records)
+    summary["dex_matched_methods"] = len(additional)
+    summary["dex_instruction_count"] = sum(row["instruction_count"] for row in additional)
+    summary["remaining_unverified_methods"] = summary["unresolved_methods"] - len(additional)
+
+
+def _staged_identity(apk: str, dex: list[str]) -> str:
+    """Compare the exact ordered bytes read by the two decompiler invocations."""
+    identity = hashlib.sha256()
+    try:
+        budget = _MAX_MATERIALIZE_TOTAL_BYTES
+        for i, path in enumerate((apk, *dex)):
+            staged = Path(path)
+            info = staged.lstat()
+            limit = _MAX_MATERIALIZE_DEX_BYTES if i else _MAX_STAGED_APK_BYTES
+            if not stat.S_ISREG(info.st_mode) or _is_link_or_reparse(info) or info.st_size > min(budget, limit):
+                return ""
+            with staged.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return ""
+                size = info.st_size
+                digest = hashlib.sha256()
+                while size:
+                    chunk = stream.read(min(size, _STAGE_CHUNK_BYTES))
+                    if not chunk:
+                        return ""
+                    digest.update(chunk)
+                    size -= len(chunk)
+                if stream.read(1):
+                    return ""
+                identity.update(digest.digest())
+            budget -= info.st_size
+    except (OSError, ValueError):
+        logger.warning("[jadx] 无法核对暂存输入，禁止关联补充指令")
+        return ""
+    return identity.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +905,7 @@ _PRODUCER_GAP_PATTERNS = (
 )
 _PRODUCER_GAP_CODES = frozenset(code for code, _ in _PRODUCER_GAP_PATTERNS)
 #: proctree 即使在退出码 0 时也可能报告输出未读全：诊断行可能缺失，生产者缺口无从排除。
-_OUTPUT_UNVERIFIED_CODES = frozenset({"output_drain_unverified", "output_read_failed"})
+_OUTPUT_UNVERIFIED_CODES = frozenset({"output_drain_unverified", "output_read_failed", "output_limit"})
 
 
 @dataclass(frozen=True)
@@ -990,6 +1629,7 @@ class JadxAnalyzer(BaseAnalyzer):
         tmp_dirs = [tmp]  # 本次 analyze 创建过的全部输出目录（finally 逐个受检清理）
         runs: list[dict] = []
         scan_receipt: dict | None = None
+        supplement_receipt: dict | None = None
 
         # 索引启用时只解析一次 jadx：版本探测与后续反编译共用同一份解析结果，
         # 版本身份与实际反编译命令绝不来自两次解析（解析出 None 也一样——绝不给
@@ -1040,6 +1680,8 @@ class JadxAnalyzer(BaseAnalyzer):
                 materialized = None
 
         try:
+            if resolved_jadx is _RESOLVED_UNSET:
+                resolved_jadx = tools.resolve_jadx()
             run1 = self._run_jadx(apk_path, tmp, extra_dex_paths, resolved=resolved_jadx)
             final_run = run1
             runs.append(_run_receipt(run1))
@@ -1048,7 +1690,14 @@ class JadxAnalyzer(BaseAnalyzer):
             # （降级重跑后下方会覆写为最终值）。
             result.meta["jadx_status"] = status
             # timeout/failed 仍尽量扫已生成产物（jadx 常非零退出但已产出部分源码）。
-            outcome = self._scan_java(Path(tmp))
+            def supplement(gaps: _JavaGaps, consume: Callable[[str, str], int]) -> dict:
+                return self._supplement_java(
+                    run1, gaps, consume, tmp_dirs, apk_path, extra_dex_paths, resolved_jadx,
+                )
+
+            nonzero = run1.status == "partial" and run1.process and run1.process.returncode not in (0, None)
+            outcome = self._scan_java(Path(tmp), supplement=supplement) if nonzero else self._scan_java(Path(tmp))
+            supplement_receipt = outcome.supplement
             excluded_paths: list[str] = []
             # ★全军覆没降级：损坏的 dump DEX（头体不一致，checksum 必不符）会让 jadx 在
             #   载入期 OOM 崩掉整个进程——不是拒载单个文件，而是 0 产出（实测比不喂 dump
@@ -1094,9 +1743,7 @@ class JadxAnalyzer(BaseAnalyzer):
                     ]
             result.meta["jadx_status"] = status
             if outcome.truncated:
-                # 撞 _MAX_JAVA_FILES 上限截断扫描——与 jadx 进程本身的 partial/timeout 是
-                # 两个正交维度，单独落键：jadx_java_files==_MAX_JAVA_FILES 时读的人才能
-                # 分清「恰好等于上限」与「截断于上限」。
+                # 未选入的文件独立留痕，不能覆盖进程本身的 partial/timeout。
                 result.meta["jadx_scan_truncated"] = True
             result.endpoints = outcome.endpoints
             result.findings = outcome.findings
@@ -1159,6 +1806,7 @@ class JadxAnalyzer(BaseAnalyzer):
                             loaded = store.load_index(key)
                             if isinstance(loaded, LoadedIndex):
                                 index_receipt["status"] = "reused"
+                                index_receipt["coverage"] = loaded.coverage
                             elif isinstance(loaded, CacheUnavailable):
                                 # CacheUnavailable 绝不当 miss：不重建、不覆盖、不绕道。
                                 index_receipt["status"] = "unavailable"
@@ -1193,8 +1841,28 @@ class JadxAnalyzer(BaseAnalyzer):
                                         tmp,
                                         _index_values(outcome),
                                         lineage=lineage[0],
-                                        limits=Limits(max_files=_MAX_JAVA_FILES),
+                                        # 索引沿用自身的独立读取、总字节及 posting 预算。
+                                        # 主扫描完成续批时，索引不能仍然只允许首批文件。
+                                        limits=Limits(
+                                            max_files=min(
+                                                _MAX_JAVA_SCAN_FILES, max(_MAX_JAVA_FILES, scan_receipt["files_selected"])
+                                            ),
+                                            max_file_bytes=_MAX_FILE_BYTES,
+                                            max_total_bytes=_MAX_JAVA_SCAN_BYTES,
+                                        ),
                                     )
+                                    # 只有实际执行过结构扫描才填此块；复用索引不伪造本次读取数。
+                                    index_receipt["scan"] = {
+                                        "coverage": scan.coverage,
+                                        "files_total": scan.files_total,
+                                        "files_scanned": scan.scanned,
+                                        "read_failed": scan.read_failed,
+                                        "files_skipped": scan.files_total - scan.scanned - scan.read_failed,
+                                        "truncated_files": scan.truncated,
+                                        "bytes_scanned": scan.bytes_scanned,
+                                        "scan_limit_hit": scan.scan_limit_hit,
+                                        "structure_limit_hit": scan.structure_limit_hit,
+                                    }
                                     built = store.build_index(
                                         materialized.root, manifest, scan=scan
                                     )
@@ -1205,6 +1873,7 @@ class JadxAnalyzer(BaseAnalyzer):
                                                 index_receipt, built.reason
                                             )
                                     else:
+                                        index_receipt["coverage"] = built.coverage
                                         index_status = _index_status_from_build(
                                             built.state, built.coverage
                                         )
@@ -1324,9 +1993,90 @@ class JadxAnalyzer(BaseAnalyzer):
                 analyzer_error=bool(result.error),
                 index=index_receipt,
             )
+            if supplement_receipt is not None:
+                result.meta["jadx_receipt"]["supplement"] = supplement_receipt
         return result
 
     # ------------------------------------------------------------------
+
+    def _supplement_java(
+        self, original: _JadxRun, gaps: _JavaGaps, consume: Callable[[str, str], int],
+        tmp_dirs: list[str], apk_path: str, dex: list[str], resolved: _ResolvedJadx | object,
+    ) -> dict:
+        """At most one separate listing. A successful fallback never changes primary coverage."""
+        summary: dict = {
+            "mode": "fallback", "status": "skipped", "returncode": None, "reason_codes": [],
+            "timeout_seconds": int(_INSTRUCTION_TIMEOUT), "target_methods": gaps.stubs,
+            "matched_methods": 0, "unresolved_methods": gaps.stubs, "instruction_lines": 0,
+            "remaining_unverified_methods": gaps.stubs,
+            "files_total": 0, "files_selected": 0, "files_scanned": 0, "read_failed": 0,
+            "bytes_total": 0, "bytes_scanned": 0, "truncated_files": 0, "scan_exceptions": 0,
+            "scan_limit_hit": gaps.target_limit_omitted > 0, "discovery_failed": False,
+        }
+        p = original.process
+        if not gaps.targets:
+            summary["reason_codes"] = ["no_bindable_stubs"]
+            return summary
+        if (
+            not original.staged_digest or original.producer_gaps or p is None or p.timed_out
+            or p.forced_tree_kill or not p.ownership_complete or not p.termination_complete
+            or not _OUTPUT_UNVERIFIED_CODES.isdisjoint(p.reason_codes)
+            or not {"tree_state_unverified", "process_exit_unverified"}.isdisjoint(p.reason_codes)
+        ):
+            summary["reason_codes"] = ["primary_input_or_output_unverified"]
+            return summary
+        try:
+            folder = tempfile.mkdtemp(prefix="fxapk_jadx_instructions_")
+            tmp_dirs.append(folder)
+            fallback = self._run_jadx(
+                apk_path, folder, dex, resolved=resolved, fallback_for=original.staged_digest,
+            )
+            run = _run_receipt(fallback)
+            summary.update({"run": run, "status": fallback.status, "returncode": run["returncode"]})
+            reasons = set(run["reason_codes"])
+            if run.get("producer_error_count", 0):
+                reasons.add("supplement_errors_reported")
+            if fallback.status == "ok" and fallback.staged_digest == original.staged_digest and not reasons:
+                unresolved = _scan_instruction_targets(Path(folder), gaps, consume, summary)
+                summary["remaining_unverified_methods"] = summary["unresolved_methods"]
+                if (unresolved or gaps.recheck) and summary["files_total"]:
+                    from fxapk.analyzers.jadx_focused import review
+
+                    descriptors: dict[int, str] = {}
+                    _verify_unresolved_dex(
+                        apk_path, dex, original.staged_digest, gaps, unresolved, summary,
+                        emit=descriptors.__setitem__,
+                    )
+                    if descriptors:
+                        summary["method_review"] = review(
+                            apk_path, dex, original.staged_digest, resolved, tmp_dirs, descriptors,
+                            summary["dex_review"]["records"], consume,
+                        )
+                        derived = summary["method_review"].get("derived")
+                        if derived and derived["status"] == "partial":
+                            from fxapk.core.java_method_evidence import derived_binding
+
+                            derived["binding_sha256"] = derived_binding(derived, summary["dex_review"])
+                if not summary["files_total"]:
+                    reasons.add("supplement_output_empty")
+                for key in ("read_failed", "truncated_files", "scan_exceptions", "discovery_failed",
+                            "scan_limit_hit", "unresolved_methods"):
+                    if summary[key]:
+                        reasons.add(key)
+                if reasons:
+                    summary["status"] = "partial"
+            else:
+                reasons.add("supplement_process_incomplete")
+                if summary["status"] == "ok":
+                    summary["status"] = "partial"
+            summary["reason_codes"] = sorted(reasons)
+        except Exception:
+            logger.exception("[jadx] 补充指令失败，完整保留原始扫描结局")
+            summary.update({"status": "failed", "reason_codes": ["supplement_exception"]})
+            summary["unresolved_methods"] = gaps.stubs - summary["matched_methods"]
+            if "dex_review" not in summary:
+                summary["remaining_unverified_methods"] = summary["unresolved_methods"]
+        return summary
 
     def _run_jadx(
         self,
@@ -1335,6 +2085,7 @@ class JadxAnalyzer(BaseAnalyzer):
         extra_dex_paths: list[str] | None = None,
         *,
         resolved: _ResolvedJadx | object = _RESOLVED_UNSET,
+        fallback_for: str | None = None,
     ) -> _JadxRun:
         """跑 jadx --no-res -d <out> <apk> [dump.dex...]。返回 :class:`_JadxRun`（不抛）。
 
@@ -1355,8 +2106,9 @@ class JadxAnalyzer(BaseAnalyzer):
         #   （自带 JRE → 注入 JAVA_HOME，无系统 Java 也能跑）。返回完整路径而非裸名：
         #   Windows 上 jadx 是 .bat，裸名经 subprocess 启动会 WinError 2。
         dex_inputs = list(extra_dex_paths or [])
-        timeout = self._jadx_timeout(len(dex_inputs))
-        digest = _options_digest(apk_path, dex_inputs, timeout)
+        fallback = fallback_for is not None
+        timeout = _INSTRUCTION_TIMEOUT if fallback else self._jadx_timeout(len(dex_inputs))
+        digest = _options_digest(apk_path, dex_inputs, timeout, fallback=fallback)
         if resolved is _RESOLVED_UNSET:
             effective_resolved = tools.resolve_jadx()
         else:
@@ -1392,7 +2144,9 @@ class JadxAnalyzer(BaseAnalyzer):
         # Concurrent JADX passes can emit different try/finally bodies for the
         # same DEX. Keep evidence source bytes reproducible across worker lanes.
         cmd = [*launch_cmd, "--no-res", "--threads-count", "1"]
-        if staged_dex:
+        if fallback:
+            cmd.extend(["--decompilation-mode", "fallback"])
+        elif staged_dex:
             # dump DEX 常从进程内存抓取，checksum/signature 与磁盘态不一致，jadx 默认
             # verify-checksum=yes 会拒载它们。关掉校验让脱壳 DEX 也能反编译（正规 APK 无副作用）。
             cmd.append("-Pdex-input.verify-checksum=no")
@@ -1407,8 +2161,22 @@ class JadxAnalyzer(BaseAnalyzer):
             1 + len(staged_dex),
             len(staged_dex),
         )
+        staged_digest = ""
         try:
-            owned = proctree.run_owned(cmd, timeout=timeout, env=env)
+            if fallback:
+                staged_digest = _staged_identity(staged_apk, staged_dex)
+                if not staged_digest or staged_digest != fallback_for:
+                    return _JadxRun("failed", digest, producer_gaps=("input_identity_mismatch",))
+            if fallback:
+                owned = proctree.run_owned(
+                    cmd, timeout=timeout, env=env,
+                    max_stdout_bytes=_INSTRUCTION_STREAM_BYTES,
+                    max_stderr_bytes=_INSTRUCTION_STREAM_BYTES,
+                )
+            else:
+                owned = proctree.run_owned(cmd, timeout=timeout, env=env)
+            if not fallback and owned.returncode not in (0, None) and owned.termination_complete:
+                staged_digest = _staged_identity(staged_apk, staged_dex)
         finally:
             if os.path.lexists(inputs_dir):
                 _make_tree_writable(str(inputs_dir))
@@ -1434,11 +2202,7 @@ class JadxAnalyzer(BaseAnalyzer):
             logger.warning("[jadx] 反编译超时（%ss），进程树已终止：%s", timeout, apk_path)
             status = "timeout"
         elif owned.returncode != 0:
-            logger.warning(
-                "[jadx] 非零退出（%s），按部分产物继续扫描。stderr 尾部：%s",
-                owned.returncode,
-                (owned.stderr or "")[-1000:],
-            )
+            logger.warning("[jadx] 非零退出（%s），按部分产物继续扫描", owned.returncode)
             status = "partial"
         elif owned.forced_tree_kill or not owned.termination_complete:
             # Sources may still have been in flight when the root exited.
@@ -1453,7 +2217,7 @@ class JadxAnalyzer(BaseAnalyzer):
             status = "partial"
         else:
             status = "ok"
-        return _JadxRun(status, digest, owned, producer_gaps=tuple(sorted(diagnostics)))
+        return _JadxRun(status, digest, owned, producer_gaps=tuple(sorted(diagnostics)), staged_digest=staged_digest)
 
     @staticmethod
     def _jadx_timeout(n_extra_dex: int) -> float:
@@ -1466,22 +2230,15 @@ class JadxAnalyzer(BaseAnalyzer):
             return _TIMEOUT
         return min(_TIMEOUT + _TIMEOUT_PER_EXTRA_DEX * n_extra_dex, _TIMEOUT_MAX)
 
-    def _scan_java(self, root: Path) -> _ScanOutcome:
+    def _scan_java(
+        self, root: Path, *, supplement: Callable[[_JavaGaps, Callable[[str, str], int]], dict] | None = None,
+    ) -> _ScanOutcome:
         """扫 root 下所有 .java，从字符串字面量抽端点、从键值抽密钥、产 config-chain 层② 共现链。
 
         ``decrypt_candidates`` 是机器可读的「待 AI 解密」清单（疑似加密配置串 + 疑似解密 helper +
         位置），供下游 AI/appcrypto 拾取尝试解密；``suppressed`` 是被 string_graph 降噪规则压制的
-        候选数（按原因分组），只计数、不进 Finding；``truncated`` 表示 .java 文件数撞了
-        ``_MAX_JAVA_FILES`` 上限、扫描被截断（落 meta 供报告区分「恰好 N 个」与「截断于 N 个」）。
-
-        ★确定性截断：先**全量收集**规范化（NFC）相对路径、确定性排序，再取前 ``_MAX_JAVA_FILES``
-        个。此前直接按 ``rglob`` 的文件系统枚举顺序取前 N 个——命中上限时被扫到的子集随枚举顺序
-        漂移，同一产物树两次扫描可能覆盖不同文件。排序键取（casefold, 原串）二元组：同一棵树内
-        完全确定，且 NTFS 线程竞争造成的目录大小写翻转（v/V）不改变选中集合。
-
-        覆盖统计（receipt 的 scan 块）：total/selected/scanned/read_failed/truncated_files、
-        bytes_total/bytes_scanned、scan_limit_hit、selected_paths_digest（选中集合的顺序敏感
-        sha256，证明两次枚举选了同一子集而不必把最多 _MAX_JAVA_FILES 条路径塞进报告）。
+        候选数（按原因分组），只计数、不进 Finding。跨窗口复用同一批收集器及去重键。
+        规范化排序、分批、累计预算和覆盖账由 _scan_java_batches 处理。
         """
         collector: dict[str, Endpoint] = {}
         secret_hits: dict[tuple[str, str], Finding] = {}
@@ -1490,81 +2247,29 @@ class JadxAnalyzer(BaseAnalyzer):
         # 本次扫描共享：作用域字节预算每个文件至多 +1，扫完并入 suppressed["scope-budget"]。
         scope_budget_stats: dict[str, int] = {}
 
-        candidates: list[tuple[Path, str]] = []  # (磁盘路径, NFC 规范化相对路径)
-        discovery_failed = False
-        try:
-            for java in root.rglob("*.java"):
-                rel_nfc = unicodedata.normalize("NFC", java.relative_to(root).as_posix())
-                candidates.append((java, rel_nfc))
-        except OSError:
-            # 枚举中途失败 → 已收集的只是不完整子集，必须留痕并使 receipt 不 complete，
-            # 不许把「枚举断在半路」静默当成「就这么多文件」。
-            logger.exception("[jadx] 枚举 .java 产物树失败，覆盖不完整：%s", root)
-            discovery_failed = True
-        candidates.sort(key=lambda item: (item[1].casefold(), item[1]))
-
-        files_total = len(candidates)
-        scan_limit_hit = files_total > _MAX_JAVA_FILES
-        if scan_limit_hit:
-            logger.warning(
-                "[jadx] .java 文件数 %d 超过上限 %d，确定性排序后截断扫描",
-                files_total, _MAX_JAVA_FILES,
-            )
-        selected = candidates[:_MAX_JAVA_FILES]
-        # NUL 分隔：路径里不可能出现 \0（任何文件系统），拼接无歧义；\n 在 POSIX 文件名里合法。
-        paths_digest = hashlib.sha256(
-            "\0".join(rel.lower() for _, rel in selected).encode("utf-8")
-        ).hexdigest()
-
-        n_files = 0
-        files_scanned = 0
-        read_failed = 0
-        truncated_files = 0
-        bytes_total = 0
-        bytes_scanned = 0
-        scan_exceptions = 0  # 单文件扫描内部异常数：吞掉不炸，但必须留痕挡 complete
-        for java, rel_nfc in selected:
-            try:
-                # ★有界读取：此前 read_bytes() 全量载入后才截断，单文件内存峰值实际
-                # 不受 _MAX_FILE_BYTES 约束——敌对样本放一个超大 .java 即可顶爆内存。
-                # bytes_total 保持「真实文件大小」语义（stat），截断判定不变。
-                file_size = java.stat().st_size
-                with java.open("rb") as stream:
-                    data = stream.read(_MAX_FILE_BYTES + 1)
-            except Exception:
-                logger.exception("[jadx] 读取 .java 失败，跳过：%s", java)
-                read_failed += 1
-                continue
-            files_scanned += 1
-            bytes_total += file_size
-            if len(data) > _MAX_FILE_BYTES:
-                truncated_files += 1
-                data = data[:_MAX_FILE_BYTES]
-            bytes_scanned += len(data)
-            if not data:
-                continue
-            n_files += 1
-            text = data.decode("utf-8", errors="ignore")
-            # ★确定性：规范化相对路径为「正斜杠 + 全小写」再作 evidence.location。jadx 多线程反编译混淆
-            # APK 时，仅大小写不同的包/类名（v/V）在 NTFS 大小写不敏感盘上的落地大小写由线程竞争决定，
-            # 同一样本两次运行可产 sources\v\... 或 sources\V\...；location 直接吃磁盘大小写会让 evidence_id
-            # 跨运行漂移（破坏 core/integrity.evidence_id 的「稳定坐标」承诺 + 串行==并行逐字节一致不变式）。
-            # as_posix().lower() 使 location 跨运行、跨 OS 确定。代价：Linux 上仅大小写不同的孪生混淆类会
-            # 并到同一 location（去重合并一条）——但二者是同端点/同凭据值的孪生，且 Windows 本就已坍缩，取证无损。
-            rel = rel_nfc.lower()
+        def consume(text: str, rel: str) -> int:
+            # 两类扫描独立捕获错误；单个文件失败不应影响其他文件或后续批次。
+            errors = 0
             try:
                 self._scan_text(text, rel, collector, secret_hits)
             except Exception:
-                scan_exceptions += 1
+                errors += 1
                 logger.exception("[jadx] 扫描 .java 失败，跳过：%s", rel)
-            # config-chain 层②：方法作用域内 密文→解密/消费(→sink) 共现链（启发式、独立 try 不连累端点/密钥扫描）。
             try:
                 for chain in scan_java_source(text, rel, stats=scope_budget_stats):
                     key = (chain.location, chain.secret[:64])
                     chain_objs.setdefault(key, chain)
             except Exception:
-                scan_exceptions += 1
+                errors += 1
                 logger.exception("[jadx] string_graph 扫描失败，跳过：%s", rel)
+            return errors
+
+        gaps = _JavaGaps() if supplement else None
+        scan_receipt = _scan_java_batches(root, consume, gaps)
+        supplement_receipt = None
+        if gaps is not None and supplement is not None:
+            scan_receipt["decompilation_diagnostics"] = gaps.receipt()
+            supplement_receipt = supplement(gaps, consume)
         # 压制链（第三方库路径 / 密码学参数表）只计数、不进 Finding 与待解密清单：它们是降噪规则的产物，
         # 但规则的 key 落在样本可控输入上，所以条数要留痕——压制量突然变大本身就是值得复核的信号。
         chains = []
@@ -1582,23 +2287,12 @@ class JadxAnalyzer(BaseAnalyzer):
         return _ScanOutcome(
             endpoints=list(collector.values()),
             findings=findings,
-            n_files=n_files,
+            n_files=scan_receipt["files_processed"],
             decrypt_candidates=decrypt,
             suppressed=dict(suppressed),
-            truncated=scan_limit_hit,
-            receipt={
-                "files_total": files_total,
-                "files_selected": len(selected),
-                "files_scanned": files_scanned,
-                "read_failed": read_failed,
-                "truncated_files": truncated_files,
-                "bytes_total": bytes_total,
-                "bytes_scanned": bytes_scanned,
-                "scan_exceptions": scan_exceptions,
-                "scan_limit_hit": scan_limit_hit,
-                "discovery_failed": discovery_failed,
-                "selected_paths_digest": f"sha256:{paths_digest}",
-            },
+            truncated=scan_receipt["scan_limit_hit"],
+            receipt=scan_receipt,
+            supplement=supplement_receipt,
         )
 
     def _scan_text(
@@ -1744,7 +2438,7 @@ class JadxAnalyzer(BaseAnalyzer):
 # ---------------------------------------------------------------------------
 
 
-def _options_digest(apk_path: str, dex_inputs: list[str], timeout: float) -> str:
+def _options_digest(apk_path: str, dex_inputs: list[str], timeout: float, *, fallback: bool = False) -> str:
     """本次 jadx 执行的**语义参数**摘要（canonical JSON 的 sha256）。
 
     覆盖：jadx 语义 flags（含 checksum 校验开关）、APK 与额外 DEX 的逻辑身份
@@ -1760,11 +2454,18 @@ def _options_digest(apk_path: str, dex_inputs: list[str], timeout: float) -> str
         return {"name": os.path.basename(path), "size": size}
 
     payload = {
-        "jadx_args": ["--no-res", "--threads-count", "1"] + (["-Pdex-input.verify-checksum=no"] if dex_inputs else []),
+        "jadx_args": ["--no-res", "--threads-count", "1"] + (
+            ["--decompilation-mode", "fallback"] if fallback else
+            ["-Pdex-input.verify-checksum=no"] if dex_inputs else []
+        ),
         "apk": _identity(apk_path),
         "extra_dex": [_identity(p) for p in dex_inputs],
         "timeout": timeout,
         "max_java_files": _MAX_JAVA_FILES,
+        "java_window_files": _JAVA_WINDOW_FILES,
+        "max_java_scan_files": _MAX_JAVA_SCAN_FILES,
+        "max_java_discovery": _MAX_JAVA_DISCOVERY,
+        "max_java_scan_bytes": _MAX_JAVA_SCAN_BYTES,
         "max_file_bytes": _MAX_FILE_BYTES,
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -1783,9 +2484,9 @@ def _run_receipt(run: _JadxRun) -> dict:
             "termination_complete": True,
             "forced_tree_kill": False,
             "returncode": None,
-            "reason_codes": ["jadx_unavailable"],
+            "reason_codes": list(run.producer_gaps) or ["jadx_unavailable"],
         }
-    return {
+    summary = {
         "status": run.status,
         "options_digest": run.options_digest,
         "timed_out": bool(p.timed_out),
@@ -1795,6 +2496,13 @@ def _run_receipt(run: _JadxRun) -> dict:
         "returncode": p.returncode,
         "reason_codes": sorted(set(p.reason_codes).union(run.producer_gaps)),
     }
+    counts = [
+        int(found[1]) for stream in (p.stdout, p.stderr) for line in (stream or "").splitlines()
+        if (found := _ERROR_SUMMARY.fullmatch(line.strip()))
+    ]
+    if counts:
+        summary["producer_error_count"] = max(counts)
+    return summary
 
 
 def _build_jadx_receipt(

@@ -18,6 +18,7 @@ from fxapk.core.visibility import (
     _CLAIM_LABELS,
     PERSISTED_VISIBILITY_INVALID_NOTE,
     VIS_UNKNOWN,
+    java_recovery_summary,
     java_scan_counts,
     normalize_saved_visibility_level,
     persisted_visibility_containers_valid,
@@ -1255,6 +1256,11 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         return {"error": "report 非 dict", "leads": []}
     raw_meta = report.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    from fxapk.core.upload_config.presentation import compact_upload, project_findings, project_upload
+
+    upload = project_upload(meta)
+    if isinstance(report.get("findings"), list):
+        report = {**report, "findings": project_findings(report["findings"], upload, serialized=True)}
     # digest intentionally consumes raw JSON for tolerance.  Project scope
     # before *any* count/sort/render decision so stale or forged materialized
     # booleans/advice cannot let batch/legacy evidence outrank current-case
@@ -1439,6 +1445,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     manifest = meta.get("evidence_manifest")
     if isinstance(manifest, dict) and (storage := storage_projection(manifest.get("archive_storage"))):
         digest["archive_storage"] = storage
+    if upload is not None:
+        digest["upload_config"] = compact_upload(upload)
+    elif meta.get("upload_config_skip_reason") in ("disabled", "not_applicable_or_unbound"):
+        digest["upload_config"] = {"status": "skipped", "reason": meta["upload_config_skip_reason"]}
     flutter = meta.get("flutter_analysis")
     if isinstance(flutter, dict):
         coverage = flutter.get("coverage")
@@ -1764,6 +1774,9 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     java_scan = java_scan_counts(meta)
     if java_scan is not None:
         digest["visibility"]["java_scan"] = java_scan
+    java_recovery = java_recovery_summary(meta)
+    if java_recovery is not None:
+        digest["visibility"]["java_recovery"] = java_recovery
     if _coverage:
         digest["coverage"] = _coverage
     parser_execution = meta.get("parser_execution")

@@ -22,7 +22,24 @@ HEAD = "a" * 40
 TREE = "b" * 40
 NO_PRINT = "synthetic receipt text not for the log"
 ROOT = Path(__file__).resolve().parents[1]
-BASH = shutil.which("bash")
+
+
+def _find_bash() -> str | None:
+    if os.name != "nt":
+        return shutil.which("bash")
+    # Windows may put the WSL launcher ahead of Git Bash on PATH. This test
+    # exercises a POSIX shell script and needs the shell shipped with Git.
+    git = shutil.which("git")
+    if git is not None:
+        root = Path(git).resolve().parent.parent
+        for candidate in (root / "usr" / "bin" / "bash.exe", root / "bin" / "bash.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    # Preserve the existing PATH fallback. Do not turn a failed run into a skip.
+    return shutil.which("bash")
+
+
+BASH = _find_bash()
 
 
 @pytest.fixture

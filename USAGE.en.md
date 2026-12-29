@@ -14,6 +14,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Authorized online retention of HTTP redirects and responses (no JS execution; add `--follow-cross-host` for per-hop SSRF-guarded cross-host redirects) | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; supports `--enrich all\|attribution-only\|offline` and `--deep-enrich/--no-deep-enrich`; add `--offline` for no network |
 | Ingest a saved fxfetch task archive offline | `fxapk intake-fetch <ZIP> --fxfetch <trusted-local-CLI> --out <new-directory>`; optionally add `--review-manifest <manifest>` |
+| Check APK and IPA upload destinations offline | `fxapk upload-config sample.ipa --peer other.ipa --output review.json` or `fxapk analyze sample.apk --offline --upload-config`. See the [review guide](UPLOAD-CONFIG.md). |
 | Review supplied targeted evidence | `fxapk evidence-review <manifest> --report <existing-report.json> --out <new-directory>`; `--report` is optional |
 | Authorized targeted DEX/JNI recovery | `fxapk recover-runtime [<plan.json> \| --package <pkg>] --out <new-directory>`; supports automatic package PID/APK/maps recovery or explicit JSON plan |
 | Batch | `fxapk batch <dir>` |

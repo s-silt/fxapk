@@ -29,6 +29,43 @@ META_WRITE_CATEGORIES = {
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
 
+def _snapshot_identity(
+    apk: Path, snapshot_sha256: str, split_receipt: dict | None, dir_bundle_input: bool,
+) -> tuple[dict, bool, bool]:
+    """Both legacy decoding and optional review must use the accepted snapshot."""
+    input_identity_changed = False
+    from fxapk import __version__
+    from fxapk.core.integrity import sample_fingerprint
+
+    is_split_directory = split_receipt is not None and split_receipt.get("input_kind") == "directory"
+    is_closed_directory = is_split_directory or dir_bundle_input
+    if is_closed_directory:
+        manifest = {
+            "sha256": snapshot_sha256,
+            "sha256_scope": (
+                "fxapk-split-directory-v1" if is_split_directory else "fxapk-dir-bundle-v1"
+            ),
+            "input_kind": "directory",
+            "tool_version": __version__,
+        }
+    else:
+        manifest = sample_fingerprint(str(apk), tool_version=__version__)
+    if snapshot_sha256 and manifest.get("sha256") != snapshot_sha256:
+        input_identity_changed = True
+        manifest = {**manifest, "post_analysis_sha256": manifest.get("sha256", ""),
+                    "sha256": snapshot_sha256, "sha1": "", "md5": "", "size": 0,
+                    "status": "input_changed"}
+    decode_identity_verified = (
+        not is_closed_directory
+        and isinstance(snapshot_sha256, str)
+        and len(snapshot_sha256) == 64
+        and all(c in "0123456789abcdef" for c in snapshot_sha256)
+        and manifest.get("sha256") == snapshot_sha256
+        and not input_identity_changed
+    )
+    return manifest, input_identity_changed, decode_identity_verified
+
+
 if TYPE_CHECKING:
 
     def _facade():

@@ -161,7 +161,12 @@ def _index_state_and_coverage(
     if status == "built":
         return index_ledger.IndexQueryState.REBUILT, "complete"
     if status == "reused":
-        return index_ledger.IndexQueryState.HIT, "complete"
+        # 命中缓存是查询动作的结局，覆盖程度沿用实际已验的 manifest。
+        # 仅旧格式缺字段时保留原映射；显式非法值不能升格为完整覆盖。
+        coverage = index.get("coverage", "complete")
+        if isinstance(coverage, str) and coverage in ("complete", "partial"):
+            return index_ledger.IndexQueryState.HIT, coverage
+        return index_ledger.IndexQueryState.UNAVAILABLE, None
     if status == "partial":
         return index_ledger.IndexQueryState.REBUILT, "partial"
     if status == "failed":

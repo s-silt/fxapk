@@ -129,6 +129,7 @@ _NATIVE_COVERAGE_ANALYZERS: list[str] = [
     "native_struct",
 ]
 _RESOURCE_COVERAGE_ANALYZERS: list[str] = [
+    "upload_config",
     "admin_panel",
     "api_surface_asset",
     "backend_credential",
@@ -167,10 +168,12 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
     "native": (
+        "upload_config",
         "native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle", "windows_pe",
         *sorted(k for k in iter_coverage_meta_keys(_NATIVE_COVERAGE_ANALYZERS) if not k.startswith("dex_")),
     ),
     "resource": (
+        "upload_config",
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
         "remote_config_fetch_capped",
@@ -804,6 +807,77 @@ def java_scan_counts(meta: object) -> dict[str, int] | None:
     return {"files_scanned": scanned, "files_total": total}
 
 
+def java_recovery_summary(meta: object) -> dict[str, Any] | None:
+    """A second process never overwrites a nonzero primary exit or Java coverage."""
+    from .java_method_evidence import verified_methods
+
+    r = meta.get("jadx_receipt") if isinstance(meta, Mapping) else None
+    if not isinstance(r, Mapping) or "supplement" not in r:
+        return None
+    invalid = {"status": "unverified"}
+    extra, scan, runs = r["supplement"], r.get("scan"), r.get("runs")
+    if not isinstance(extra, Mapping) or not isinstance(scan, Mapping):
+        return invalid
+    if not isinstance(runs, list) or not runs or not isinstance(runs[0], Mapping):
+        return invalid
+    primary = runs[0]
+    code = primary.get("returncode")
+    if type(code) is not int or code == 0 or r.get("complete") is not False:
+        return invalid
+    errors = primary.get("producer_error_count")
+    if errors is not None and (type(errors) is not int or not 0 <= errors <= 10**9):
+        return invalid
+    counts = scan.get("decompilation_diagnostics")
+    if not isinstance(counts, Mapping) or extra.get("mode") != "fallback":
+        return invalid
+    fields = ("target_methods", "matched_methods", "unresolved_methods", "instruction_lines",
+              "files_scanned", "files_total", "read_failed", "truncated_files", "scan_exceptions")
+    n: dict[str, int] = {}
+    for source, keys in ((extra, fields), (counts, ("error_markers", "affected_files", "method_stubs"))):
+        for k in keys:
+            v = source.get(k)
+            if type(v) is not int or not 0 <= v <= 2**32:
+                return invalid
+            n[k] = v
+    status, rc = extra.get("status"), extra.get("returncode")
+    if status not in ("ok", "partial", "failed", "timeout", "skipped", "unavailable"):
+        return invalid
+    if rc is not None and type(rc) is not int:
+        return invalid
+    if (
+        n["matched_methods"] + n["unresolved_methods"] != n["target_methods"]
+        or n["target_methods"] != n["method_stubs"]
+        or n["files_scanned"] > n["files_total"]
+        or n["instruction_lines"] < n["matched_methods"]
+        or (n["matched_methods"] and not n["files_scanned"])
+        or (status == "skipped" and (rc is not None or n["matched_methods"]))
+    ):
+        return invalid
+    if n["matched_methods"] or status == "ok":
+        job = extra.get("run")
+        if not isinstance(job, Mapping) or rc != 0 or type(job.get("returncode")) is not int:
+            return invalid
+        if job.get("returncode") != 0 or job.get("status") != "ok" or job.get("producer_error_count", 0):
+            return invalid
+        if any(job.get(k) is not True for k in ("ownership_complete", "termination_complete")):
+            return invalid
+        if any(job.get(k) is not False for k in ("forced_tree_kill", "timed_out")):
+            return invalid
+    if status == "ok" and (
+        n["unresolved_methods"] or n["read_failed"] or n["truncated_files"] or n["scan_exceptions"]
+        or extra.get("scan_limit_hit") is not False or extra.get("discovery_failed") is not False
+    ):
+        return invalid
+    try:
+        methods = verified_methods(extra, n, meta.get("sample_sha256") if isinstance(meta, Mapping) else None)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return invalid
+    return {
+        "status": status, "first_returncode": code, "producer_errors": errors,
+        "returncode": rc, "mode": "fallback", "scope": "instruction_only", **n, **methods,
+    }
+
+
 _JAVA_SAVED_CONFLICT_NOTE = "Java 可见性快照的完整状态与截断扫描记录冲突，不能判为完整"
 _JAVA_SAVED_FILE_LIMIT_NOTE = "Java 可见性快照的完整状态与文件数量上限记录冲突（scan_limit_hit），不能判为完整"
 #: 由 ``_CLAIM_REQUIREMENTS`` 派生：依赖 java 面的主张（保持表内顺序）。
@@ -1005,6 +1079,36 @@ def _flutter_native_gap_reason(meta: dict) -> str | None:
     return None
 
 
+def _upload_gap(meta: dict, layer: str) -> bool:
+    """Unmatched external events never downgrade native or resource coverage."""
+    receipt = meta.get("upload_config")
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("status") == "failed":
+        return True
+    gaps = receipt.get("gaps")
+    if not isinstance(gaps, list):
+        return False
+    for reason in gaps:
+        if not isinstance(reason, str):
+            continue
+        if reason in {"member_unreadable", "member_or_total_limit", "target_limit", "size_mismatch"}:
+            return True
+        if reason == "bad_info_plist" or layer == "native" and reason in {
+            "main_image_unavailable", "encrypted_main_not_run", "missing_ipa_identity",
+            "additional_initializers_not_run", "incomplete_destination_slots", "initializer_incomplete",
+        }:
+            return True
+        if layer == "resource" and reason.startswith(("config_", "invalid_config_", "resource_")):
+            return True
+        if layer == "native" and ("native" in reason or reason.startswith(("request_", "library_"))):
+            return True
+    libraries = receipt.get("libraries")
+    return layer == "native" and isinstance(libraries, list) and any(
+        isinstance(lib, dict) and lib.get("status") == "incomplete" for lib in libraries
+    )
+
+
 def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     """native 层可见性——声明式信号的单调格点归约。
 
@@ -1032,6 +1136,10 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
         entries.append({"status": VIS_PARTIAL, "reason": native_cov_reason})
 
     flutter_reason = _flutter_native_gap_reason(meta)
+    upload_reason = "上传配置所涉原生库检查不完整，不能排除尚未观察到的地址"
+    upload_gap = _upload_gap(meta, "native")
+    if upload_gap:
+        entries.append({"status": VIS_PARTIAL, "reason": upload_reason})
     if flutter_reason is not None:
         entries.append({"status": VIS_PARTIAL, "reason": flutter_reason})
 
@@ -1188,6 +1296,8 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
         why = [*why, native_cov_reason]
     if status in (VIS_PARTIAL, VIS_OPAQUE) and flutter_reason is not None and flutter_reason not in why:
         why = [*why, flutter_reason]
+    if status in (VIS_PARTIAL, VIS_OPAQUE) and upload_gap and upload_reason not in why:
+        why = [*why, upload_reason]
     return status, why
 
 
@@ -1308,6 +1418,9 @@ _RESOURCE_RULES: tuple[OrderedVisibilityRule, ...] = (
         VIS_UNAVAILABLE, "资源列举失败：本次分析未能枚举包内资源，该层完全未看"
     ) if m.get("resource_listing_failed") else None),
     OrderedVisibilityRule("file_read_gaps", _resource_read_gap_rule),
+    OrderedVisibilityRule("upload_config", lambda m: _hit(
+        VIS_PARTIAL, "部分上传配置资源未能完整解析"
+    ) if _upload_gap(m, "resource") else None),
     OrderedVisibilityRule("crypto_recipe", lambda m: _hit(
         VIS_PARTIAL, "资源层存在已识别的加密配置文件；在解密并入之前该部分不可读"
     ) if isinstance(m.get("crypto_recipe"), dict) and m.get("crypto_recipe") else None),

@@ -1409,6 +1409,19 @@ def _safe_filename(value: str, *, fallback: str = "letter") -> str:
     return cleaned or fallback
 
 
+def _draft_filename(category: object, target: str, used: set[str]) -> str:
+    """Make one portable filename per draft, including case-only collisions."""
+    group = _safe_filename(_str_or_empty(category), fallback="LEAD")
+    stem = f"{group}_{_safe_filename(target)}"
+    name = stem
+    seq = 1
+    while name.casefold() in used:
+        seq += 1
+        name = f"{stem}-{seq}"
+    used.add(name.casefold())
+    return f"{name}.md"
+
+
 def write_letters(letters: list[dict[str, Any]], out_dir: str) -> list[str]:
     """把文书写到 <out_dir>/letters/ 下，每份一个 md，再写 index.md 索引。
 
@@ -1430,18 +1443,8 @@ def write_letters(letters: list[dict[str, Any]], out_dir: str) -> list[str]:
 
     used_names: set[str] = set()
     for letter in letters:
-        category = _safe_filename(_str_or_empty(letter.get("category")), fallback="LEAD")
         target = _str_or_empty(letter.get("target"))
-        stem = f"{category}_{_safe_filename(target)}"
-        # 同名去重：追加 -2 / -3…
-        name = stem
-        seq = 1
-        while name in used_names:
-            seq += 1
-            name = f"{stem}-{seq}"
-        used_names.add(name)
-
-        filename = f"{name}.md"
+        filename = _draft_filename(letter.get("category"), target, used_names)
         file_path = base / filename
         body = _str_or_empty(letter.get("body_md"))
         try:

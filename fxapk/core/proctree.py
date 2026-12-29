@@ -46,15 +46,21 @@ logger = logging.getLogger(__name__)
 #: 门进程放弃码：stdin 在收到命令前就 EOF（父进程 assign 失败后主动收口）→ 未执行任何命令。
 _GATE_ABORT_EXIT = 250
 
+# Windows Popen.wait() returns a DWORD, but CPython's sys.exit accepts a
+# signed C int. Pass the same 32 bits or high-bit NTSTATUS values become -1.
+_EXIT_DWORD = "sys.exit(rc - 0x100000000 if rc >= 0x80000000 else rc)"
+
 #: 门进程源码（单行、无换行，规避命令行换行转义差异）。收到一行 JSON 命令前不 spawn 任何
 #: 子进程；EOF → 以 _GATE_ABORT_EXIT 退出。子进程继承门的 stdout/stderr（即父进程的管道）。
 _GATE_SOURCE = (
     "import json,os,subprocess,sys;"
     "line=sys.stdin.buffer.readline();"
-    "sys.exit(250) if not line.strip() else "
-    "(lambda p:sys.exit(subprocess.Popen(p['cmd'],executable=p.get('executable'),"
-    "env=(dict(os.environ,__PYVENV_LAUNCHER__=p['launcher']) if p.get('launcher') else None)).wait()) "
-    "if isinstance(p,dict) else sys.exit(subprocess.Popen(p).wait()))(json.loads(line))"
+    "line.strip() or sys.exit(250);"
+    "p=json.loads(line);"
+    "rc=(subprocess.Popen(p['cmd'],executable=p.get('executable'),"
+    "env=(dict(os.environ,__PYVENV_LAUNCHER__=p['launcher']) if p.get('launcher') else None)) "
+    "if isinstance(p,dict) else subprocess.Popen(p)).wait();"
+    + _EXIT_DWORD
 )
 
 #: 持久会话门进程源码：逐字节读 fd 0 到首个换行（绝不预读后续请求字节），随后放行受控子进程继承 fd 0/1/2。
@@ -68,7 +74,8 @@ _SESSION_GATE_SOURCE = (
     "if not b.strip(): sys.exit(250)\\n"
     "p=json.loads(b.decode(\"utf-8\"))\\n"
     "e=dict(os.environ,__PYVENV_LAUNCHER__=p[\"launcher\"]) if p.get(\"launcher\") else None\\n"
-    "sys.exit(subprocess.Popen(p[\"cmd\"],executable=p.get(\"executable\"),env=e).wait())')"
+    "rc=subprocess.Popen(p[\"cmd\"],executable=p.get(\"executable\"),env=e).wait()\\n"
+    + _EXIT_DWORD + "')"
 )
 
 #: 终止后确认无存活的轮询预算（秒）与间隔。内核回收进程通常毫秒级；5s 是几个数量级的余量。
@@ -1075,8 +1082,8 @@ if sys.platform == "win32":
             # 超时路径此前把 returncode 强制写成 None，正常退出码和被强杀的真实退出码都消失。
             stdout, stderr = capture.finish(reasons)
             returncode = _reap_returncode(proc, reasons)
-            if returncode == _GATE_ABORT_EXIT:
-                # 理论不可达（owned 才发命令），防御性定性为放弃执行。
+            if not sent and returncode == _GATE_ABORT_EXIT:
+                # 完整非空 JSON 已写入时，250 也是合法的工具失败码。
                 reasons.append("gate_aborted")
                 returncode = None
             result = OwnedRun(

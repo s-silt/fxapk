@@ -1,7 +1,9 @@
 """Bounded AArch64 function execution; no host syscalls or implicit import stubs."""
 from __future__ import annotations
 
-import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .common import hex_bytes, integer, result, sha256
 from .native import review as elf_review
@@ -10,6 +12,9 @@ from .native import review as elf_review
 _IMPORT_TRAP_BASE = 0x7300000000
 _MAX_RELOCATIONS = 65536
 _R_ABS64, _R_GLOB_DAT, _R_JUMP_SLOT, _R_RELATIVE = 257, 1025, 1026, 1027
+_MAX_VECTORS, _MAX_ARGUMENTS, _MAX_BUFFER = 16, 8, 65536
+# Both input and expected buffers use two hexadecimal characters per byte.
+_VECTOR_JSON_BYTES = _MAX_VECTORS * _MAX_ARGUMENTS * _MAX_BUFFER * 2 * 2
 
 
 def _dynamic_relocations(elf: object, base: int, symbol_stubs: dict[str, int]) -> tuple[list[tuple[int, int]], dict[int, str]] | str:
@@ -69,13 +74,80 @@ def _dynamic_relocations(elf: object, base: int, symbol_stubs: dict[str, int]) -
     return writes, unresolved
 
 
+def _input_lists(options: dict) -> tuple[list, list]:
+    vectors = options.get("vectors")
+    if not isinstance(vectors, list) or not 1 <= len(vectors) <= _MAX_VECTORS:
+        raise ValueError("emulation_vectors_required")
+    stubs = options.get("stubs", [])
+    if not isinstance(stubs, list) or len(stubs) > 32:
+        raise ValueError("emulation_stub_budget")
+    for vector in vectors:
+        args = vector.get("args", [])
+        if not isinstance(args, list) or len(args) > _MAX_ARGUMENTS:
+            raise ValueError("emulation_argument_budget")
+    return vectors, stubs
+
+
+def _validate_direct_transport(options: dict) -> None:
+    """Reject values JSON would silently coerce into acceptable worker input."""
+    vectors, stubs = _input_lists(options)  # tuples would become lists
+    # json.dumps serializes int subclasses (including IntEnum) as exact ints.
+    # Apply the same integer contract before serialization. The worker still
+    # enforces every field's own range on all platforms.
+    for name in ("entry", "base", "instruction_limit", "timeout_ms"):
+        if options.get(name) is not None:
+            integer(options[name])
+    for stub in stubs:
+        if isinstance(stub, dict):
+            for name in ("address", "return_value"):
+                if name in stub:
+                    integer(stub[name])
+    for vector in vectors:
+        if "expected_return" in vector:
+            integer(vector["expected_return"])
+        for arg in vector.get("args", []):
+            if isinstance(arg, dict):
+                if "size" in arg:
+                    integer(arg["size"])
+            else:
+                integer(arg)
+
+
 def review(data: bytes, options: dict) -> dict:
-    import unicorn as uc
+    """Run direct Windows callers in the same owned job as manifest reviews.
+
+    Unicorn's Windows JIT commits reserved pages on first write.  Its handled
+    first-chance exception can reach a host application's crash reporter before
+    Unicorn handles it.  Keep native faults in the worker, including for direct
+    library use.  No exception handler or diagnostic stream is disabled here.
+    """
+    if sys.platform != "win32":
+        return _review_in_worker(data, options)
+
+    from .runner import isolated_review
+
+    _validate_direct_transport(options)
+    # Never accept a caller-supplied task ID, artifact path or dispatch key.
+    fields = ("format", "entry", "base", "vectors", "stubs", "instruction_limit", "timeout_ms")
+    task = {key: options[key] for key in fields if key in options}
+    task.update(id="emulate", kind="emulate")
+    with TemporaryDirectory(prefix="fxapk-emulate-") as directory:
+        detail = isolated_review(data, task, Path(directory), direct_emulation=True)
+    # The manifest API records validation failures. Direct callers expect exceptions.
+    if detail.get("exception_type") == "ValueError":
+        raise ValueError(detail["reason_codes"][0])
+    if detail.get("reason_codes") == ["optional_dependency_unavailable"]:
+        raise ImportError("optional_dependency_unavailable")
+    return detail
+
+
+def _review_in_worker(data: bytes, options: dict) -> dict:
+    from fxapk.core.unicorn_runtime import arm64_engine, load_unicorn, runtime_identity
+
+    uc = load_unicorn()
     from unicorn import arm64_const as reg
 
-    vectors = options.get("vectors")
-    if not isinstance(vectors, list) or not 1 <= len(vectors) <= 16:
-        raise ValueError("emulation_vectors_required")
+    vectors, stubs = _input_lists(options)
     budget = integer(options.get("instruction_limit", 100000), 1, 1000000)
     timeout = integer(options.get("timeout_ms", 1000), 1, 5000)
     explicit_base = "base" in options and options.get("base") is not None
@@ -119,9 +191,6 @@ def review(data: bytes, options: dict) -> dict:
         raise ValueError("emulation_memory_budget")
     stack, arena, sentinel = 0x7000000000, 0x7100000000, 0x7200000000
     rows = []
-    stubs = options.get("stubs", [])
-    if not isinstance(stubs, list) or len(stubs) > 32:
-        raise ValueError("emulation_stub_budget")
     stub_map = {}
     symbol_stubs: dict[str, int] = {}
     for stub in stubs:
@@ -166,8 +235,9 @@ def review(data: bytes, options: dict) -> dict:
             raise ValueError("emulation_mapping_overlap")
     if mapped_size + 4096 * len(trap_pages) > 32 * 1024**2:
         raise ValueError("emulation_memory_budget")
+    distinct_inputs: set[tuple[int | tuple[int, str], ...]] = set()
     for index, vector in enumerate(vectors):
-        machine = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)  # pyright: ignore[reportPrivateImportUsage]
+        machine = arm64_engine(uc)
         pages: dict[int, int] = {}
         for segment in segments:
             start = base + segment["elf_va"]
@@ -195,17 +265,19 @@ def review(data: bytes, options: dict) -> dict:
         machine.reg_write(reg.UC_ARM64_REG_SP, stack + 0xfff0)
         machine.reg_write(reg.UC_ARM64_REG_LR, sentinel)
         args = vector.get("args", [])
-        if not isinstance(args, list) or len(args) > 8:
-            raise ValueError("emulation_argument_budget")
+        inputs: list[int | tuple[int, str]] = []
         output_buffers = []
         offset = 0
         for number, arg in enumerate(args):
             if isinstance(arg, dict):
-                initial = hex_bytes(arg.get("hex", ""), 65536)
-                size = integer(arg.get("size", len(initial)), max(1, len(initial)), 65536)
+                initial = hex_bytes(arg.get("hex", ""), _MAX_BUFFER)
+                size = integer(arg.get("size", len(initial)), max(1, len(initial)), _MAX_BUFFER)
                 pointer = arena + offset
                 offset += (size + 15) & ~15
                 machine.mem_write(pointer, initial)
+                # Unwritten bytes of the newly mapped argument arena are zero.
+                # Expectations and textual spellings are not execution inputs.
+                inputs.append((size, sha256(initial.ljust(size, b"\0"))))
                 if "expected_hex" in arg:
                     expected = hex_bytes(arg["expected_hex"], size)
                     if len(expected) != size:
@@ -214,7 +286,9 @@ def review(data: bytes, options: dict) -> dict:
                 value = pointer
             else:
                 value = integer(arg)
+                inputs.append(value)
             machine.reg_write(getattr(reg, f"UC_ARM64_REG_X{number}"), value)
+        distinct_inputs.add(tuple(inputs))
         expected_return = integer(vector["expected_return"]) if "expected_return" in vector else None
         if expected_return is None and not output_buffers:
             raise ValueError("emulation_expected_output_required")
@@ -273,11 +347,12 @@ def review(data: bytes, options: dict) -> dict:
         reasons.append("declared_stubs_limit_equivalence")
     if len(vectors) < 2:
         reasons.append("single_vector_only")
-    elif len({json.dumps(v.get("args", []), sort_keys=True) for v in vectors}) < 2:
+    elif len(distinct_inputs) < 2:
         reasons.append("distinct_validation_inputs_required")
     failed = any(row["reason_codes"] for row in rows)
     return result("failed" if failed else "partial" if reasons else "ok", reasons,
                   vectors=rows, emulation_executed=True, independent_algorithm=False,
+                  unicorn_runtime=runtime_identity(uc),
                   abi="aapcs64", instruction_limit=budget, timeout_ms=timeout,
                   stub_count=len(stubs), memory_limit_bytes=32 * 1024**2,
                   relocations_applied=len(relocations),

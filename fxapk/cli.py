@@ -75,7 +75,9 @@ from fxapk.commands.probe_target import probe_target
 from fxapk.commands.addressing_evaluate import addressing_evaluate
 from fxapk.commands.evidence_review import evidence_review, intake_fetch, recover_runtime
 from fxapk.commands.evidence_archive import app as evidence_archive_app
+from fxapk.commands import upload_config as upload_cli
 from fxapk.commands.analyze_cmd import (
+    _snapshot_identity,
     _validate_mode as _validate_mode,
     _invalidate_hermes_after_identity_change as _invalidate_hermes_after_identity_change,
     _reconcile_hermes_receipt as _reconcile_hermes_receipt,
@@ -163,6 +165,7 @@ app.add_typer(recognize_app, name="recognize")
 app.command("evidence-review")(evidence_review)
 app.command("intake-fetch")(intake_fetch)
 app.command("recover-runtime")(recover_runtime)
+app.command("upload-config")(upload_cli.upload_config_review)
 app.add_typer(evidence_archive_app, name="evidence")
 
 # Optional command groups are discovered in main(), after core registration and
@@ -397,10 +400,6 @@ def _strict_exit_code(report: Report) -> int | None:
     return None
 
 
-
-
-
-
 @app.command()
 def analyze(
     apk: Path = typer.Argument(
@@ -492,6 +491,18 @@ def analyze(
             "默认关（尽力而为、退出码 0），适合 CI / 批量 / Agent 判定。"
         ),
     ),
+    upload_config: Annotated[bool | None, typer.Option(
+        "--upload-config/--no-upload-config", help="默认自动核查支持的 APK / IPA。可在隔离进程观察 iOS 库初始化。"
+    )] = None,
+    upload_peer: Annotated[Path | None, typer.Option(
+        "--upload-peer", exists=True, dir_okay=False, help="同平台安装包，按成员比对 SHA-256。"
+    )] = None,
+    upload_trace: Annotated[Path | None, typer.Option(
+        "--upload-trace", exists=True, file_okay=False, help="只读复核已有的 Android 进程事件目录。"
+    )] = None,
+    upload_vdex: Annotated[Path | None, typer.Option(
+        "--upload-vdex", exists=True, dir_okay=False, help="与上述窗口绑定的 VDEX 映射文件。"
+    )] = None,
     flutter: str = typer.Option("auto", "--flutter", help="Flutter AOT: auto, off, required. Uses prepared local tools only."),
     flutter_toolchain: str | None = typer.Option(None, "--flutter-toolchain", help="Local Flutter toolchain JSON."),
     flutter_timeout: int = typer.Option(300, "--flutter-timeout", min=1, max=1800),
@@ -531,6 +542,7 @@ def analyze(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    upload_cli.validate(upload_config, upload_peer, upload_trace, upload_vdex)
     if with_offline_artifacts and no_companion:
         typer.echo(
             "错误：--with-offline-artifacts 与 --no-companion 互斥，不能同时指定。",
@@ -582,6 +594,10 @@ def analyze(
             flutter_toolchain=flutter_toolchain,
             flutter_timeout=flutter_timeout,
             hermes=effective_hermes,
+            upload_config=upload_config,
+            upload_peer=str(upload_peer) if upload_peer else None,
+            upload_trace=str(upload_trace) if upload_trace else None,
+            upload_vdex=str(upload_vdex) if upload_vdex else None,
         )
 
         extra_dex_files = _resolve_extra_dex(extra_dex)
@@ -699,40 +715,14 @@ def analyze(
         input_identity_changed = False
         decode_identity_verified = False
         try:
-            from fxapk import __version__
-            from fxapk.core.integrity import sample_fingerprint
-
-            snapshot_sha256 = getattr(ctx, "sample_sha256", "")
-            is_split_directory = split_receipt is not None and split_receipt.get("input_kind") == "directory"
-            is_closed_directory = is_split_directory or dir_bundle_input
-            if is_closed_directory:
-                manifest = {
-                    "sha256": snapshot_sha256,
-                    "sha256_scope": (
-                        "fxapk-split-directory-v1" if is_split_directory else "fxapk-dir-bundle-v1"
-                    ),
-                    "input_kind": "directory",
-                    "tool_version": __version__,
-                }
-            else:
-                manifest = sample_fingerprint(str(apk), tool_version=__version__)
-            if snapshot_sha256 and manifest.get("sha256") != snapshot_sha256:
-                input_identity_changed = True
-                manifest = {**manifest, "post_analysis_sha256": manifest.get("sha256", ""),
-                            "sha256": snapshot_sha256, "sha1": "", "md5": "", "size": 0,
-                            "status": "input_changed"}
+            manifest, input_identity_changed, decode_identity_verified = _snapshot_identity(
+                apk, getattr(ctx, "sample_sha256", ""), split_receipt, dir_bundle_input,
+            )
+            if input_identity_changed:
                 report.analysis_status = "failed"
                 report.completeness = 0.0
             report.meta["evidence_manifest"] = manifest
             report.meta["sample_sha256"] = manifest.get("sha256", "")
-            decode_identity_verified = (
-                not is_closed_directory
-                and isinstance(snapshot_sha256, str)
-                and len(snapshot_sha256) == 64
-                and all(c in "0123456789abcdef" for c in snapshot_sha256)
-                and manifest.get("sha256") == snapshot_sha256
-                and not input_identity_changed
-            )
         except Exception:
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
@@ -746,6 +736,8 @@ def analyze(
             input_identity_changed=input_identity_changed, split_input=split_input,
             split_receipt=split_receipt, decode_identity_verified=decode_identity_verified,
         )
+
+        upload_cli.finish(report, decode_identity_verified)
 
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
         device_detected = probe_device and device.has_device()
