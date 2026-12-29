@@ -2,7 +2,7 @@
 
 用法::
 
-    python tools/release_baseline_diff.py --base v2.10.0 --sample <样本> [--sample <样本> ...] [--out <目录>]
+    python tools/release_baseline_diff.py --base v2.11.0 --sample <样本> [--sample <样本> ...] [--out <目录>]
 
 基准版本用 ``git archive`` 导出到临时目录，不动工作树。两边都在子进程里跑 ``analyze --offline``，
 子进程拦截全部套接字调用与 adb / frida 等外部工具，非回环目标另记为出网尝试。相对基准出现下列任一情况，退出码为 1：
