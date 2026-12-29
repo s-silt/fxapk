@@ -54,6 +54,8 @@ Use an output directory that **does not exist yet**. Existing empty directories,
 
 ## Run a reviewable plan
 
+When the core supports [live scrcpy preview](USAGE.en.md#live-android-screen-preview), `ui run-plan` opens a read-only window after validating the plan. It uses only the serial shared by the command and the plan. To make the first action visible, it waits up to 2.5 seconds for a video signal after launching the viewer, before starting the action budget. Pass `--no-mirror` to disable it. Action permissions are unchanged. Neither `ui snapshot` nor `ui capabilities` opens a window.
+
 Copy the repository's [synthetic plan](examples/ui-plan.example.json) to `inputs/ui-plan.json` in your analysis directory. Replace its `serial` and `package` together with the command arguments using the authorized target. The example launches the target, waits for confirmed foreground identity, then saves one observation:
 
 ```bash

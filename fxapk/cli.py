@@ -143,6 +143,8 @@ META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
 logger = logging.getLogger(__name__)
 
+_MIRROR_HELP = "真机动态阶段默认用 scrcpy 只读投屏（整个屏幕，无音频、无录像），缺工具时跳过。"
+
 _NETWORK_MODE_HELP = (
     "静态富化/在线核验网络模式：passive（默认，这些步骤不直连目标业务服务；"
     "会把目标标识提交给第三方数据源，"
@@ -446,6 +448,7 @@ def analyze(
         "--dynamic",
         help="静态分析后，若探测到在线设备则自动执行真机 unpack + capture（需设备/工具）。",
     ),
+    mirror: bool = typer.Option(True, "--mirror/--no-mirror", help=_MIRROR_HELP),
     mode: str = typer.Option(
         ANALYSIS_MODE_PASSIVE,
         "--mode",
@@ -825,12 +828,15 @@ def analyze(
             else:
                 # base 透传：merge 重渲必须用与静态写出同一 base，否则静态写 <apk>.* 而
                 # 重渲写 report.* 产两套报告。
-                _run_dynamic_after_static(
-                    str(apk), ctx.package_name or "", out, report, formats, base,
-                    hermes=effective_hermes,
-                    web_supplement=web_supplement,
-                    delivery_sink=deliveries,
-                )
+                from fxapk.dynamic.mirror import mirror_session
+
+                with mirror_session(None, enabled=mirror) as serial:
+                    _run_dynamic_after_static(
+                        str(apk), ctx.package_name or "", out, report, formats, base,
+                        hermes=effective_hermes, serial=serial,
+                        web_supplement=web_supplement,
+                        delivery_sink=deliveries,
+                    )
 
         combined_delivery = combine_deliveries(deliveries)
         _exit_if_report_delivery_failed(combined_delivery)
@@ -1050,6 +1056,7 @@ def capture(
     serial: str | None = typer.Option(
         None, "--serial", help="目标设备 serial（多设备/一机多 transport 时钉定那台；不给则 -U/自动）。"
     ),
+    mirror: bool = typer.Option(True, "--mirror/--no-mirror", help=_MIRROR_HELP),
     mode: str = typer.Option(
         "both",
         "--mode",
@@ -1083,7 +1090,12 @@ def capture(
     实现由 fxapk.dynamic.capture 提供；未安装时打印提示并退出，不崩。业务失败按 status
     返回非零退出码（error→1 / skipped→2），便于脚本区分「跑错了」与「缺前置没跑起来」。
     """
-    return capture_impl(package=package, out=out, duration=duration, serial=serial, mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect, tls_backend=tls_backend, android_ui=android_ui, archive_out=archive_out, archive_compression=archive_compression)
+    return capture_impl(
+        package=package, out=out, duration=duration, serial=serial, mode=mode,
+        allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+        tls_backend=tls_backend, android_ui=android_ui, mirror=mirror,
+        archive_out=archive_out, archive_compression=archive_compression,
+    )
 
 
 @app.command()
@@ -1132,6 +1144,7 @@ def auto(
         True, "--three-rounds/--single-round",
         help="脱壳重分析后按 PCAP、通用探针、定向采集顺序执行；各轮分别留存，默认开启。",
     ),
+    mirror: bool = typer.Option(True, "--mirror/--no-mirror", help=_MIRROR_HELP),
     duration: int = typer.Option(60, "--duration", min=1, help="抓包时长（秒，下限 1）。"),
     fmt: str = typer.Option(
         "html,json",
@@ -1201,7 +1214,15 @@ def auto(
     （纯结构化返回 + 回调）；本命令是唯一打印 / 交互（提示操作 app）的薄包装。只有第一遍基线已产出、
     判据建议旁路且行为修改双门已显式给出时，才尝试去壳重打包并重抓。
     """
-    return auto_impl(apk=apk, out=out, online=online, auto_fix=auto_fix, three_rounds=three_rounds, duration=duration, fmt=fmt, repackage=repackage, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect, tls_backend=tls_backend, auto_bypass=auto_bypass, strict_unmodified_closure=strict_unmodified_closure, android_ui=android_ui, strict_case=strict_case, mode=mode, deep_enrich=deep_enrich, web_supplement=web_supplement, typer_ctx=typer_ctx)
+    return auto_impl(
+        apk=apk, out=out, online=online, auto_fix=auto_fix, three_rounds=three_rounds,
+        duration=duration, fmt=fmt, repackage=repackage,
+        allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+        tls_backend=tls_backend, auto_bypass=auto_bypass,
+        strict_unmodified_closure=strict_unmodified_closure, android_ui=android_ui,
+        mirror=mirror, strict_case=strict_case, mode=mode, deep_enrich=deep_enrich,
+        web_supplement=web_supplement, typer_ctx=typer_ctx,
+    )
 
 
 @app.command()
@@ -1223,6 +1244,7 @@ def batch(
         help="静态分析是否联网富化归属（WHOIS/ICP/ASN）。默认联网（与 auto 一致）。",
     ),
     duration: int = typer.Option(30, "--duration", min=1, help="launch-only 抓包时长（秒，下限 1）。"),
+    mirror: bool = typer.Option(True, "--mirror/--no-mirror", help=_MIRROR_HELP),
     fmt: str = typer.Option(
         "html,json", "--fmt", help="输出格式，逗号分隔：html,json,pdf。"
     ),
@@ -1242,11 +1264,10 @@ def batch(
     APK 内容 sha256：同一样本改名也跳过；``--force`` 强制重跑。实现由 fxapk.dynamic.batch
     提供（纯结构化返回 + 回调），本命令是打印薄包装。
     """
-    return batch_impl(folder=folder, out=out, online=online, duration=duration, fmt=fmt, force=force, mode=mode)
-
-
-
-
+    return batch_impl(
+        folder=folder, out=out, online=online, duration=duration,
+        fmt=fmt, force=force, mode=mode, mirror=mirror,
+    )
 
 
 @app.command()
@@ -1793,8 +1814,6 @@ def port_normalize_cmd(
     return port_normalize_cmd_impl(declared_path=declared_path, report_path=report_path, observed_path=observed_path, min_support=min_support)
 
 
-
-
 def _defer_cdp_pre_observer(
     report: Report, out: str, formats: list[str], base: str, web_supplement: str | None,
     delivery_sink: list[object] | None = None,
@@ -1816,7 +1835,7 @@ def _run_dynamic_after_static(
     apk_path: str, package: str, out: str, report: Report, formats: list[str], base: str,
     web_supplement: str | None = None,
     delivery_sink: list[object] | None = None,
-    hermes: str = "auto",
+    hermes: str = "auto", serial: str | None = None,
 ) -> None:
     """--dynamic：静态完成且有设备时，顺序执行 unpack + capture，并把运行时端点并回主报告。
 
@@ -1835,7 +1854,7 @@ def _run_dynamic_after_static(
     else:
         try:
             _print_dynamic_result(
-                "脱壳", _unpack.run(apk_path, out=out, reanalyze=True, hermes=hermes)
+                "脱壳", _unpack.run(apk_path, out=out, reanalyze=True, hermes=hermes, serial=serial)
             )
         except Exception:
             logger.exception("动态脱壳执行异常（不影响已产出的静态报告）")
@@ -1870,7 +1889,7 @@ def _run_dynamic_after_static(
             AnalysisConfig(out_dir=out, web_supplement=web_supplement, hermes="off"),
             report=report, publish_dir=out,
         )
-        capture_result = _capture.run(package, out=out, web_observer=observer)
+        capture_result = _capture.run(package, out=out, web_observer=observer, serial=serial, mirror=False)
     except Exception:
         logger.exception("动态抓包执行异常（不影响已产出的静态报告）")
         typer.echo("抓包执行异常（详见日志），已跳过。")
@@ -1895,18 +1914,6 @@ def _run_dynamic_after_static(
     _merge_runtime_into_report(
         capture_result, out, report, formats, base, delivery_sink=delivery_sink,
     )
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 @app.command(name="leak-scan")

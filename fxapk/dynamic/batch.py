@@ -136,6 +136,7 @@ def run_folder(
     ledger_path: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
     serial: str | None = None,
+    mirror: bool = True,
 ) -> dict:
     """扫描 ``folder`` 下的 APK，逐个分析没分析过的。绝不抛，返回结构化汇总（见模块 docstring）。
 
@@ -203,6 +204,7 @@ def run_folder(
                 on_progress=on_progress,
                 confirm=None,  # launch-only：只启动 app，不等人操作
                 serial=target_serial,
+                mirror=mirror,
             )
             reports = list(result.get("report_paths") or [])
             pkg = result.get("package_name") or ""

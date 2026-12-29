@@ -43,11 +43,13 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, TYPE_CHECKING
 
 from fxapk.core import device
 from fxapk.dynamic.cancel import AutoCancelled
+from fxapk.dynamic.mirror import mirror_session
 from fxapk.plugins.contracts import CaptureRoundContext, AndroidUiPlugin
 from fxapk.core.models import ANALYSIS_MODE_PASSIVE, AnalysisConfig, Report
 from fxapk.core.report_naming import report_base
@@ -232,6 +234,7 @@ def run(
     auto_bypass: bool = True,
     strict_unmodified_closure: bool = False,
     android_ui: bool = True,
+    mirror: bool = True,
     during_round: Callable[..., object] | None = None,
     android_ui_plugin: AndroidUiPlugin | None = None,
     web_supplement: str | None = None,
@@ -276,6 +279,7 @@ def run(
         "next_actions": [],
     }
     delivery_sink: list[object] = []
+    preview = ExitStack()
 
     try:
         from fxapk.dynamic.capabilities import TLS_BACKENDS
@@ -362,6 +366,7 @@ def run(
         #      自愈逻辑在 ensure_frida_server，但 doctor「看见在跑就 OK」不会调它 → 非 root 实例
         #      不会被换掉。这里显式调一次，触发「非 root → 杀掉以 root 重启」自愈。失败不阻断。
         if has_device:
+            preview.enter_context(mirror_session(target_serial, enabled=mirror))
             _ensure_root_frida_server(serial=target_serial, on_progress=on_progress)
 
         # 3.5) 安装 APK 到设备（脱壳/抓包 spawn 前置）：frida -f <包名> 要 spawn 的是**已安装**
@@ -422,7 +427,7 @@ def run(
                 meta = getattr(report, "meta", None)
                 before = len(meta.get("web_supplement_runtime") or []) if isinstance(meta, dict) else 0
                 try:
-                    return capture_mod.run(package, **kwargs)
+                    return capture_mod.run(package, mirror=False, **kwargs)
                 except Exception:
                     after = meta.get("web_supplement_runtime") if isinstance(meta, dict) else None
                     if not (isinstance(after, list) and len(after) > before):
@@ -662,6 +667,8 @@ def run(
                             logger.warning("[auto] 计算旁路轮 runtime_report sha256 失败：%s", pass2_path)
                             pass2_sha = None
 
+        preview.close()
+
         # 4.9) 落 APK 身份并把旁路轮产物接入主报告合并链：
         #      - 保留 pass2_runtime_report / pass2_runtime_variant（实测值）与 pass2_runtime_report_sha256；
         #      - 若旁路轮跑在 wrapper 上且当前身份非 unknown，更新 which="wrapper"（绝不覆盖安装失败产生的 unknown）；
@@ -828,6 +835,8 @@ def run(
         # 人工取消已在上面单独返回，不会被这里收成普通失败。
         logger.exception("[auto] run 未预期异常（已转结构化结果）")
         steps.append(_step("一键全自动", _ERROR, "流水线发生未预期异常（详见日志）"))
+    finally:
+        preview.close()
 
     closure_status = str(closure.get("status") or "failed")
     return _finish_run(
@@ -1714,6 +1723,7 @@ def _run_capture(
             out=out_dir,
             duration=duration,
             serial=serial,
+            mirror=False,
             report=report,
             allow_behavior_modification=allow_behavior_modification,
             antidetect=antidetect,

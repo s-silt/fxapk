@@ -54,6 +54,8 @@ fxapk ui snapshot --serial TEST_SERIAL --package com.example.synthetic --annotat
 
 ## 执行可复核计划
 
+配套核心支持 [scrcpy 实时投屏](USAGE.md#android-实时投屏) 时，`ui run-plan` 默认在计划校验通过后启动只读窗口。只使用命令与计划共同指定的序列号。为便于看到第一个动作，客户端启动后最多等待 2.5 秒的视频信号，再开始计算动作预算。加 `--no-mirror` 可关闭。该开关不会改变动作权限，`ui snapshot` 和 `ui capabilities` 不开窗。
+
 将仓库的 [合成计划](examples/ui-plan.example.json) 复制到分析目录的 `inputs/ui-plan.json`，将 JSON 内 `serial`、`package` 和命令参数一起替换为已授权目标。示例先启动目标、等前台身份确认，再保存一次观察：
 
 ```bash

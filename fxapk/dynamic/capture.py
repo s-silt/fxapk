@@ -53,6 +53,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fxapk.core import device, infra, tools
+from fxapk.dynamic.mirror import mirror_session
 from fxapk.core.closure import evaluate_capture_quality
 from fxapk.core.models import OBSERVED_CONTACT_SOURCES, SNI_MASQUERADE_KEY, Endpoint, Evidence
 from fxapk.dynamic import (
@@ -620,6 +621,7 @@ def run(
     interaction: Callable[..., object] | None = None,
     web_observer: Any | None = None,
     android_ui: bool = True,
+    mirror: bool = True,
     android_ui_plugin: Any | None = None,
     webview_cdp: bool = True,
 ) -> DynamicResult:
@@ -743,34 +745,29 @@ def run(
         return result
 
     # --- 前置满足：真·抓包编排 ------------------------------------------
-    sample_sha = _report_sample_sha256(report)
-    effective_interaction = interaction
-    if effective_interaction is None and (android_ui or android_ui_plugin is not None):
-        effective_interaction = _discover_android_ui_interaction(
-            package,
-            out_path,
-            serial,
-            mode=mode,
-            sample_sha256=sample_sha,
-            explicit_plugin=android_ui_plugin,
+    with mirror_session(serial, enabled=mirror) as target_serial:
+        sample_sha = _report_sample_sha256(report)
+        effective_interaction = interaction
+        if effective_interaction is None and (android_ui or android_ui_plugin is not None):
+            effective_interaction = _discover_android_ui_interaction(
+                package, out_path, target_serial, mode=mode,
+                sample_sha256=sample_sha, explicit_plugin=android_ui_plugin,
+            )
+        logger.info(
+            "[capture] 前置满足，开始真机抓包：package=%s duration=%ds serial=%s "
+            "decision(floor_first=%s, retreat_threshold=%d, budget=%ds)",
+            package, duration, target_serial or "(未指定/-U)",
+            decision.floor_first, decision.frida_retreat_threshold, decision.total_budget_sec,
         )
-    logger.info(
-        "[capture] 前置满足，开始真机抓包：package=%s duration=%ds serial=%s "
-        "decision(floor_first=%s, retreat_threshold=%d, budget=%ds)",
-        package, duration, serial or "(未指定/-U)",
-        decision.floor_first, decision.frida_retreat_threshold, decision.total_budget_sec,
-    )
-    return _capture(
-        package, out_path, duration, serial, decision=decision, mitm=use_mitm, floor=use_floor,
-        frida=use_frida, ecapture=use_ecapture, tls_backend=tls_backend,
-        capabilities_plan=plan_dict,
-        allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-        pass_tag=pass_tag, interaction=effective_interaction, web_observer=web_observer,
-        sample_sha256=sample_sha,
-        report=report,
-        webview_cdp=webview_cdp,
-        **({"selected_hooks": selected_hooks} if selected_hooks is not None else {}),
-    )
+        return _capture(
+            package, out_path, duration, target_serial, decision=decision, mitm=use_mitm, floor=use_floor,
+            frida=use_frida, ecapture=use_ecapture, tls_backend=tls_backend,
+            capabilities_plan=plan_dict,
+            allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+            pass_tag=pass_tag, interaction=effective_interaction, web_observer=web_observer,
+            sample_sha256=sample_sha, report=report, webview_cdp=webview_cdp,
+            **({"selected_hooks": selected_hooks} if selected_hooks is not None else {}),
+        )
 
 
 # ---------------------------------------------------------------------------
