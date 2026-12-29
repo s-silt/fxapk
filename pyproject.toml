@@ -69,6 +69,7 @@ where = ["."]
 include = ["fxapk*"]
 
 [tool.setuptools.package-data]
+"fxapk.analyzers" = ["JadxMethodReview.java", "DexMethodConvert.java"]
 fxapk = [
     "rules/*.yaml", "rules/*.json", "rules/*.txt", "rules/**/*.yaml", "report/templates/*.j2",
     # 第三方数据及其许可/声明：PSL（MPL-2.0，独立文件原样保留）与 cdncheck（MIT）。

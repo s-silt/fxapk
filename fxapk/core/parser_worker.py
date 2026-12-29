@@ -221,11 +221,20 @@ def _limits_from_request(value: object) -> ParserLimits:
     return ParserLimits(**value)
 
 
+_REVIEW_ONLY_FIELDS = frozenset({"upload_config", "upload_peer", "upload_trace", "upload_vdex"})
+
+
+def _parser_config(config: AnalysisConfig) -> dict[str, Any]:
+    """Keep the v2.10.0 wire shape. The parser has no authority over review attachments."""
+    return {name: field for name, field in asdict(config).items() if name not in _REVIEW_ONLY_FIELDS}
+
+
 def _config_from_request(value: object) -> AnalysisConfig:
     if not isinstance(value, dict):
         raise ValueError("parser_invalid_request")
     allowed = set(AnalysisConfig.__dataclass_fields__)
-    if set(value) != allowed:
+    # Accept both the original wire shape and a full, default-valued dataclass.
+    if set(value) not in (allowed - _REVIEW_ONLY_FIELDS, allowed):
         raise ValueError("parser_invalid_request")
     if (
         type(value.get("online", True)) is not bool
@@ -245,6 +254,7 @@ def _config_from_request(value: object) -> AnalysisConfig:
         or value.get("hermes") not in {"auto", "off", "required"}
         or type(value.get("hermes_timeout")) is not int
         or not 1 <= value.get("hermes_timeout", 0) <= 300
+        or any(value.get(key) is not None for key in _REVIEW_ONLY_FIELDS)
         or (
             value.get("web_supplement") is not None
             and not isinstance(value.get("web_supplement"), str)
@@ -327,7 +337,7 @@ def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
         "manifest_xml": snapshot.manifest_xml,
         **({"application_labels": labels} if labels else {}),
         "platform": snapshot.platform,
-        "config": asdict(snapshot.config),
+        "config": _parser_config(snapshot.config),
         "apk_path": snapshot.apk_path,
         "sample_sha256": snapshot.sample_sha256,
         "extra_dex_paths": snapshot.extra_dex_paths,
@@ -872,7 +882,7 @@ def run_parser_load(
         "version": IPC_VERSION,
         "operation": "load",
         "path": path,
-        "config": asdict(config),
+        "config": _parser_config(config),
         "extra_dex": list(extra_dex or []),
         "jadx_cache_root": jadx_cache_root,
         "jadx_baseline_index": jadx_baseline_index,
@@ -932,6 +942,10 @@ def run_parser_load(
     snapshot.parser_execution = _receipt(
         limits, status="completed_under_limits", **run_receipt
     )
+    # Caller-only options are intentionally absent from the wire. Reuse the
+    # parent's trusted configuration, including an explicit opt-out, just as
+    # the in-process loader does. Never accept attachment paths from a child.
+    snapshot.config = config
     return snapshot
 
 

@@ -20,6 +20,7 @@ from fxapk.core.coverage import collect_coverage
 from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.core.visibility import (
     PERSISTED_VISIBILITY_INVALID_NOTE,
+    java_recovery_summary,
     java_scan_counts,
     normalize_saved_visibility_level,
     persisted_visibility_containers_valid,
@@ -724,8 +725,11 @@ def _render_template(template: Any, report: Report) -> str:
     network_leads = network_leads_by_advice(report.leads)
     from fxapk.core.dex_query import project_dex_handoff, project_dex_query
     from fxapk.core.runtime_diagnostics import project_runtime_diagnostics
+    from fxapk.core.upload_config.presentation import project_findings, project_upload
 
     meta_map: dict[str, Any] = dict(report.meta) if isinstance(report.meta, dict) else {}
+    upload_view = project_upload(meta_map)
+    findings = project_findings(report.findings or [], upload_view, serialized=False)
     closure_status = None
     if "closure" in meta_map:
         serialized_projection["meta"] = {"closure": meta_map["closure"]}
@@ -738,6 +742,7 @@ def _render_template(template: Any, report: Report) -> str:
     visibility_view, visibility_warning = _project_visibility(project_persisted_visibility(meta_map))
     return template.render(
         report=report,
+        upload_view=upload_view,
         # 没有专属区块的类别（后台入口 / 自建 IM·C2 / 后端凭据 / 四方支付 / 短信转发 …）。
         # 此前它们完全不进 HTML 报告，见 DEDICATED_SECTION_CATEGORIES 的说明。
         other_lead_groups=other_lead_groups(report.leads),
@@ -772,10 +777,11 @@ def _render_template(template: Any, report: Report) -> str:
         #   读 HTML 的人看不到「哪些分析器没扫全」，会把 count=0 读成「样本确实没有」。
         coverage_gaps=collect_coverage(report.meta or {}),
         java_scan=java_scan_counts(report.meta),
+        java_recovery=java_recovery_summary(report.meta),
         analyzer_status=report.analyzer_status or [],
         enricher_status=report.enricher_status or [],
-        findings=report.findings or [],
-        finding_evidences=finding_evidence_views(report.findings or []),
+        findings=findings,
+        finding_evidences=finding_evidence_views(findings),
         web_observations_view=(
             digest_web_observations(report.meta.get("web_observations"))
             if isinstance(report.meta, dict) and "web_observations" in report.meta

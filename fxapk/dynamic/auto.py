@@ -1111,6 +1111,7 @@ def _run_static(
                 # pipeline 已按解析快照写入 sample_sha256，此处不改写样本身份。
                 report.analysis_status = "failed"
                 report.completeness = 0.0
+                pipeline.invalidate_upload_config(report)
                 pipeline.reconcile_hermes_identity_mismatch(report)
 
         report_paths = _write_reports(

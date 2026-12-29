@@ -14,6 +14,7 @@
 | 授权联网留存 HTTP 跳转与响应（不执行 JS；可加 `--follow-cross-host` 允许跨主机跳转且逐跳 SSRF 校验） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
+| 离线核查 APK / IPA 上传地址配置 | `fxapk upload-config sample.ipa --peer other.ipa --output review.json` 或 `fxapk analyze sample.apk --offline --upload-config`。参见[配置核查](UPLOAD-CONFIG.md) |
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
 | 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime [<计划.json> \| --package <包名>] --out <新目录>`；支持包名自动寻 PID、`pm path` 拉包与 maps 自动筛选，兼容显式 JSON 计划 |
 | 批量 | `fxapk batch <目录>` |

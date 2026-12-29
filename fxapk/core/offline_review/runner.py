@@ -7,7 +7,10 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from fxapk.core.proctree import OwnedRun
 
 from fxapk.core.atomic import atomic_write_text
 from fxapk.core.evidence_archive import materialize, resolve_reference, split_reference
@@ -19,6 +22,7 @@ from fxapk.core.models import (
     Report,
 )
 from fxapk.core.report_io import load_report_payload, report_from_dict
+from fxapk.core.unicorn_runtime import configure_worker_env
 from fxapk.report import html, json as report_json
 
 from . import acquisition, crypto, dex, emulate, filesystem, jni, native, recover, trace
@@ -40,7 +44,8 @@ _WORKER_ROOT_ENV = "FXAPK_PRIVATE_OFFLINE_REVIEW_ROOT"
 _WORKER_BOOTSTRAP = (
     "import os, sys; root = os.environ.pop('FXAPK_PRIVATE_OFFLINE_REVIEW_ROOT'); "
     "sys.path.insert(0, root); del root; "
-    "from fxapk.core.offline_review.worker import main; main()"
+    "from fxapk.core.offline_review.worker import main; "
+    "main(direct_emulation_size=int(sys.argv[4]) if len(sys.argv) == 5 else None)"
 )
 _WORKER_ENV_ALLOWLIST: tuple[str, ...] = (
     "SystemRoot",
@@ -63,7 +68,10 @@ def _worker_env() -> dict[str, str]:
     return env
 
 
-def isolated_review(data: bytes, task: dict, output: Path, *, deadline: float | None = None) -> dict:
+def isolated_review(
+    data: bytes, task: dict, output: Path, *,
+    deadline: float | None = None, direct_emulation: bool = False,
+) -> dict:
     from fxapk.core.proctree import run_owned
 
     timeout = 150.0 if task["kind"] == "dex" else 100.0
@@ -77,20 +85,48 @@ def isolated_review(data: bytes, task: dict, output: Path, *, deadline: float | 
     source.write_bytes(data)
     # Runtime paths are supplied by this runner, never accepted from the manifest.
     write_json(config, {**task, "_artifact_dir": str(artifacts.resolve())})
+    env = _worker_env()
+    if task["kind"] == "emulate":
+        configure_worker_env(env)
     execution = run_owned(
         [
             sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP,
             str(source.resolve()), str(config.resolve()), str(destination.resolve()),
+            *([str(len(data))] if direct_emulation else []),
         ],
-        env=_worker_env(),
+        env=env,
         timeout=timeout,
         memory_bytes=3 * 1024**3, max_stdout_bytes=1024**2, max_stderr_bytes=1024**2,
     )
+    return _worker_receipt(execution, destination, deadline=deadline, relay_output=direct_emulation)
+
+
+def _worker_receipt(
+    execution: OwnedRun, destination: Path, *,
+    deadline: float | None = None, relay_output: bool = False,
+) -> dict:
+    artifacts = destination.parent
     (artifacts / "worker.stdout.log").write_text(execution.stdout, encoding="utf-8")
     (artifacts / "worker.stderr.log").write_text(execution.stderr, encoding="utf-8")
+    isolation: dict[str, object] = {
+        "ownership_complete": execution.ownership_complete,
+        "termination_complete": execution.termination_complete,
+        "memory_limit_enforced": execution.memory_limit_enforced,
+    }
+    extra = {}
+    if relay_output:
+        # A direct library call has no permanent artifact directory. Preserve
+        # both original streams and the job outcome, even on a native crash.
+        if execution.stdout:
+            sys.stdout.write(execution.stdout)
+        if execution.stderr:
+            sys.stderr.write(execution.stderr)
+        isolation.update(returncode=execution.returncode, timed_out=execution.timed_out,
+                         forced_tree_kill=execution.forced_tree_kill)
+        extra["process_isolation"] = isolation
     reasons = list(execution.reason_codes)
     if "memory_limit_unavailable" in reasons:
-        return result("unsupported", ["platform_memory_limit_unavailable"])
+        return result("unsupported", ["platform_memory_limit_unavailable"], **extra)
     if execution.timed_out:
         reasons.append("review_worker_timeout")
         if deadline is not None:
@@ -100,12 +136,11 @@ def isolated_review(data: bytes, task: dict, output: Path, *, deadline: float | 
     if not execution.ownership_complete or not execution.termination_complete or execution.forced_tree_kill:
         reasons.append("review_worker_process_tree_incomplete")
     if reasons or not destination.is_file():
-        return result("failed", reasons or ["review_worker_receipt_missing"])
+        return result("failed", reasons or ["review_worker_receipt_missing"], **extra)
     detail = json_value(read_bytes(destination))
     if not isinstance(detail, dict) or detail.get("state") not in {"ok", "partial", "failed", "unsupported"}:
-        return result("failed", ["review_worker_receipt_invalid"])
-    detail["process_isolation"] = {"ownership_complete": True, "termination_complete": True,
-                                   "memory_limit_enforced": execution.memory_limit_enforced}
+        return result("failed", ["review_worker_receipt_invalid"], **extra)
+    detail["process_isolation"] = isolation
     return detail
 
 

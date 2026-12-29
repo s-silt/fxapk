@@ -419,19 +419,8 @@ def _publish_letter_drafts(drafts: list[dict[str, object]], letters_dir: Path) -
     planned: list[tuple[str, Path, bytes, str, str]] = []
     used_names: set[str] = set()
     for letter in drafts:
-        category = report_letters._safe_filename(
-            report_letters._str_or_empty(letter.get("category")), fallback="LEAD"
-        )
         target = report_letters._str_or_empty(letter.get("target"))
-        stem = f"{category}_{report_letters._safe_filename(target)}"
-        name = stem
-        seq = 1
-        while name in used_names:
-            seq += 1
-            name = f"{stem}-{seq}"
-        used_names.add(name)
-
-        filename = f"{name}.md"
+        filename = report_letters._draft_filename(letter.get("category"), target, used_names)
         file_path = letters_dir / filename
         body = report_letters._str_or_empty(letter.get("body_md")).encode("utf-8")
         recipient = report_letters._str_or_empty(letter.get("recipient"))

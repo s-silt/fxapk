@@ -952,6 +952,11 @@ class AnalysisConfig:
     #: Offline isolated Hermes bytecode static intake: auto, off, required.
     hermes: str = "auto"
     hermes_timeout: int = 30
+    #: None selects eligible APK/IPA snapshots automatically. External evidence is opt-in.
+    upload_config: bool | None = None
+    upload_peer: str | None = None
+    upload_trace: str | None = None
+    upload_vdex: str | None = None
 
 
 #: report.json 结构版本。消费方（AI / CI / 第三方工具）据此判断字段布局；发生破坏性字段变更时 bump。
