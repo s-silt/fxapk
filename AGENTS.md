@@ -9,7 +9,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 
 ## 0. 通则与已否决的方案
 
-通则：**宁可漏，不可造。** 启发式若能凭随机字节产出看似权威的调证目标，一律不做。
+通则：**宁可漏，不可造。** 启发式若能凭随机字节产出看似权威的调证目标，一律不做。不得借此丢弃独立有效的线索。
 
 离线候选复核：先检查原件绑定、目标 UID 和覆盖缺口，再看流窗口、跨视图候选与同级排序。无法核验时保留缺口；网页观测、相似度、共享设施均不是归属证据。不得自动升级结论。
 
@@ -20,7 +20,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 
 ## Code Review Rules
 
-每轮 GitHub Codex Review（含复审）都须先阅读并遵循 [REVIEW.md](REVIEW.md)。
+开发、验收及每轮审查（含 GitHub Codex Review 与复审）须先读并按职责遵循 [REVIEW.md](REVIEW.md)。
 
 ## 1. 执行、授权与完成边界
 
@@ -30,6 +30,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 
 ### 开发约定
 
+- 逐轮对照原目标核查累计变化。未经用户明确批准，不得缩减功能或降低验收标准。
 - 文档/指令变更只做格式、引用、契约与泄漏检查；代码行为变更必过本地三关：`python -m ruff check fxapk tests` + `python -m pyright fxapk` + `python -m pytest -q`。
 - Python type hints；pytest，不用 unittest；不裸 except、不吞 log。
 - 分析器并行守「串行 == 并行 逐字节一致」。
