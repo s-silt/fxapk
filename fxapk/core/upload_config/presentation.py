@@ -13,6 +13,8 @@ from datetime import datetime
 import re
 from typing import Any
 
+from fxapk.core.models import Endpoint, Lead
+
 from .boundary_view import argument_view, boundary_view, engine_view
 from .model import MAX_ROWS, Row, projection, target, unsupported_memory_limit
 
@@ -660,6 +662,26 @@ def _upload_value_bound(kind: str, value: str, bound: tuple[set[str], set[str]] 
     return False
 
 
+def _network_key(kind: str, value: str) -> tuple[str, str]:
+    from fxapk.core import infra
+
+    return kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value
+
+
+def _regrade_after_removal(
+    endpoints: list[Endpoint],
+    leads: list[Lead],
+    meta: object,
+    affected: set[tuple[str, str]],
+) -> dict[tuple[str, str], Lead]:
+    from fxapk.core.leads import rebuild_after_evidence_removal
+
+    rebuilt = rebuild_after_evidence_removal(
+        endpoints, meta if isinstance(meta, dict) else {}, leads, affected, only_affected=True,
+    )
+    return {_network_key(lead.category.value.lower(), lead.value): lead for lead in rebuilt}
+
+
 def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) -> dict[str, Any]:
     """Copy-on-write strip unbound upload-config evidences from a serialized report."""
     from fxapk.core import infra
@@ -668,6 +690,7 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
     raw_meta = report.get("meta")
     is_web = isinstance(raw_meta, dict) and raw_meta.get("platform") == "web"
     changed = False
+    affected: set[tuple[str, str]] = set()
     dropped_endpoints: set[tuple[str, str]] = set()
     surviving_endpoint_keys: set[tuple[str, str]] = set()
 
@@ -688,9 +711,12 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
                 and not _upload_value_bound(kind, value, bound)
             ):
                 changed = True
+                key = _network_key(kind, value)
+                if kind in ("domain", "ip"):
+                    affected.add(key)
                 kept = [ev for ev in evidences if not _is_upload_config_ref(ev)]
                 if not kept:
-                    dropped_endpoints.add((kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value))
+                    dropped_endpoints.add(key)
                     continue
                 ep_copy = dict(ep)
                 ep_copy["evidences"] = kept
@@ -700,14 +726,11 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
                     if restored is not None:
                         ep_copy["enrichment"] = {**enrichment, "tier": restored}
                 filtered_eps.append(ep_copy)
-                surviving_endpoint_keys.add(
-                    (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
-                )
+                surviving_endpoint_keys.add(key)
             else:
                 filtered_eps.append(ep)
-                surviving_endpoint_keys.add(
-                    (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
-                )
+                if isinstance(evidences, list) and evidences:
+                    surviving_endpoint_keys.add(_network_key(kind, value))
         if changed:
             new_endpoints = filtered_eps
 
@@ -730,7 +753,10 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
             ):
                 leads_changed = True
                 kept_refs = [ref for ref in refs if not _is_upload_config_ref(ref)]
-                if not kept_refs:
+                key = _network_key(category, value)
+                if category in ("domain", "ip"):
+                    affected.add(key)
+                if not kept_refs and key not in surviving_endpoint_keys:
                     continue
                 filtered_leads.append({**lead, "source_refs": kept_refs})
                 continue
@@ -743,6 +769,24 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
                 leads_changed = True
                 continue
             filtered_leads.append(lead)
+        if affected and filtered_leads:
+            from fxapk.core.report_io import report_from_dict
+            from fxapk.report.json import _to_jsonable
+
+            survivors = report_from_dict({
+                "endpoints": new_endpoints if new_endpoints is not None else raw_endpoints,
+                "leads": filtered_leads,
+            })
+            refreshed = _regrade_after_removal(survivors.endpoints, survivors.leads, raw_meta, affected)
+            for index, item in enumerate(filtered_leads):
+                if not isinstance(item, dict) or item.get("category") not in ("DOMAIN", "IP"):
+                    continue
+                category = str(item.get("category") or "").strip().lower()
+                value = str(item.get("value") or "")
+                fresh = refreshed.get(_network_key(category, value))
+                if fresh is not None:
+                    filtered_leads[index] = {**item, **_to_jsonable(replace(fresh, value=value))}
+                    leads_changed = True
         if leads_changed:
             new_leads = filtered_leads
 
@@ -796,6 +840,7 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
     raw_meta = getattr(report, "meta", None)
     is_web = isinstance(raw_meta, dict) and raw_meta.get("platform") == "web"
     leads_copy = deepcopy(report.leads)
+    affected: set[tuple[str, str]] = set()
     endpoints_copy: list[Any] | None = None
     dropped_endpoints: set[tuple[str, str]] = set()
     surviving_endpoint_keys: set[tuple[str, str]] = set()
@@ -805,12 +850,14 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
     for ep in report.endpoints:
         kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
         value = ep.value if isinstance(ep.value, str) else ""
-        key = (kind, infra.match_key(kind, value) if kind in ("domain", "ip") else value)
+        key = _network_key(kind, value)
         evidences = list(getattr(ep, "evidences", []) or [])
         if any(_is_upload_config_ref(ev) for ev in evidences) and not _upload_value_bound(
             kind, value, bound
         ):
             any_ep_changed = True
+            if kind in ("domain", "ip"):
+                affected.add(key)
             kept = [ev for ev in evidences if not _is_upload_config_ref(ev)]
             if not kept:
                 dropped_endpoints.add(key)
@@ -825,7 +872,8 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
             surviving_endpoint_keys.add(key)
         else:
             candidate_endpoints.append(ep)
-            surviving_endpoint_keys.add(key)
+            if evidences:
+                surviving_endpoint_keys.add(key)
     if any_ep_changed:
         endpoints_copy = candidate_endpoints
 
@@ -845,7 +893,10 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
             cat_str, value, bound
         ):
             kept_refs = [ref for ref in refs if not _is_upload_config_ref(ref)]
-            if not kept_refs:
+            key = _network_key(cat_str, value)
+            if cat_str in ("domain", "ip"):
+                affected.add(key)
+            if not kept_refs and key not in surviving_endpoint_keys:
                 continue
             lead.source_refs = kept_refs
             filtered_leads.append(lead)
@@ -859,6 +910,12 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
             continue
         filtered_leads.append(lead)
 
+    if affected and filtered_leads:
+        refreshed = _regrade_after_removal(candidate_endpoints, filtered_leads, raw_meta, affected)
+        for index, lead in enumerate(filtered_leads):
+            fresh = refreshed.get(_network_key(lead.category.value.lower(), lead.value))
+            if fresh is not None:
+                filtered_leads[index] = replace(fresh, value=lead.value)
     if endpoints_copy is not None:
         return replace(report, leads=filtered_leads, endpoints=endpoints_copy)
     return replace(report, leads=filtered_leads)

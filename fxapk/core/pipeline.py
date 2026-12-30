@@ -72,6 +72,8 @@ from fxapk.core.leads import (
     _build_overseas_targets,
     apply_repack_quarantine,
     build_endpoint_leads,
+    enrichment_was_online,
+    rebuild_after_evidence_removal,
 )
 
 # 联网富化执行已物理拆到 fxapk/core/enrichment.py（纯搬移）；在此 re-export 供 _stage_enrich 调用，
@@ -800,7 +802,7 @@ def invalidate_upload_config(report: Report) -> None:
         src = getattr(ref, "source", None)
         return isinstance(src, str) and src.strip().casefold() == UPLOAD_CONFIG_EVIDENCE_SOURCE
 
-    _strip_evidence_source_and_reconcile(report, _is_upload_ref)
+    _strip_evidence_source_and_reconcile(report, _is_upload_ref, include_saved_refs=True)
     report.meta["visibility"] = visibility.assess({"meta": report.meta})
 
 
@@ -1511,6 +1513,7 @@ def _strip_evidence_source_and_reconcile(
     predicate: "Callable[[object], bool]",
     *,
     force_reconcile: bool = False,
+    include_saved_refs: bool = False,
 ) -> bool:
     """Remove matching evidences from endpoints/leads and recompute downstream projections."""
     from fxapk.analyzers.classify import _is_classifier_lead, classify_app
@@ -1519,7 +1522,6 @@ def _strip_evidence_source_and_reconcile(
     from fxapk.core.admission import PURPOSES, evaluate_usage
     from fxapk.core.config_probe import build_plan
     from fxapk.core.models import DOWNGRADE_REPACK_IDENTITY
-    from fxapk.core.web_supplement import clamp_web_only_leads
 
     meta = report.meta
     if not isinstance(meta, dict):
@@ -1527,11 +1529,14 @@ def _strip_evidence_source_and_reconcile(
 
     stripped = False
     is_web = meta.get("platform") == "web"
+    affected: set[tuple[str, str]] | None = set() if include_saved_refs else None
     surviving_endpoints = []
     for ep in report.endpoints:
         evidences = list(getattr(ep, "evidences", []) or [])
         if any(predicate(ev) for ev in evidences):
             stripped = True
+            if affected is not None and ep.kind in ("domain", "ip"):
+                affected.add((ep.kind, infra.match_key(ep.kind, ep.value)))
             kept = [ev for ev in evidences if not predicate(ev)]
             if not kept:
                 continue
@@ -1552,13 +1557,16 @@ def _strip_evidence_source_and_reconcile(
         has_ref = any(predicate(ref) for ref in refs)
         if has_ref:
             stripped = True
+            if affected is not None and lead.category in (LeadCategory.DOMAIN, LeadCategory.IP):
+                kind = lead.category.value.lower()
+                affected.add((kind, infra.match_key(kind, lead.value)))
         if is_cls_lead and ((recompute_cls and (stripped or force_reconcile)) or has_ref):
             if has_ref:
                 dropped_cls = True
             continue
         if has_ref:
             kept_refs = [ref for ref in refs if not predicate(ref)]
-            if not kept_refs:
+            if not kept_refs and (affected is None or lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP)):
                 continue
             lead.source_refs = kept_refs
         surviving_leads.append(lead)
@@ -1749,38 +1757,7 @@ def _strip_evidence_source_and_reconcile(
             updated_exec["provider_deferred"] = provider_deferred
         meta["enrichment_execution"] = updated_exec
 
-    framework = appframework.framework_from_meta(meta.get(appframework.META_KEY))
-    if "online" in meta:
-        online = bool(meta["online"])
-    elif meta.get("enrichment_skipped_offline"):
-        online = False
-    elif (
-        isinstance(meta.get("enrichment_execution"), dict)
-        and meta["enrichment_execution"].get("reason") == "offline"
-    ):
-        online = False
-    elif (
-        isinstance(meta.get("enrichment_plan"), dict)
-        and meta["enrichment_plan"].get("status") == "offline"
-    ):
-        online = False
-    else:
-        online = True
-    rebuilt_endpoint_leads = build_endpoint_leads(
-        report.endpoints, online=online, framework=framework
-    )
-    rebuilt_keys = {(lead.category, lead.value) for lead in rebuilt_endpoint_leads}
-    surviving_other_leads = [
-        lead
-        for lead in report.leads
-        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP)
-        and (lead.category, lead.value) not in rebuilt_keys
-    ]
-    report.leads = surviving_other_leads + rebuilt_endpoint_leads
-    _apply_default_advice(report.leads)
-    clamp_web_only_leads(report.leads)
-    seal_base_advice(report.leads)
-    apply_repack_quarantine(report.leads, meta, endpoints=report.endpoints)
+    report.leads = rebuild_after_evidence_removal(report.endpoints, meta, report.leads, affected)
     all_quarantined: list[str] = []
     seen_quarantined: set[str] = set()
     for lead in report.leads:
@@ -1804,7 +1781,7 @@ def _strip_evidence_source_and_reconcile(
         classify_app(report)
 
     if "overseas_targets" in meta:
-        if online:
+        if enrichment_was_online(meta):
             meta["overseas_targets"] = _build_overseas_targets(report.endpoints)
         else:
             meta.pop("overseas_targets", None)

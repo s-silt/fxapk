@@ -589,11 +589,15 @@ def test_report_reread_hides_unbound_upload_endpoints_and_leads_while_keeping_in
     tampered_lead_vals = {row["value"] for row in tampered_digest["leads"]}
     assert tampered_lead_vals.isdisjoint({"upload-only.example.com"})
     assert {"shared-host.example.com"} <= tampered_lead_vals
+    shared = next(row for row in tampered_digest["leads"] if row["value"] == "shared-host.example.com")
+    assert shared["advice"] == "建议调证"
+    assert shared["is_c2"] is True
 
     report.meta["sample_sha256"] = "0" * 64
     tampered_html = render_to_string(report)
     assert tampered_html.count("upload-only.example.com") == 0
     assert tampered_html.count("shared-host.example.com") >= 1
+    assert "🎯 高价值端点候选" in tampered_html
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
@@ -685,6 +689,235 @@ def test_invalidation_restores_mixed_tier_dry_run_provider_plan_and_offline_mode
 
     offline_report = pipeline.run(ctx, AnalysisConfig(online=False))
     assert "online" not in offline_report.meta
+    from fxapk.report import json as report_json
+
+    saved = report_json.to_dict(offline_report)
+    valid = {row["value"]: row for row in build_digest(saved)["leads"]}
+    assert valid["mixed-lib.example.com"]["advice"] == "建议调证"
+    saved["meta"]["sample_sha256"] = "0" * 64
+    report_path = tmp_path / "unbound.json"
+    before = json.dumps(saved).encode()
+    report_path.write_bytes(before)
+    result = CliRunner().invoke(app, ["digest", str(report_path)])
+    assert result.exit_code == 0, result.output
+    assert report_path.read_bytes() == before
+    reread = {row["value"]: row for row in json.loads(result.stdout)["leads"]}
+    assert reread["independent-app.example.com"] == valid["independent-app.example.com"]
+    assert "only-upload.example.com" not in reread
+    mixed = reread["mixed-lib.example.com"]
+    assert mixed["advice"] == "待核"
+    assert mixed["confidence"] == "LOW"
+    assert mixed["is_c2"] is False
+    assert "source_tier" in mixed["downgrades"]
+    assert "离线扫描" in mixed["notes"]
     pipeline.invalidate_upload_config(offline_report)
     ind_lead = next(lead for lead in offline_report.leads if lead.value == "independent-app.example.com")
     assert "离线扫描" in ind_lead.notes
+    withdrawn = build_digest(report_json.to_dict(offline_report))
+    assert mixed == next(row for row in withdrawn["leads"] if row["value"] == "mixed-lib.example.com")
+
+
+@pytest.mark.parametrize("kind,value", [("domain", "shared.example.com"), ("ip", "192.0.2.33")])
+def test_unbound_upload_reread_rebuilds_network_grades_without_mutating_report(
+    kind: str, value: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ipaddress
+
+    from fxapk.core.leads import build_endpoint_leads
+    from fxapk.core.models import Endpoint, Evidence, Report
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+    from fxapk.report import json as report_json
+
+    if kind == "ip":
+        monkeypatch.setattr(ipaddress.IPv4Address, "is_global", property(lambda addr: str(addr) == value))
+    endpoint = Endpoint(
+        value=value, kind=kind,
+        evidences=[
+            Evidence("upload-config", "assets/profile"),
+            Evidence("resource", "assets/node_modules/pkg/index.js"),
+        ],
+        enrichment={"tier": "app"},
+    )
+    report = Report(
+        package_name="com.example.fixture", meta={"enrichment_skipped_offline": True},
+        endpoints=[endpoint], leads=build_endpoint_leads([endpoint], online=False),
+        findings=[], analyzer_status=[],
+    )
+    original = report_json.to_dict(report)
+    assert report.leads[0].advice == "建议调证"
+    html = render_to_string(report)
+    assert "🎯 高价值端点候选" not in html
+    assert "仅见于第三方库文件" in html
+    assert render_to_string(report) == html
+    assert report_json.to_dict(report) == original
+    typed = filter_upload_report(report, None)
+    raw = filter_serialized_upload_report(original, None)
+    lead = raw["leads"][0]
+    assert lead == report_json.to_dict(typed)["leads"][0]
+    assert lead["advice"] == "待核"
+    assert lead["base_advice"] == "建议调证"
+    assert lead["confidence"] == "LOW"
+    assert set(lead["downgrades"]) == {"source_tier"}
+    assert [ref["source"] for ref in lead["source_refs"]] == ["resource"]
+    assert filter_serialized_upload_report(raw, None) == raw
+    assert report_json.to_dict(report) == original
+
+
+@pytest.mark.parametrize(
+    "layout", ["lead-only", "missing-tier", "endpoint-only", "split-evidence", "legacy-ref", "unreachable-ref"],
+)
+def test_unbound_upload_keeps_independent_support_in_saved_reports(layout: str) -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report
+
+    host = "saved.example.com"
+    upload = {"source": "upload-config", "location": "assets/config", "scope": "case_evidence"}
+    weak = {"source": "resource", "location": "assets/node_modules/demo/code.js", "scope": "case_evidence"}
+    strong = {"source": "resource", "location": "assets/main.json", "scope": "case_evidence"}
+    refs = [upload, weak]
+    if layout == "endpoint-only":
+        refs = [upload]
+    elif layout == "split-evidence":
+        refs = [upload, strong]
+    elif layout == "legacy-ref":
+        refs = [upload, {**strong, "scope": "legacy_unspecified"}]
+    elif layout == "unreachable-ref":
+        refs = [upload, {**strong, "reachability": "unreachable"}]
+    saved = {
+        "meta": {"enrichment_skipped_offline": True, "upload_config": {}},
+        "endpoints": [] if layout == "lead-only" else [
+            {"kind": "domain", "value": host, "evidences": [upload, weak]},
+        ],
+        "leads": [{
+            "category": "DOMAIN", "value": host, "source_refs": refs,
+            "advice": "建议调证", "confidence": "MEDIUM", "base_advice": "建议调证",
+        }],
+    }
+    original = json.dumps(saved, sort_keys=True)
+    visible = filter_serialized_upload_report(saved, None)
+    lead, = visible["leads"]
+    expected = "建议调证" if layout == "split-evidence" else "待核"
+    assert lead["advice"] == expected
+    expected_locations = {weak["location"]} | {ref["location"] for ref in refs if ref["source"] == "resource"}
+    assert {ref["location"] for ref in lead["source_refs"]} == expected_locations
+    assert build_digest(saved)["leads"][0]["advice"] == expected
+    html = render_to_string(report_from_dict(saved))
+    assert ("🎯 高价值端点候选" in html) == (expected == "建议调证")
+    withdrawn = report_from_dict(saved)
+    pipeline.invalidate_upload_config(withdrawn)
+    assert [(row.value, row.advice) for row in withdrawn.leads] == [(host, expected)]
+    assert json.dumps(saved, sort_keys=True) == original
+
+
+@pytest.mark.parametrize(
+    "policy,expected",
+    [
+        ("restore-tier", set()),
+        ("restore-repack", {"source_tier"}),
+        ("no-direct", {"evidence_scope"}),
+        ("sni", {"sni_masquerade"}),
+        ("sni-endpoint", {"sni_masquerade"}),
+    ],
+)
+def test_unbound_upload_preserves_independent_decisions(policy: str, expected: set[str]) -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+
+    host = "held.example.com"
+    has_sni = policy.startswith("sni")
+    restore = {"restore-tier": "source_tier", "restore-repack": "repack_identity", "no-direct": "evidence_scope"}
+    refs = [
+        {"source": "upload-config", "location": "assets/config", "scope": "case_evidence"},
+        {
+            "source": "resource",
+            "location": "assets/node_modules/demo/code.js" if policy.startswith("restore-") else "assets/app.json",
+            "scope": "legacy_unspecified" if policy == "no-direct" else "case_evidence",
+        },
+    ]
+    saved = {
+        "meta": {
+            "upload_config": {},
+            "repack_identity": {"verdict": "repack_suspected"} if policy == "restore-repack" else {},
+            "manual_restores": [
+                {"category": "DOMAIN", "value": host, "source": restore[policy]},
+            ] if policy in restore else [],
+        },
+        "endpoints": [{"kind": "domain", "value": host, "evidences": refs, "enrichment": {"tier": "app"}}],
+        "leads": [{
+            "category": "DOMAIN", "value": host, "source_refs": refs[:1] if policy == "sni-endpoint" else refs,
+            "advice": "待核" if has_sni else "建议调证", "base_advice": "建议调证",
+            "sni_masquerade": [host] if has_sni else [],
+            "downgrades": {"sni_masquerade": "独立观测"} if has_sni else {},
+        }],
+    }
+    raw = filter_serialized_upload_report(saved, None)["leads"][0]
+    original = report_from_dict(saved)
+    typed = filter_upload_report(original, None)
+    pipeline.invalidate_upload_config(original)
+    assert set(raw["downgrades"]) == expected
+    assert raw["advice"] == ("待核" if expected else "建议调证")
+    assert raw["sni_masquerade"] == ([host] if has_sni else [])
+    for report in (typed, original):
+        lead, = report.leads
+        assert lead.downgrades == raw["downgrades"]
+        assert lead.advice == raw["advice"]
+        assert lead.sni_masquerade == raw["sni_masquerade"]
+
+
+def test_unbound_upload_removes_unsupported_value_and_keeps_unrelated_lead() -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+
+    host = "only-upload.example.com"
+    upload = {"source": "upload-config", "location": "assets/config", "scope": "case_evidence"}
+    other = {
+        "category": "DOMAIN", "value": "other.example.com", "advice": "建议调证",
+        "base_advice": "建议调证", "subject": "独立来源", "where_to_request": "独立接收方",
+        "source_refs": [{"source": "resource", "location": "assets/main.json", "scope": "case_evidence"}],
+    }
+    saved = {
+        "meta": {"upload_config": {}},
+        "endpoints": [
+            {"kind": "domain", "value": host, "evidences": [upload]},
+            {"kind": "domain", "value": host, "evidences": []},
+        ],
+        "leads": [{"category": "DOMAIN", "value": host, "source_refs": [upload], "advice": "建议调证"}, other],
+    }
+    assert filter_serialized_upload_report(saved, None)["leads"] == [other]
+    original = report_from_dict(saved)
+    typed = filter_upload_report(original, None)
+    expected = report_from_dict({"leads": [other]}).leads
+    assert typed.leads == expected
+    pipeline.invalidate_upload_config(original)
+    assert original.leads == expected
+
+
+def test_unbound_upload_keeps_independent_request_details() -> None:
+    from fxapk.core.closure import _update_target_leads
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+    from fxapk.report import json as report_json
+
+    host = "independent.example.com"
+    refs = [
+        {"source": "upload-config", "location": "assets/config", "scope": "case_evidence"},
+        {"source": "resource", "location": "assets/app.json", "scope": "case_evidence"},
+    ]
+    original = report_from_dict({
+        "meta": {"upload_config": {}},
+        "endpoints": [{"kind": "domain", "value": host, "evidences": refs}],
+        "leads": [{"category": "DOMAIN", "value": host, "source_refs": refs, "advice": "建议调证"}],
+    })
+    evidence = {"provider": "已核接收方", "evidence_fields": ["登记记录"]}
+    _update_target_leads(original, [{
+        "kind": "domain", "value": host, "layers": {"request_target": {"evidence": evidence}},
+    }])
+    raw = filter_serialized_upload_report(report_json.to_dict(original), None)
+    typed = filter_upload_report(original, None)
+    pipeline.invalidate_upload_config(original)
+    for report in (report_from_dict(raw), typed, original):
+        lead, = report.leads
+        assert lead.advice == "建议调证"
+        assert lead.where_to_request == "已核接收方"
+        assert "登记记录" in lead.evidence_to_obtain
+        assert [ref.source for ref in lead.source_refs] == ["resource"]

@@ -14,6 +14,7 @@ import logging
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -37,6 +38,7 @@ from fxapk.core.models import (
     apply_downgrade,
     has_case_evidence,
     lift_downgrade,
+    seal_base_advice,
 )
 from fxapk.network.categories import CAT_CLOUD, CAT_HOSTING_RESELLER, CAT_IDC
 from fxapk.core.source_status import provider_payload_if_hit
@@ -308,6 +310,7 @@ def build_endpoint_leads(
     *,
     sibling_pool: set[str] | None = None,
     framework: appframework.AppFramework | None = None,
+    only_keys: set[tuple[str, str]] | None = None,
 ) -> list[Lead]:
     """把（已富化的）domain/IP 端点转成 DOMAIN/IP Lead。
 
@@ -338,10 +341,118 @@ def build_endpoint_leads(
     vendor_libs = _vendor_sdk_libraries(endpoints, framework=framework)
     leads: list[Lead] = []
     for ep in endpoints:
+        if only_keys is not None and (ep.kind, infra.match_key(ep.kind, ep.value)) not in only_keys:
+            continue
         if ep.kind == "domain":
             leads.append(_domain_lead(ep, online))
         elif ep.kind == "ip":
             leads.append(_ip_lead(ep, online, low_octet_pool=low_octet_pool, vendor_libs=vendor_libs))
+    return leads
+
+
+def enrichment_was_online(meta: dict) -> bool:
+    if "online" in meta:
+        return bool(meta["online"])
+    execution = meta.get("enrichment_execution")
+    plan = meta.get("enrichment_plan")
+    return not (
+        meta.get("enrichment_skipped_offline")
+        or (isinstance(execution, dict) and execution.get("reason") == "offline")
+        or (isinstance(plan, dict) and plan.get("status") == "offline")
+    )
+
+
+def _evidence_removal_key(lead: Lead) -> tuple[str, str]:
+    kind = lead.category.value.lower()
+    return kind, infra.match_key(kind, lead.value)
+
+
+def _remaining_endpoint_context(
+    endpoints: list[Endpoint],
+    meta: dict,
+    leads: list[Lead],
+    affected: set[tuple[str, str]],
+) -> list[Endpoint]:
+    from fxapk.core.web_supplement_preservation import union_evidence
+
+    context: list[Endpoint] = []
+    targets: dict[tuple[str, str], Endpoint] = {}
+    for ep in endpoints:
+        key = (ep.kind, infra.match_key(ep.kind, ep.value))
+        if key not in affected:
+            context.append(ep)
+        elif key in targets:
+            union_evidence(targets[key].evidences, ep.evidences)
+        else:
+            targets[key] = replace(ep, evidences=list(ep.evidences), enrichment=dict(ep.enrichment))
+            context.append(targets[key])
+    for lead in leads:
+        key = _evidence_removal_key(lead)
+        if key not in affected or not lead.source_refs:
+            continue
+        if key not in targets:
+            targets[key] = Endpoint(kind=key[0], value=key[1])
+            context.append(targets[key])
+        union_evidence(targets[key].evidences, lead.source_refs)
+
+    for endpoint in targets.values():
+        admitted = admitted_refs(endpoint.evidences, "lead_priority")
+        tier = infra.recompute_endpoint_tier(admitted or endpoint.evidences, is_web=meta.get("platform") == "web")
+        if tier is not None:
+            endpoint.enrichment["tier"] = tier
+    return [ep for ep in context if ep.evidences or (ep.kind, infra.match_key(ep.kind, ep.value)) not in affected]
+
+
+def rebuild_after_evidence_removal(
+    endpoints: list[Endpoint],
+    meta: dict,
+    existing: list[Lead],
+    affected: set[tuple[str, str]] | None,
+    *,
+    only_affected: bool = False,
+) -> list[Lead]:
+    from fxapk.core.web_supplement import clamp_web_only_leads
+
+    if affected is not None:
+        endpoints = _remaining_endpoint_context(endpoints, meta, existing, affected)
+    rebuilt = build_endpoint_leads(
+        endpoints,
+        online=enrichment_was_online(meta),
+        framework=appframework.framework_from_meta(meta.get(appframework.META_KEY)),
+        only_keys=affected if only_affected else None,
+    )
+    leads: list[Lead] = []
+    if affected is None:
+        leads = [lead for lead in existing if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP)]
+    elif not only_affected:
+        replaced = affected | {_evidence_removal_key(lead) for lead in rebuilt}
+        leads = [lead for lead in existing if _evidence_removal_key(lead) not in replaced]
+    leads.extend(rebuilt)
+    _apply_default_advice(leads)
+    clamp_web_only_leads(leads)
+    seal_base_advice(leads)
+    apply_repack_quarantine(leads, meta, endpoints=endpoints)
+    if affected is None:
+        return leads
+    previous = {_evidence_removal_key(lead): lead for lead in existing}
+    restored = restore_index(meta)
+    recalculated = {DOWNGRADE_EVIDENCE_SCOPE, DOWNGRADE_ADMISSION, DOWNGRADE_SOURCE_TIER}
+    if "repack_identity" in meta:
+        recalculated.add(DOWNGRADE_REPACK_IDENTITY)
+    for lead in rebuilt:
+        prior = previous.get(_evidence_removal_key(lead))
+        if prior is not None:
+            lead.sni_masquerade = list(dict.fromkeys([*prior.sni_masquerade, *lead.sni_masquerade]))
+            for reason, message in prior.downgrades.items():
+                if reason not in recalculated and reason not in lead.downgrades:
+                    apply_downgrade(lead, reason, message)
+        for reason in tuple(lead.downgrades):
+            if is_restored(restored, lead.category.value, lead.value, reason):
+                lift_downgrade(lead, reason)
+        if prior is not None and prior.advice == lead.advice == ADVICE_INVESTIGATE:
+            lead.subject = lead.subject or prior.subject
+            lead.where_to_request = prior.where_to_request or lead.where_to_request
+            lead.evidence_to_obtain = list(dict.fromkeys([*lead.evidence_to_obtain, *prior.evidence_to_obtain]))
     return leads
 
 
