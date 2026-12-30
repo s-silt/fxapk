@@ -82,6 +82,8 @@ from fxapk.report import json as report_json
 
 from fxapk.core.redact import redact_url
 from fxapk.dynamic._capture_proxy import (
+    _read_mitm_session as _read_mitm_session,
+    _attach_mitm_reader_signals as _attach_mitm_reader_signals,
     _start_mitmdump as _start_mitmdump,
     _proxy_settings_residue as _proxy_settings_residue,
     _proxy_readback as _proxy_readback,
@@ -1493,7 +1495,7 @@ def _capture(
             f"UID socket 时间线：{socket_timeline.name}（周期采样，补窗口末快照漏掉的短连接）"
         )
 
-    endpoints = _parse_flows(flows_file) if mitm_channel_ok else []
+    endpoints, messages, mitm_reader = _read_mitm_session(flows_file, channel_ok=mitm_channel_ok)
     mitm_endpoints = list(endpoints)
     # ① floor 自动并入：带外 pcap 的接入节点作 runtime 端点并进 endpoints（mitm 0 端点时靠它兜底，
     #    治零产出）。IP 侧不在此判噪音——交下游 asn 富化 + infra 归属分级（Google/云 IP 自动判第三方
@@ -1548,7 +1550,7 @@ def _capture(
     floor_summary, ec_summary, ecapture_parse_status = _ingest_ecapture_pcapng(
         ecapture_pcapng, endpoints, playbook, warnings, raw_floor_summary,
     )
-    _run_tshark_backends(
+    tshark_http = _run_tshark_backends(
         floor_pcap=floor_pcap, ecapture_pcapng=ecapture_pcapng, endpoints=endpoints,
         mitm_endpoints=mitm_endpoints, playbook=playbook, out_path=out_path,
         raw_floor_summary=raw_floor_summary, ec_summary=ec_summary,
@@ -1609,9 +1611,6 @@ def _capture(
         attribution_failed=attribution_failed,
     )
     playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
-    # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
-    # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
-    messages = _parse_messages(flows_file) if mitm_channel_ok else []
     # P0-4：结构化采集信号——判这次抓包哪路成了。没有 error 但也没取到任何可用证据
     # （代理未起 / MITM 0 字节 / floor 未拉回 / 端点 0）时降为 degraded，杜绝"假成功"。
     try:
@@ -1688,6 +1687,9 @@ def _capture(
         "socket_snapshot": socket_snapshot,
         "frida_readiness": frida_readiness,
     }
+    _attach_mitm_reader_signals(capture_signals, mitm_reader, result, playbook)
+    if tshark_http:
+        capture_signals["tshark_http"] = tshark_http
     _attach_ecapture_signals(
         capture_signals, ecapture_handle, ecapture_receipt, parse_status=ecapture_parse_status,
     )

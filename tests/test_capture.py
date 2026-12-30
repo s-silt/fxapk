@@ -5723,3 +5723,122 @@ def test_adb_pull_db_rejects_unsafe_local_name(monkeypatch, tmp_path: Path) -> N
         assert capture._adb_pull_db(
             "/data/data/com.test.app/databases/a.db", tmp_path, local_name=bad
         ) is None
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_isolated_mitm_session_reaches_report(monkeypatch, tmp_path, incomplete):
+    import base64
+    import gzip
+
+    from fxapk.core import proctree
+
+    _set_capabilities(monkeypatch)
+    _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    (tmp_path / "flows.mitm").write_bytes(b"synthetic")
+    reader = str(tmp_path / "python")
+    monkeypatch.setattr(capture.tools, "mitm_reader_python", lambda: reader)
+    monkeypatch.setattr(capture, "_parse_flows", lambda f: pytest.fail("wrong interpreter"))
+    monkeypatch.setattr(capture, "_parse_messages", lambda f: pytest.fail("wrong interpreter"))
+    body = b'{"next":"https://other.example.org/"}'
+    payload = base64.b64encode(gzip.compress(body)).decode("ascii")
+    row = ["f1", "https://api.example.org/config", "api.example.org", "https", 1700000000,
+           ["192.0.2.1", 443], "tcp", ["", ""], ["gzip", payload]]
+
+    def run_owned(command, **kwargs):
+        assert command[:3] == [reader, "-I", "-B"]
+        assert Path(command[-1]) == tmp_path / "flows.mitm"
+        assert kwargs["timeout"] > 0 and kwargs["max_stdout_bytes"] > 0
+        data = json.dumps(row) + "\n"
+        data += "{" if incomplete else json.dumps({"http_flows": 1, "truncated": 0})
+        return proctree.OwnedRun(int(incomplete), data, "private diagnostic", False, True, True, False, ())
+
+    monkeypatch.setattr(proctree, "run_owned", run_owned)
+    result = capture.run("org.example.app", out_dir=str(tmp_path), duration=5)
+    assert result["status"] == (STATUS_DEGRADED if incomplete else STATUS_DONE)
+    report = json.loads((tmp_path / "runtime_report.json").read_text(encoding="utf-8"))
+    receipt = report["capture_signals"]["mitm_reader"]
+    assert receipt["status"] == ("partial" if incomplete else "ok")
+    assert receipt["http_flows"] == 1 and receipt["returncode"] == int(incomplete)
+    assert "private diagnostic" not in json.dumps(report)
+    endpoints = {ep["value"]: ep for ep in report["endpoints"]}
+    assert set(endpoints) == {row[1], row[2], "192.0.2.1"}
+    assert endpoints["192.0.2.1"]["enrichment"]["runtime"]["mitm_response_seen"]
+    assert report["messages"][0]["response_body"] == body.decode()
+    assert report["messages"][0]["flow_id"] == "f1"
+    assert report["messages"][0]["ts"] == 1700000000
+
+
+@pytest.mark.parametrize(("out", "rc", "status"), [
+    ('{"http_flows": 0, "truncated": 0}', 0, "empty"),
+    ("", 0, "failed"), ("", 1, "failed"), ("[]", 0, "failed"),
+    ('{"http_flows": 1, "truncated": 0}', 0, "failed"),
+])
+def test_isolated_mitm_reader_requires_complete_output(monkeypatch, tmp_path, out, rc, status):
+    from fxapk.core import proctree
+
+    monkeypatch.setattr(capture.tools, "mitm_reader_python", lambda: "selected")
+    f = tmp_path / "flows.mitm"
+    f.touch()
+    proc = proctree.OwnedRun(rc, out, "", False, True, True, False, ())
+    monkeypatch.setattr(proctree, "run_owned", lambda *a, **kw: proc)
+    eps, messages, receipt = capture._read_mitm_session(f, channel_ok=True)
+    assert not eps and not messages and receipt["status"] == status
+
+
+def test_mitm_reader_roundtrip_preserves_body_limits_and_channel_gate(monkeypatch, tmp_path):
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from fxapk.core import proctree
+    from fxapk.dynamic import _mitm_reader as reader
+
+    path = tmp_path / "flows.mitm"
+    path.write_bytes(b"synthetic")
+    body = b'{"next":"https://other.example.org/"}'
+
+    class Flow:
+        def __init__(self, host):
+            self.id = host
+            self.request = SimpleNamespace(
+                pretty_host=host, pretty_url=f"https://{host}/config", scheme="https",
+                timestamp_start=1700000000.25, headers={}, raw_content=b"x" * 96,
+            )
+            self.response = SimpleNamespace(headers={}, raw_content=body)
+            self.server_conn = SimpleNamespace(peername=("192.0.2.3", 443), transport_protocol="tcp")
+
+    class Reader:
+        def __init__(self, stream):
+            assert stream.read() == b"synthetic"
+
+        def stream(self):
+            yield object()
+            yield Flow("noise.example.org")
+            yield Flow("api.example.org")
+
+    modules = {".http": SimpleNamespace(HTTPFlow=Flow), ".io": SimpleNamespace(FlowReader=Reader)}
+    monkeypatch.setattr(reader, "importlib", SimpleNamespace(import_module=lambda name, package: modules[name]))
+    monkeypatch.setattr(reader, "_RAW_LIMIT", 64)
+    monkeypatch.setattr(capture.tools, "mitm_reader_python", lambda: "selected")
+    monkeypatch.setattr(capture, "_load_noise_patterns", lambda: ("noise.example.org",))
+    calls = []
+
+    def run_owned(command, **kwargs):
+        calls.append(command)
+        assert Path(command[3]) == Path(reader.__file__)
+        out = StringIO()
+        with redirect_stdout(out):
+            reader._emit(Path(command[-1]))
+        return proctree.OwnedRun(0, out.getvalue(), "", False, True, True, False, ())
+
+    monkeypatch.setattr(proctree, "run_owned", run_owned)
+    assert capture._read_mitm_session(path, channel_ok=False) == ([], [], None)
+    assert not calls
+    eps, messages, receipt = capture._read_mitm_session(path, channel_ok=True)
+    assert len(calls) == 1
+    assert receipt == {
+        "status": "partial", "http_flows": 2, "returncode": 0,
+        "truncated": 2, "reason_codes": ["body_limit"],
+    }
+    assert {ep.value for ep in eps} == {"api.example.org", "https://api.example.org/config", "192.0.2.3"}
+    assert len(messages) == 1 and messages[0]["request_body"] == "x" * 64
+    assert messages[0]["response_body"] == body.decode()

@@ -272,12 +272,19 @@ def _single_method_dex(
     shorty: bytes,
     *,
     zero_checksum: bool = False,
+    full_layout: bool = False,
 ) -> bytes:
     words = (0x1012, 0x000F)
     type_list = [owner_desc, param_desc]
     if ret_desc not in type_list:
         type_list.append(ret_desc)
     ret_idx = type_list.index(ret_desc)
+    super_idx = 0xFFFFFFFF
+    if full_layout:
+        super_idx = len(type_list)
+        type_list.append(b"Ljava/lang/Object;")
+        if ret_desc.startswith(b"L"):
+            words = (0x0012, 0x0011)
     strings = [*type_list, method_name, shorty]
     method_str_idx = len(type_list)
     shorty_str_idx = method_str_idx + 1
@@ -301,15 +308,31 @@ def _single_method_dex(
         struct.pack_into("<I", data, type_ids_off + 4 * i, i)
     struct.pack_into("<III", data, proto_ids_off, shorty_str_idx, ret_idx, params_off)
     struct.pack_into("<HHI", data, method_ids_off, 0, 0, method_str_idx)
-    struct.pack_into("<8I", data, class_defs_off, 0, 1, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, class_data_off, 0)
+    struct.pack_into("<8I", data, class_defs_off, 0, 1, super_idx, 0, 0xFFFFFFFF, 0, class_data_off, 0)
     struct.pack_into("<IH", data, params_off, 1, 1)
     data[class_data_off : class_data_off + 6] = bytes([0, 0, 0, 1, 0, 1])
     data[class_data_off + 6 : class_data_off + 8] = bytes([(code_off & 0x7F) | 0x80, code_off >> 7])
     struct.pack_into("<HHHHII", data, code_off, 3, 2, 0, 0, 0, len(words))
     struct.pack_into(f"<{len(words)}H", data, code_off + 16, *words)
+    strings_start = len(data)
     for i, item in enumerate(strings):
         struct.pack_into("<I", data, str_ids_off + 4 * i, len(data))
         data.extend(bytes([len(item)]) + item + b"\0")
+    if full_layout:
+        data.extend(b"\0" * (-len(data) % 4))
+        map_off = len(data)
+        sections = [
+            (0x0000, 1, 0), (0x0001, len(strings), str_ids_off),
+            (0x0002, len(type_list), type_ids_off), (0x0003, 1, proto_ids_off),
+            (0x0005, 1, method_ids_off), (0x0006, 1, class_defs_off),
+            (0x1001, 1, params_off), (0x2000, 1, class_data_off),
+            (0x2001, 1, code_off), (0x2002, len(strings), strings_start),
+            (0x1000, 1, map_off),
+        ]
+        struct.pack_into("<I", data, 52, map_off)
+        data.extend(struct.pack("<I", len(sections)))
+        for kind, size, offset in sections:
+            data.extend(struct.pack("<HHII", kind, 0, size, offset))
     struct.pack_into("<I", data, 32, len(data))
     struct.pack_into("<II", data, 104, len(data) - params_off, params_off)
     if not zero_checksum:

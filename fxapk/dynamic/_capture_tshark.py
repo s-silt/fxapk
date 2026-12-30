@@ -41,33 +41,34 @@ def _run_tshark_backends(
     ec_summary: pcap_ingest.PcapSummary | None,
     credential_events: list[dict[str, Any]],
     artifacts: list[str],
-) -> None:
-    """tshark 可选深度后端：明文 HTTP 与 NSS TLS Key Log 解密（自 ``_capture`` 原样搬出）。"""
-    # tshark 可选深度后端：明文 HTTP（Host/URL）——pcap_ingest 只抽 IP/SNI/DNS、不解 HTTP，样本常用
-    # 明文 HTTP 下发配置/上报；tshark 在 PATH 时深抽接入域名并入端点。tshark 缺/失败静默降级、绝不影响主流程。
+) -> list[dict[str, Any]]:
+    receipts: list[dict[str, Any]] = []
     pcap_candidates = [p for p in (floor_pcap, ecapture_pcapng) if p is not None and p.is_file()]
-    if pcap_candidates:
+    seen_http = {ep.value for ep in endpoints}
+    http_added_total = 0
+    for cand_pcap in pcap_candidates:
+        source = "floor" if cand_pcap == floor_pcap else "ecapture"
         try:
             from fxapk.dynamic import tshark_backend
 
-            if tshark_backend.has_tshark():
-                http_noise = _facade()._load_noise_patterns()  # tshark 路径同样过噪音名单（复审 #1：captive-portal/遥测污染）
-                seen_http = {ep.value for ep in endpoints}
-                http_added_total = 0
-                for cand_pcap in pcap_candidates:
-                    http_eps = tshark_backend.to_endpoints(tshark_backend.extract_http(str(cand_pcap)))
-                    for ep in http_eps:
-                        if ep.value not in seen_http and not _facade()._is_noise_host(ep.value, http_noise):
-                            seen_http.add(ep.value)
-                            endpoints.append(ep)
-                            mitm_endpoints.append(ep)
-                            http_added_total += 1
-                if http_added_total:
-                    playbook.append(
-                        f"tshark 深度后端：明文 HTTP 抽出接入域名 {http_added_total} 个（pcap_ingest 不解 HTTP）"
-                    )
+            requests, receipt = tshark_backend.inspect_http(str(cand_pcap))
+            http_noise = _facade()._load_noise_patterns()
+            for ep in tshark_backend.to_endpoints(requests):
+                if ep.value not in seen_http and not _facade()._is_noise_host(ep.value, http_noise):
+                    seen_http.add(ep.value)
+                    endpoints.append(ep)
+                    mitm_endpoints.append(ep)
+                    http_added_total += 1
         except Exception:
-            logger.exception("[capture] tshark 明文 HTTP 抽取失败（忽略，不影响主流程）")
+            logger.exception("[capture] tshark 明文 HTTP 抽取失败")
+            receipt = {"status": "failed", "gaps": ["backend_error"], "exit_codes": [], "requests": None}
+        receipts.append({"input": source, **receipt})
+        if receipt["gaps"]:
+            playbook.append(f"tshark HTTP {source} {receipt['status']} ({', '.join(receipt['gaps'])})")
+    if http_added_total:
+        playbook.append(
+            f"tshark 深度后端：明文 HTTP 抽出接入域名 {http_added_total} 个（pcap_ingest 不解 HTTP）"
+        )
     # P2：NSS TLS Key Log 解密——若 floor.pcap / ecapture.pcapng 旁存在授权插桩或 eCapture DSB 落下的 tls.keys，
     # 用它解密 TLS 1.2/1.3 与 QUIC，抽出加密应用层 HTTP/1.1+HTTP/2+HTTP/3 端点。★门控：仅当 keylog 文件显式存在
     # 且确是 NSS Key Log 时才解密——密钥出自授权设备/App 插桩或内核 eCapture，其存在即授权信号。缺/失败静默降级。
@@ -130,3 +131,4 @@ def _run_tshark_backends(
                         )
             except Exception:
                 logger.exception("[capture] TLS keylog 解密抽取失败（忽略，不影响主流程）")
+    return receipts

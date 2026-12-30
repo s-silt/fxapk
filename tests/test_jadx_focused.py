@@ -253,10 +253,12 @@ def test_jadx_method_review_loads_extra_dex_with_stale_checksum_when_runtime_ava
     resolved = tools.resolve_jadx()
     if not resolved or not focus._runtime(resolved):
         pytest.skip("matching jadx jar or JDK not installed locally")
-    apk_dex = _single_method_dex(b"Ldemo/Shell;", b"noop", b"I", b"I", b"II")
+    apk_dex = _single_method_dex(b"Ldemo/Shell;", b"noop", b"I", b"I", b"II", full_layout=True)
     extra_dex = _single_method_dex(
-        b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI", zero_checksum=True,
+        b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI", zero_checksum=True, full_layout=True,
     )
+    assert extra_dex[8:12] == bytes(4)
+    assert int.from_bytes(extra_dex[52:56], "little") > 0
     apk, _ = _apk(tmp_path, apk_dex)
     extra = tmp_path / "dumped.dex"
     extra.write_bytes(extra_dex)
@@ -281,3 +283,72 @@ def test_jadx_method_review_loads_extra_dex_with_stale_checksum_when_runtime_ava
     assert len(review["runs"]) == 2
     assert all(run["status"] == "ok" and run["scanned"] == 1 for run in review["runs"])
     assert consumed
+    assert len(consumed) == 2 and all("read(" in body for body, _ in consumed)
+
+    apk, _ = _apk(tmp_path, _single_method_dex(b"Ldemo/Shell;", b"noop", b"I", b"I", b"II"))
+    extra.write_bytes(_single_method_dex(
+        b"Ldemo/Vault;", b"read", b"I", b"Ljava/lang/String;", b"LI", zero_checksum=True,
+    ))
+    identity = jadx._staged_identity(apk, [str(extra)])
+    descriptors.clear()
+    verified = proof.verify_code(apk, [str(extra)], identity, {0: key}, emit=descriptors.__setitem__)
+    assert verified["status"] == "ok" and verified["records"]
+    consumed.clear()
+    incomplete = focus.review(
+        apk, [str(extra)], identity, resolved, tmp_dirs, descriptors, verified["records"],
+        lambda body, loc: consumed.append((body, loc)) or 0,
+    )
+    assert incomplete["status"] == "partial"
+    assert len(incomplete["runs"]) == 2
+    assert all("missing_method_body" in run["reason_codes"] for run in incomplete["runs"])
+    assert not consumed
+
+
+def test_first_method_without_blank_line_uses_its_own_body(tmp_path: Path) -> None:
+    import subprocess
+    from zipfile import ZipFile
+
+    from fxapk.analyzers import jadx, jadx_method_proof as proof
+    from fxapk.core import tools
+    from tests.test_jadx_method_proof import _apk
+
+    resolved = tools.resolve_jadx()
+    runtime = focus._runtime(resolved)
+    if not runtime:
+        pytest.skip("matching jadx jar or JDK not installed locally")
+    java, jar, env = runtime
+    with ZipFile(jar) as bundle:
+        if "com/android/tools/r8/D8.class" not in bundle.namelist():
+            pytest.skip("JADX distribution lacks D8 for the synthetic APK")
+    javac = java.resolve().with_name("javac" + java.suffix)
+    source = tmp_path / "Sample.java"
+    source.write_text(
+        'package demo; public final class Sample { public String target(int item) { '
+        'if (item == 1) return "https://api.example.org/entry"; return "https://offline.example.org/test"; } }',
+        encoding="utf-8",
+    )
+    subprocess.run([javac, "--release", "8", "-d", tmp_path, source], env=env, check=True, timeout=60)
+    subprocess.run(
+        [java, "-cp", jar, "com.android.tools.r8.D8", "--output", tmp_path, "--min-api", "23",
+         tmp_path / "demo" / "Sample.class"],
+        env=env, check=True, timeout=60,
+    )
+    apk, identity = _apk(tmp_path, (tmp_path / "classes.dex").read_bytes())
+    key = ("demo.Sample", "target", ("int",), "java.lang.String")
+    descriptors: dict[int, str] = {}
+    verified = proof.verify_code(apk, [], identity, {0: key}, emit=descriptors.__setitem__)
+    assert verified["status"] == "ok" and len(verified["records"]) == 1
+    assert descriptors == {0: "Ldemo/Sample;->target(I)Ljava/lang/String;"}
+    assert identity == jadx._staged_identity(apk, [])
+    consumed: dict[str, str] = {}
+    review = focus.review(
+        apk, [], identity, resolved, [], descriptors, verified["records"],
+        lambda body, loc: consumed.__setitem__(loc, body) or 0,
+    )
+    assert review["status"] == "ok"
+    assert set(consumed) == {"jadx-simple/method-0.java", "jadx-restructure/method-0.java"}
+    for loc, body in consumed.items():
+        assert "target(" in body and "api.example.org/entry" in body and "class Sample" not in body
+        run = next(r for r in review["runs"] if loc.startswith("jadx-" + r["mode"] + "/"))
+        assert run["records"][0]["body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
+        assert run["records"][0]["code_item_offset"] == verified["records"][0]["code_item_offset"]

@@ -189,6 +189,53 @@ def test_producer_gap_never_publishes_or_reuses_an_index_key(
         assert not (tmp_path / "jadx-cache").exists()
 
 
+@pytest.mark.parametrize("fault", ["timeout", "nonzero", "truncated", "empty"])
+def test_incomplete_current_run_cannot_reuse_an_old_complete_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str,
+) -> None:
+    ctx = _ctx(tmp_path)
+    if fault == "truncated":
+        monkeypatch.setattr(jadx, "_MAX_FILE_BYTES", 100)
+    _patch(monkeypatch, version="1.5.7")
+    first = JadxAnalyzer().analyze(ctx)
+    key = first.meta["jadx_index_key"]
+    assert _load(ctx, key).coverage == "complete"
+    original = {p: p.read_bytes() for p in (tmp_path / "jadx-cache").rglob("*") if p.is_file()}
+    if fault == "truncated":
+        monkeypatch.setitem(globals(), "_JAVA_BODY", _JAVA_BODY + " " * 256)
+    elif fault == "empty":
+        def empty(cmd: list[str], **kwargs: object) -> proctree.OwnedRun:
+            return _owned(stdout="1.5.7\n") if "--version" in cmd else _owned(1)
+        monkeypatch.setattr(jadx.proctree, "run_owned", empty)
+    else:
+        _patch(monkeypatch, version="1.5.7", returncode=1, timed_out=fault == "timeout")
+    current = JadxAnalyzer().analyze(ctx)
+    receipt = current.meta["jadx_receipt"]
+    assert not receipt["complete"]
+    assert receipt["index"]["status"] == "disabled"
+    assert "current_run_incomplete" in receipt["index"]["reason_codes"]
+    assert "jadx_index_key" not in current.meta and "jadx_query_sources" not in current.meta
+    if fault != "empty":
+        assert current.meta["jadx_endpoint_count"] >= 1
+    assert _load(ctx, key).coverage == "complete"
+    assert original == {p: p.read_bytes() for p in (tmp_path / "jadx-cache").rglob("*") if p.is_file()}
+
+
+def test_version_switch_builds_and_reuses_only_its_own_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    ctx = _ctx(tmp_path)
+    keys = {}
+    for version in ("1.5.6", "1.5.7", "1.5.6", "1.5.7"):
+        _patch(monkeypatch, version=version)
+        result = JadxAnalyzer().analyze(ctx)
+        assert result.meta["jadx_index_status"] == ("reused" if version in keys else "built")
+        key = result.meta["jadx_index_key"]
+        assert keys.setdefault(version, key) == key
+        assert _load(ctx, key).coverage == "complete"
+    assert len(set(keys.values())) == 2
+
+
 def test_meta_keys_registered() -> None:
     """新键必须注册进 meta_key_categories 契约，不是裸写 result.meta。"""
     cats = JadxAnalyzer.meta_key_categories

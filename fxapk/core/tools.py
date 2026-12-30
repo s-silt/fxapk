@@ -430,10 +430,27 @@ def has_frida_dexdump() -> bool:
 
 
 def has_mitmproxy() -> bool:
-    """mitmproxy/mitmdump 可用。frozen：看 mitmproxy 是否在包内；源码：PATH 有 mitmproxy/mitmdump。"""
+    """抓包明确指定 mitmdump 时，其他入口不能替代它。"""
     if frozen():
         return _has_module("mitmproxy")
+    selected = _configured_tool("mitmdump")
+    if selected is not None:
+        return bool(selected)
     return bool(frida_invocation("mitmproxy") or frida_invocation("mitmdump"))
+
+
+def mitm_reader_python() -> str | None:
+    """显式 venv 使用同目录解释器。None 沿用包内读取，空串表示选择无效。"""
+    if frozen():
+        return None
+    selected = _configured_tool("mitmdump")
+    if not selected:
+        return selected
+    scripts = Path(selected).parent
+    if not (scripts.parent / "pyvenv.cfg").is_file():
+        return None
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    return str(python) if python.is_file() and os.access(python, os.X_OK) else ""
 
 
 __all__ = [
@@ -445,6 +462,7 @@ __all__ = [
     "has_frida",
     "has_frida_dexdump",
     "has_mitmproxy",
+    "mitm_reader_python",
     "kill_adb_server",
     "safe_which",
 ]

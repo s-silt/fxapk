@@ -1892,6 +1892,7 @@ class JadxAnalyzer(BaseAnalyzer):
             index_gaps = (_PRODUCER_GAP_CODES | _OUTPUT_UNVERIFIED_CODES).intersection(
                 code for run in runs for code in run["reason_codes"]
             )
+            run_gaps = _java_run_gaps(status, runs, scan_receipt)
             if cache_root and index_gaps:
                 # An observed input or output gap invalidates reuse and publication for this run.
                 for reason in sorted(index_gaps):
@@ -1929,8 +1930,12 @@ class JadxAnalyzer(BaseAnalyzer):
                         else:
                             loaded = store.load_index(key)
                             if isinstance(loaded, LoadedIndex):
-                                index_receipt["status"] = "reused"
-                                index_receipt["coverage"] = loaded.coverage
+                                if not outcome.n_files or (run_gaps and loaded.coverage == "complete"):
+                                    index_receipt["status"] = "disabled"
+                                    _append_index_reason(index_receipt, "current_run_incomplete")
+                                else:
+                                    index_receipt["status"] = "reused"
+                                    index_receipt["coverage"] = loaded.coverage
                             elif isinstance(loaded, CacheUnavailable):
                                 # CacheUnavailable 绝不当 miss：不重建、不覆盖、不绕道。
                                 index_receipt["status"] = "unavailable"
@@ -1944,12 +1949,7 @@ class JadxAnalyzer(BaseAnalyzer):
                                         index_receipt, _INDEX_REASON_EMPTY_JADX_OUTPUT
                                     )
                                 else:
-                                    coverage = (
-                                        "partial"
-                                        if status in {"partial", "timeout"}
-                                        or bool(excluded_paths)
-                                        else "complete"
-                                    )
+                                    coverage = "partial" if run_gaps or excluded_paths else "complete"
                                     material = build_key_material(
                                         lineage, jadx_version, options_digest
                                     )
@@ -2043,10 +2043,10 @@ class JadxAnalyzer(BaseAnalyzer):
                     try:
                         source_receipt = capture_sources(
                             Path(cache_root), str(result.meta["jadx_index_key"]), Path(tmp),
-                            coverage="complete" if status == "ok" and not excluded_paths else "partial",
+                            coverage="partial" if run_gaps or excluded_paths else "complete",
                             sample_sha256=getattr(ctx, "sample_sha256", None),
                             coverage_reasons=sorted(
-                                (["jadx_run_degraded"] if status != "ok" else [])
+                                (["jadx_run_degraded"] if run_gaps else [])
                                 + (["dex_excluded"] if excluded_paths else [])
                             ),
                         )
@@ -2628,6 +2628,46 @@ def _run_receipt(run: _JadxRun) -> dict:
     return summary
 
 
+def _java_run_gaps(status: str, runs: list[dict], scan: dict | None) -> set[str]:
+    reasons: set[str] = set()
+    if status == "timeout":
+        reasons.add("producer_timeout")
+    elif status == "failed":
+        reasons.add("producer_failed")
+    elif status == "partial":
+        reasons.add("producer_partial")
+    if not runs:
+        reasons.add("no_runs")
+    for run in runs:
+        if run.get("degraded_rerun"):
+            reasons.add("degraded_rerun")
+        if not run.get("ownership_complete"):
+            reasons.add("ownership_incomplete")
+        if not run.get("termination_complete"):
+            reasons.add("termination_unverified")
+        if run.get("forced_tree_kill"):
+            reasons.add("descendants_after_root_exit")
+        run_reasons = run.get("reason_codes") or ()
+        reasons.update(_PRODUCER_GAP_CODES.intersection(run_reasons))
+        reasons.update(_OUTPUT_UNVERIFIED_CODES.intersection(run_reasons))
+        if "tree_state_unverified" in run_reasons:
+            reasons.add("tree_state_unverified")
+    if scan is None:
+        reasons.add("scan_missing")
+    else:
+        if scan.get("scan_limit_hit"):
+            reasons.add("scan_limit_hit")
+        if int(scan.get("read_failed") or 0) > 0:
+            reasons.add("read_failed")
+        if int(scan.get("truncated_files") or 0) > 0:
+            reasons.add("source_file_truncated")
+        if int(scan.get("scan_exceptions") or 0) > 0:
+            reasons.add("scan_exception")
+        if scan.get("discovery_failed"):
+            reasons.add("discovery_failed")
+    return reasons
+
+
 def _build_jadx_receipt(
     *, status: str, runs: list[dict], scan: dict | None, cleanup: dict,
     analyzer_error: bool, index: dict | None = None,
@@ -2643,50 +2683,9 @@ def _build_jadx_receipt(
     不含 field_path、异常字符串或文件系统路径。索引是旁路——其 disabled/failed/unavailable
     不进顶层 reason_codes、不挡 Java 面 ``complete``。
     """
-    reasons: set[str] = set()
+    reasons = _java_run_gaps(status, runs, scan)
     if analyzer_error:
         reasons.add("analyzer_exception")
-    if status == "timeout":
-        reasons.add("producer_timeout")
-    elif status == "failed":
-        reasons.add("producer_failed")
-    elif status == "partial":
-        reasons.add("producer_partial")
-    if not runs:
-        # 没有任何执行记录却声称 ok 是自相矛盾：builder 独立兜住，不指望调用方形态正确。
-        reasons.add("no_runs")
-    for run in runs:
-        if run.get("degraded_rerun"):
-            reasons.add("degraded_rerun")
-        if not run.get("ownership_complete"):
-            reasons.add("ownership_incomplete")
-        if not run.get("termination_complete"):
-            reasons.add("termination_unverified")
-        if run.get("forced_tree_kill"):
-            reasons.add("descendants_after_root_exit")
-        run_reasons = run.get("reason_codes") or ()
-        reasons.update(_PRODUCER_GAP_CODES.intersection(run_reasons))
-        # Clean-exit runs with unread output stay visible even if a caller passed status=ok.
-        reasons.update(_OUTPUT_UNVERIFIED_CODES.intersection(run_reasons))
-        if "tree_state_unverified" in run_reasons:
-            # 根退出后的即时树状态查询失败过：最终 quiesce 即便成功，中间窗口无从复核，
-            # 按覆盖不完整计（fail closed）。
-            reasons.add("tree_state_unverified")
-    if scan is None:
-        reasons.add("scan_missing")
-    else:
-        if scan.get("scan_limit_hit"):
-            reasons.add("scan_limit_hit")
-        if int(scan.get("read_failed") or 0) > 0:
-            reasons.add("read_failed")
-        if int(scan.get("truncated_files") or 0) > 0:
-            reasons.add("source_file_truncated")
-        if int(scan.get("scan_exceptions") or 0) > 0:
-            # 单文件扫描内部异常被吞掉继续（不炸整跑），但该文件的端点/密钥可能漏掉，
-            # 穷尽性主张无资格。
-            reasons.add("scan_exception")
-        if scan.get("discovery_failed"):
-            reasons.add("discovery_failed")
     if not cleanup.get("complete"):
         reasons.add("cleanup_incomplete")
     complete = status == "ok" and not reasons

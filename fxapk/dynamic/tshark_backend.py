@@ -87,6 +87,7 @@ class HttpRequest:
     user_agent: str = ""
     dst_ip: str = ""
     dst_port: str = ""
+    observed_at: float | None = None
 
 
 def has_tshark() -> bool:
@@ -108,14 +109,23 @@ def run_tshark_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | N
     只读回 _MAX_OUTPUT 字节（内存有界，绝不 OOM）；UTF-8 解码（tshark 全平台输出 UTF-8，errors=replace 永不抛）；
     达上限即丢拦腰截断的末行（防半截假域名）。旧版 tshark 不认 ``tls``/``quic`` 时逐级回退 ``ssl`` 过滤器。
     """
+    text, _, _ = _query_http(pcap_path, timeout, _HTTP_FIELDS)
+    return text
+
+
+def _query_http(
+    pcap_path: str, timeout: float, fields: tuple[str, ...],
+) -> tuple[str | None, list[int], list[str]]:
     bin_ = tools.executable_path("tshark")
     if not bin_:
-        return None
+        return None, [], ["tool_unavailable"]
+    codes: list[int] = []
+    gaps: list[str] = []
     raw = b""
     last_rc = 0
     for idx, display_filter in enumerate(_HTTP_FILTERS):
-        cmd = [bin_, "-r", str(pcap_path), "-Y", display_filter, "-T", "fields", "-E", "occurrence=f"]
-        for f in _HTTP_FIELDS:
+        cmd = [bin_, "-n", "-r", str(pcap_path), "-Y", display_filter, "-T", "fields", "-E", "occurrence=f"]
+        for f in fields:
             cmd += ["-e", f]
         try:
             with tempfile.TemporaryFile() as tmp:
@@ -128,11 +138,12 @@ def run_tshark_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | N
                     creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0),
                 )
                 last_rc = proc.returncode
+                codes.append(last_rc)
                 tmp.seek(0)
-                raw = tmp.read(_MAX_OUTPUT)  # 读侧封顶 → 内存有界
-        except (subprocess.TimeoutExpired, OSError, ValueError):
+                raw = tmp.read(_MAX_OUTPUT + 1)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
             logger.warning("[tshark] 运行超时/失败（降级为空）", exc_info=True)
-            return None
+            return None, codes, ["timeout" if isinstance(exc, subprocess.TimeoutExpired) else "process_error"]
         if last_rc == 0 or raw:
             break
         if idx + 1 < len(_HTTP_FILTERS):
@@ -142,10 +153,55 @@ def run_tshark_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | N
             )
     if last_rc != 0:
         logger.warning("[tshark] 非零退出码 %s（降级继续；可能坏 pcap / 不支持的格式）", last_rc)
+        gaps.append("nonzero_exit")
+        if not raw:
+            return None, codes, gaps
+    if len(raw) > _MAX_OUTPUT:
+        gaps.append("output_limit")
+        raw = raw[:raw.rfind(b"\n", 0, _MAX_OUTPUT) + 1]
     text = raw.decode("utf-8", "replace")
-    if len(raw) >= _MAX_OUTPUT:  # 达上限 = 可能被截断 → 丢拦腰末行（rfind 无 \n 得空串，安全降级）
-        text = text[: text.rfind("\n") + 1]
-    return text
+    return text, codes, gaps
+
+
+def inspect_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> tuple[list[HttpRequest], dict[str, Any]]:
+    fields = (*_HTTP_FIELDS, "frame.time_epoch")
+    text, codes, gaps = _query_http(pcap_path, timeout, fields)
+    rows: list[HttpRequest] = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        if len(rows) >= _MAX_REQUESTS:
+            gaps.append("request_limit")
+            break
+        cols = line.split("\t")
+        if not cols[0].strip():
+            gaps.append("missing_host")
+            continue
+        if len(cols) != len(fields):
+            gaps.append("field_count")
+            rows.extend(parse_http_fields("\t".join(cols[:2])))
+            continue
+        row = parse_http_fields("\t".join(cols[:-1]))[0]
+        if not row.method or not row.uri:
+            gaps.append("missing_request_field")
+        try:
+            stamp = float(cols[-1])
+        except ValueError:
+            stamp = math.nan
+        if math.isfinite(stamp) and stamp >= 0:
+            row.observed_at = stamp
+        else:
+            gaps.append("invalid_time")
+        rows.append(row)
+    if len({v for row in rows if (v := _normalize_host(row.host)[0])}) > _MAX_ENDPOINTS:
+        gaps.append("endpoint_limit")
+    if text is None:
+        status = "unavailable" if "tool_unavailable" in gaps else "failed"
+    else:
+        status = "partial" if gaps else ("ok" if rows else "empty")
+    return rows, {
+        "status": status, "exit_codes": codes, "gaps": sorted(set(gaps)), "requests": len(rows),
+    }
 
 
 def parse_http_fields(text: str) -> list[HttpRequest]:
@@ -594,7 +650,10 @@ def to_endpoints(
             Endpoint(
                 value=value,
                 kind=kinds[value],
-                evidences=[Evidence(source=source, location=location, snippet=snippet[:200], observed_at=observed_at)],
+                evidences=[Evidence(
+                    source=source, location=location, snippet=snippet[:200],
+                    observed_at=observed_at if observed_at is not None else rep.observed_at,
+                )],
                 is_cleartext=is_cleartext,
             )
         )

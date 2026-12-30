@@ -9,13 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from fxapk.core import tools
 from fxapk.dynamic import (
+    STATUS_DEGRADED,
+    STATUS_DONE,
+    DynamicResult,
     provision,
 )
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import fxapk.dynamic.capture as _facade_module
+    from fxapk.core.models import Endpoint
 
 logger = logging.getLogger("fxapk.dynamic.capture")
 
@@ -31,6 +35,48 @@ else:
     def _facade():
         """门面 ``fxapk.dynamic.capture``：运行期取属性，对门面打的桩照样生效。"""
         return importlib.import_module("fxapk.dynamic.capture")
+
+
+def _read_mitm_session(
+    flows_file: Path, *, channel_ok: bool,
+) -> tuple[list[Endpoint], list[dict[str, Any]], dict[str, Any] | None]:
+    if not channel_ok:
+        return [], [], None
+    facade = _facade()
+    reader = tools.mitm_reader_python()
+    if reader is None:
+        return facade._parse_flows(flows_file), facade._parse_messages(flows_file), None
+
+    from ._mitm_reader import read_session
+
+    collector: dict[str, Endpoint] = {}
+    messages: list[dict[str, Any]] = []
+    noise = facade._load_noise_patterns()
+
+    def consume(flow: object) -> None:
+        if facade._is_noise_host(facade._flow_host(flow), noise):
+            return
+        facade._collect_flow_endpoints(flow, str(flows_file), collector)
+        msg = facade._message_from_flow(flow) or facade._config_message_from_flow(flow)
+        if msg is not None:
+            messages.append(msg)
+
+    receipt = read_session(reader, flows_file, consume)
+    return list(collector.values()), messages, receipt
+
+
+def _attach_mitm_reader_signals(
+    signals: dict[str, Any], receipt: dict[str, Any] | None, result: DynamicResult, playbook: list[str],
+) -> None:
+    if receipt is None:
+        return
+    signals["mitm_reader"] = receipt
+    if receipt["reason_codes"]:
+        signals["degraded"] = True
+        reason = f"独立 mitmproxy 读取不完整（{','.join(receipt['reason_codes'])}）"
+        playbook.append(reason)
+        if result["status"] == STATUS_DONE:
+            result.update(status=STATUS_DEGRADED, reason=reason)
 
 
 def _start_mitmdump(flows_file: Path) -> subprocess.Popen[bytes]:

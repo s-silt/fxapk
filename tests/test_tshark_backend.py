@@ -3,8 +3,77 @@
 from __future__ import annotations
 
 import types
+from pathlib import Path
+
+import pytest
 
 from fxapk.dynamic import tshark_backend
+
+
+_TIMED = b"demo.example.org\tGET\t/ok\t\t192.0.2.12\t80\t1700000000.25\n"
+
+
+@pytest.mark.parametrize(("rc", "data", "status", "gap", "count"), [
+    (0, b"", "empty", None, 0),
+    (0, _TIMED, "ok", None, 1),
+    (2, b"", "failed", "nonzero_exit", 0),
+    (2, _TIMED, "partial", "nonzero_exit", 1),
+    (0, b"\tGET\t/no-host\t\t192.0.2.12\t80\t1700000001\n", "partial", "missing_host", 0),
+    (0, b"demo.example.org\tGET\n", "partial", "field_count", 1),
+    (0, _TIMED.replace(b"1700000000.25", b"nan"), "partial", "invalid_time", 1),
+])
+def test_http_inspection_preserves_evidence_and_reports_gaps(
+    monkeypatch: pytest.MonkeyPatch, rc: int, data: bytes, status: str, gap: str | None, count: int,
+) -> None:
+    monkeypatch.setattr(tshark_backend.tools, "executable_path", lambda _: "tshark")
+
+    def run(cmd, **kwargs):
+        assert "-n" in cmd and "frame.time_epoch" in cmd
+        kwargs["stdout"].write(data)
+        return types.SimpleNamespace(returncode=rc)
+
+    monkeypatch.setattr(tshark_backend.subprocess, "run", run)
+    rows, receipt = tshark_backend.inspect_http("synthetic.pcap")
+    assert len(rows) == receipt["requests"] == count
+    assert receipt["status"] == status
+    assert receipt["exit_codes"][-1] == rc
+    assert (gap in receipt["gaps"]) if gap else not receipt["gaps"]
+    if rows:
+        evidence = tshark_backend.to_endpoints(rows)[0].evidences[0]
+        assert evidence.source == "runtime-tshark"
+        assert evidence.observed_at == (1700000000.25 if data == _TIMED else None)
+
+
+def test_http_receipts_separate_inputs_and_keep_prior_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from fxapk.dynamic import capture
+
+    floor, second = tmp_path / "floor.pcap", tmp_path / "other.pcapng"
+    floor.touch()
+    second.touch()
+    monkeypatch.setattr(tshark_backend.tools, "executable_path", lambda _: "tshark")
+    monkeypatch.setattr(tshark_backend, "_MAX_OUTPUT", len(_TIMED) + 8)
+
+    def run(cmd, **kwargs):
+        if str(second) in cmd:
+            raise tshark_backend.subprocess.TimeoutExpired(cmd, 1)
+        kwargs["stdout"].write(_TIMED * 2)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tshark_backend.subprocess, "run", run)
+    endpoints = []
+    reports = capture._run_tshark_backends(
+        floor_pcap=floor, ecapture_pcapng=second, endpoints=endpoints, mitm_endpoints=[],
+        out_path=tmp_path, raw_floor_summary=None, ec_summary=None, credential_events=[], artifacts=[],
+        playbook=[],
+    )
+    assert [e.value for e in endpoints] == ["demo.example.org"]
+    assert [(r["input"], r["status"]) for r in reports] == [("floor", "partial"), ("ecapture", "failed")]
+    assert reports[0]["gaps"] == ["output_limit"] and reports[1]["gaps"] == ["timeout"]
+    monkeypatch.setattr(tshark_backend.tools, "executable_path", lambda _: "")
+    assert tshark_backend.inspect_http(str(floor))[1]["status"] == "unavailable"
+    assert tshark_backend.extract_http(str(floor)) == []
 
 # tshark -T fields 的 TSV（列序：host method uri user_agent ip.dst tcp.dstport；TAB 分隔）。
 _TSV = "\n".join([

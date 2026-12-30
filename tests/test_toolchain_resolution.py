@@ -205,3 +205,32 @@ def test_oversized_config_fails_closed(monkeypatch, tmp_path):
     config.write_text(config.read_text(encoding="utf-8").ljust(65537), encoding="utf-8")
     monkeypatch.setattr(tools.shutil, "which", lambda _: "/stale/tool")
     assert tools.executable_path("tshark") == ""
+
+
+def test_invalid_explicit_mitmdump_blocks_system_proxy(monkeypatch, tmp_path):
+    missing = str(tmp_path / "missing")
+    configure(monkeypatch, tmp_path, {"schema": 1, "tools": {"mitmdump": missing}})
+    monkeypatch.setattr(tools.shutil, "which", lambda path: None if path == missing else "/system/mitmproxy")
+    assert not tools.has_mitmproxy()
+    assert not tools.frida_invocation("mitmdump")
+    assert tools.mitm_reader_python() == ""
+
+
+def test_mitm_reader_uses_only_selected_environment(monkeypatch, tmp_path):
+    scripts = tmp_path / ("Scripts" if os.name == "nt" else "bin")
+    scripts.mkdir()
+    exe = ".exe" if os.name == "nt" else ""
+    entries = {name: str(scripts / (name + exe)) for name in ("mitmdump", "mitmproxy", "mitmweb")}
+    configure(monkeypatch, tmp_path, {"schema": 1, "tools": entries})
+    monkeypatch.setattr(tools.shutil, "which", lambda path: path if path in entries.values() else "/system/tool")
+    for name, path in entries.items():
+        assert tools.frida_invocation(name) == [path]
+    assert tools.mitm_reader_python() is None
+    (tmp_path / "pyvenv.cfg").touch()
+    assert tools.mitm_reader_python() == ""
+    python = scripts / ("python" + exe)
+    python.touch()
+    python.chmod(0o755)
+    assert tools.mitm_reader_python() == str(python)
+    monkeypatch.setattr(tools, "frozen", lambda: True)
+    assert tools.mitm_reader_python() is None

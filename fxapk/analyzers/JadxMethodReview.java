@@ -29,6 +29,7 @@ import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
+import jadx.api.utils.CodeUtils;
 
 class JadxMethodReview {
     // Syntax only. Never compile, resolve, process annotations or load sample classes.
@@ -88,6 +89,21 @@ class JadxMethodReview {
         return s.toString();
     }
 
+    private static String methodText(JavaClass owner, JavaMethod method) {
+        String text = method.getCodeStr();
+        if (text == null || text.isBlank()) return text;
+        var info = owner.getCodeInfo();
+        String code = info.getCodeStr();
+        int end = CodeUtils.getMethodEnd(method.getMethodNode(), info);
+        int start = end - text.length();
+        int cls = owner.getDefPos();
+        int def = method.getDefPos();
+        if (start < 0 || start > cls || cls >= def || def >= end || !code.startsWith(text, start)) return text;
+        int header = code.indexOf('\n', cls);
+        if (header <= cls || header >= def || !code.substring(cls, header).stripTrailing().endsWith("{")) return text;
+        return code.substring(header + 1, end);
+    }
+
     public static void main(String[] args) throws Exception {
         boolean derived = "DERIVED".equals(args[0]);
         DecompilationMode mode = derived ? DecompilationMode.RESTRUCTURE : DecompilationMode.valueOf(args[0]);
@@ -137,7 +153,7 @@ class JadxMethodReview {
                 }
                 if (selected.size() != 1 || selected.get(0).getMethodNode().isNoCode()) continue;
                 JavaMethod m = selected.get(0);
-                String text = m.getCodeStr();
+                String text = methodText(c, m);
                 if (text == null || text.isBlank()) continue;
                 byte[] body = text.getBytes(StandardCharsets.UTF_8);
                 if (body.length > 131072 || total + body.length > 2097152) continue;

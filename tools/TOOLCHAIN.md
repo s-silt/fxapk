@@ -30,16 +30,23 @@
 .venv\Scripts\fxapk.exe doctor --no-fix --serial <your-test-device>
 ```
 
-mitmproxy 12.2.3 应安装在独立的 Python 3.12+ 环境，并在下面的配置中显式映射
-`mitmdump`、`mitmproxy` 与 `mitmweb`。在 Python 3.12 上，其 typing-extensions 上限与较新的
-Pydantic 冲突；不要降级项目的其他依赖来强行共用环境。两个环境都应执行 `pip check`。
+将 [mitmproxy 12.3.2](https://pypi.org/project/mitmproxy/12.3.2/) 装在独立的 Python 3.12+ 环境，
+显式映射同一环境的 `mitmdump`、`mitmproxy` 与 `mitmweb`。核心取证锁和代理使用不同的
+cryptography 版本。保留核心依赖，在两个环境分别执行 `python -m pip check`。
 核心静态分析仍支持项目元数据声明的 Python 版本。
+
+源码模式下，显式指定虚拟环境的 `mitmdump` 时，fxapk 用同目录的 Python 只读解析已保存的会话。
+请只选择可信的工具环境。解释器缺失时查看 `capture_signals.mitm_reader`，错误配置不会借用
+PATH 的同名程序。读取限时 60 秒，输出上限 64 MiB，每个原始请求体、响应体各传输前 1 MiB，
+原有正文解码和报告限制继续生效。超限或解析中断会记录缺口并保留已读出的完整流记录。
+未指定虚拟环境时，仍使用原有的进程内读取方式。离线复核可用
+`mitmdump -n -r synthetic.mitm -w exported.mitm`，无需开启监听。
 
 离线复核使用同一解释器安装 `python -m pip install "fxapk[review]"`（源码树用 `-e ".[review]"），提供 pyelftools、Capstone 5、cryptography 与 Unicorn 2。该 extra 不安装 fxfetch、JADX、adb 或 Frida。`intake-fetch --fxfetch <绝对路径>` 接兼容的独立 CLI，可用 `--fxapk` 固定分析入口；DEX/JADX 验证沿用下面的 JADX 映射。`recover-runtime` 的 `proc_mem` 后端需要 adb/root，`frida` 后端还需匹配的 Frida；不会自行部署或启动它们。依赖缺失须看逐任务回执，`selfcheck` 不是所有离线复核任务的验收。详见 [恢复链](../RECOVERY-PIPELINE.md)。 macOS 的强制内存限额阶段明确不支持；Linux 的 JVM 必须能在地址空间限额内启动，否则保留 JADX 缺口。默认分析入口绑定当前解释器，离线子进程禁用 adb 探测；恢复前准备已有 adb server。
 
 ```powershell
 py -3.12 -m venv .venv/toolchain/mitmproxy-env
-.venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip install mitmproxy==12.2.3
+.venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip install mitmproxy==12.3.2
 .venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip check
 ```
 
@@ -78,15 +85,20 @@ Frida 和 mitmproxy 控制台脚本优先从当前解释器的 scripts 目录解
 内部的选择逻辑；仅需执行裸 `jadx` 等命令时才需要点入脚本。该脚本要求所有列出的工具可用，
 不支持 fxapk 内部的 JADX addon 回退。
 
-整合环境记录的原生工具版本为 JADX 1.5.6、Apktool 3.0.3、Android Platform-Tools 37.0.1
-与 Wireshark/TShark 4.6.8（稳定分支，非 4.7 开发分支）。这是当时的版本目标，不是最新版本
-推荐，也不证明真机兼容或本机实际安装状态。请从各工具官方来源下载，核对官方校验和，
-在本地记录精确路径与哈希。Apktool 是辅助人工工具；fxapk 当前重打包使用 ZIP 替换和 SDK 签名工具。
+离线验证基线为 Wireshark/TShark 4.6.11（见 Wireshark 官方发行说明）
+与 [JADX 1.5.7](https://github.com/skylot/jadx/releases)。下载官方发行包，
+核对签名或发布哈希，单独记录路径和 SHA-256。Apktool 3.0.3 和 Android Platform-Tools 37.0.1
+沿用原目标。Apktool 供人工使用，当前重打包使用 ZIP 替换和 SDK 签名工具。
 
-上游 JADX v1.5.7（发布于 2026-11-18，https://github.com/skylot/jadx/releases）
-是更新随附 Java 的安全版本；独立安装的系统 Java 仍需单独维护。fxapk 记录的基线仍为
-JADX 1.5.6。两版已用合成 APK 做过小范围对照，不代表已完成升级验收。若 JADX 报告
-无法从 APK 读取某个 DEX 条目，即使退出码为 0，fxapk 也会保留已提取的发现、将 Java 覆盖标为部分，并且不为本轮发布或复用索引。旧索引不改写，不能替代本轮核验。
+TShark 与 4.6.8、4.6.9 用合成抓包对照，5.x 未纳入。明文 HTTP 解析按输入分别记录
+`capture_signals.tshark_http`，列出退出码、请求数和缺口。时间取自 `frame.time_epoch`。
+缺字段或非零退出时仍保留可信部分，不把空抓包、工具缺失和失败混作一种结果。
+
+JADX 对照使用 1.5.6 和 1.5.7 CLI。独立 Java 运行时和编译器都使用 [Temurin 21](https://github.com/adoptium/temurin21-binaries/releases)，
+分别核对 `java -version` 和 `javac -version`。将 `JAVA_HOME` 指向完整 JDK，以便运行
+`JadxMethodReview.java`。只升级 CLI 不会更新系统 Java。不同 CLI 版本使用不同索引键。
+即使退出码为 0，只要日志报告 DEX 条目不可读，仍保留发现、标为部分覆盖并停用本轮索引。
+超时、非零退出、源码截断等不完整结果不能复用或覆盖完整索引。离线合成样本不证明真机兼容。
 
 设备端 frida-server 应与主机 Frida 版本匹配，并在获授权的测试设备上确认 root、枚举、
 native attach 和 Java bridge。安装工具不应顺带升级另一台设备或替换其系统 tcpdump；

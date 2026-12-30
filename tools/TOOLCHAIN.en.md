@@ -8,18 +8,27 @@ Run fxapk and install its Python tools with the same interpreter:
 .venv\Scripts\fxapk.exe doctor --no-fix --serial <your-test-device>
 ```
 
-Install mitmproxy 12.2.3 in a separate Python 3.12+ environment and explicitly map
-its `mitmdump`, `mitmproxy` and `mitmweb` console scripts in the configuration below.
-On Python 3.12, mitmproxy's typing-extensions upper bound conflicts with recent
-Pydantic versions. Do not downgrade unrelated project packages to force them into
-one environment. Run `pip check` in both environments. Core static analysis still
-supports the Python versions declared by the project.
+Install [mitmproxy 12.3.2](https://pypi.org/project/mitmproxy/12.3.2/) in a separate
+Python 3.12+ environment and explicitly map its `mitmdump`, `mitmproxy` and `mitmweb`
+scripts. The forensic lock and the proxy use different cryptography versions. Keep
+the core dependencies intact and run `python -m pip check` in both environments.
+Core static analysis retains the project's declared Python support.
+
+In source mode, selecting a virtual environment's `mitmdump` also selects its adjacent
+Python interpreter for reading saved sessions. Use only trusted tool environments.
+Check `capture_signals.mitm_reader` for a missing interpreter. An invalid selection
+blocks PATH fallback. The reader allows 60 seconds and 64 MiB of output. It transfers
+up to 1 MiB per raw request or response body. Existing decoding and report limits
+still apply. On truncation or read failure, the receipt records gaps and preserves
+complete records. Without a selected virtual environment the in-process reader
+remains available. Use `mitmdump -n -r synthetic.mitm -w exported.mitm` to check an
+offline export without a listener.
 
 Install review dependencies with the same interpreter using `python -m pip install "fxapk[review]"` (or `-e ".[review]"` in the source tree): pyelftools, Capstone 5, cryptography and Unicorn 2. This extra excludes fxfetch, JADX, adb and Frida. `intake-fetch --fxfetch <absolute-path>` selects a compatible independent CLI; `--fxapk` pins the analyzer. DEX/JADX validation uses the JADX mapping below. `recover-runtime` requires adb/root for `proc_mem` and compatible Frida for `frida`; it never deploys or starts those tools. Check per-task dependency receipts; `selfcheck` does not certify all offline-review tasks. See [the recovery pipeline](../RECOVERY-PIPELINE.md). Memory-bounded stages are unsupported on macOS. Linux JVM startup must fit the address-space budget or remains a JADX gap. Defaults bind the analyzer to the current interpreter, offline children disable adb probes, and recovery requires an existing adb server.
 
 ```powershell
 py -3.12 -m venv .venv/toolchain/mitmproxy-env
-.venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip install mitmproxy==12.2.3
+.venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip install mitmproxy==12.3.2
 .venv/toolchain/mitmproxy-env/Scripts/python.exe -m pip check
 ```
 
@@ -66,21 +75,25 @@ inside fxapk; dot-sourcing is only needed for bare commands such as `jadx`.
 Unlike fxapk's own resolution, the session script requires every listed tool to be
 ready and does not support the JADX addon fallback.
 
-The native version targets recorded for the integration environment are JADX 1.5.6, Apktool 3.0.3, Android
-Platform-Tools 37.0.1 and Wireshark/TShark 4.6.8 (stable, not the 4.7 development
-branch); this does not certify real-device compatibility or your installed versions. Download from the respective official publishers, verify their published
-checksums, and record exact paths and hashes locally. Apktool is an auxiliary
-manual tool; fxapk's current repackager uses ZIP replacement plus SDK signing tools.
+The offline baselines are Wireshark/TShark 4.6.11 (see the official Wireshark release notes)
+and [JADX 1.5.7](https://github.com/skylot/jadx/releases). Verify publisher
+signatures or checksums and record paths and SHA-256 hashes locally. The existing
+targets for Apktool 3.0.3 and Android Platform-Tools 37.0.1 remain unchanged.
+Apktool is a manual aid. Repackaging uses ZIP replacement and SDK signing tools.
 
-Upstream JADX v1.5.7 (published 2026-11-18,
-https://github.com/skylot/jadx/releases) is a security release
-updating bundled Java; separately installed system Java still requires separate
-maintenance. fxapk's recorded baseline remains JADX 1.5.6. A small synthetic
-comparison is not upgrade acceptance. When JADX reports it could not read a
-DEX entry from the APK, fxapk retains extracted findings and marks Java
-coverage partial even if JADX exits with code 0. That run neither publishes
-nor reuses an index. Existing indexes are not rewritten and do not verify
-the current run.
+Synthetic captures were compared against TShark 4.6.8 and 4.6.9. Version 5.x is
+outside this comparison. Each cleartext HTTP input gets a `capture_signals.tshark_http`
+entry with exit codes, request counts and gaps. Times come from `frame.time_epoch`.
+Missing fields or nonzero exits retain usable results. Empty input, missing tools
+and failures are distinguishable.
+
+The 1.5.6 and 1.5.7 CLI comparison used [Temurin 21](https://github.com/adoptium/temurin21-binaries/releases) for both the external
+Java runtime and the compiler. Verify `java -version` and `javac -version` separately.
+Set `JAVA_HOME` to the full JDK to run `JadxMethodReview.java`. CLI updates leave
+system Java unchanged. Different CLI versions use distinct index keys. An unreadable
+DEX entry keeps extracted findings with partial coverage and disables indexing for
+that run, even with exit code 0. Timeouts, nonzero exits and truncated sources cannot
+reuse or replace a complete index. Synthetic fixtures do not establish device compatibility.
 
 Match the device's frida-server to the host Frida version, confirm root, and test
 enumeration, native attach and Java bridge operation on an authorized test device.
