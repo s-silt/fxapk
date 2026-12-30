@@ -19,6 +19,7 @@ from fxapk.core import reanalysis as rp
 from fxapk.core import reanalysis_contract as rxc
 from fxapk.core import reanalysis_ledger as rl
 from fxapk.commands.evaluate_cli import evaluate as _evaluate_command
+from fxapk.commands.clue_cli import clue_export, clue_pair, clue_seal
 from fxapk.commands.labels_cli import labels_app
 from fxapk.commands.sideload_cli import (
     seal_signer_baseline as _seal_signer_baseline_command,
@@ -49,6 +50,9 @@ recognize_app.add_typer(split_app, name="split")
 
 # evaluate 单命令（P5-E）：四任务评测 + 显式阈值晋级门（exit 4=门未过）。
 recognize_app.command("evaluate")(_evaluate_command)
+recognize_app.command("clue-export")(clue_export)
+recognize_app.command("clue-seal")(clue_seal)
+recognize_app.command("clue-pair")(clue_pair)
 
 # sideload 单命令（M4）：H5 落地页报告 × APK 报告离线双平面侧载联动评估。
 recognize_app.command("sideload")(_sideload_command)

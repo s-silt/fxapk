@@ -678,6 +678,13 @@ class ClueCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class CluePrediction(ClueCandidate):
+    subject_ref: str | None = None
+    recipient_ref: str | None = None
+    advice: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ClueEvaluation:
     provenance: EvaluationProvenance
     validity_precision: float | None

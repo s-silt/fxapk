@@ -143,6 +143,40 @@ python tools/release_baseline_diff.py --base HEAD --sample fixture.apk --report-
 
 `--recheck` 只重读原分析目录，重复提供相同的样本、基准和有序报告对，另选空输出目录。复核绑定样本、版本与源码、规则、两侧报告及运行摘要。输入或执行树不符时重新分析。保留原始分析回执，复核结果不能替代一次新的双树执行。
 
+## 线索评测协议
+
+先按独立材料列目标，包含两个版本都未报出的目标。人工审阅者不看预测或版本。分歧用原有 supersedes 和 reason_codes 追踪。未裁定的有效性、归属用 unknown，不知道的主体、受文方和建议用 null。真实输入、摘要、逐条结果与审阅理由均留在受控环境。对外只提供不透明编号和汇总计数。
+
+沿用 `clue_judgment` 的 JSONL 公共字段。v2 行的 `schema_version` 为 `2.0`，增加必填键 `sample_sha256`、`subject_ref`、`recipient_ref`、`advice`。以独立清单中的原值调用 `fxapk.core.clue_metrics.clue_ref(sample_sha256, category, value)`。主体、受文方用 `actor_ref(category, role, name)`，角色采用报告中的 subject_role、recipient_role，缺省分别为 subject、recipient。相同文本跨类别或角色不能互认。v1 行可回放，未绑定的标签不用于推算独立目标总量。
+
+外部验收要求确认的人工作答、独立复核依据、queue-external 来源和 gold_external 或 adversarial 层。可选 `--evidence` 为 JSON 对象，键为标签的 evidence_ref。每项记录 `path`、`sha256`、`sample_sha256`、`clue_ref`，路径相对于清单所在目录，必须在该目录内。未回查成功会单列缺口。人审质量及证据内容由独立评审负责，软件核对身份和文件摘要。
+
+```bash
+fxapk recognize split build --corpus corpus --time-table time.json --config config.json --labels labels.jsonl --out split.json
+fxapk recognize clue-seal --corpus corpus --time-table time.json --config config.json --labels labels.jsonl --manifest split.json --protocol protocol.json --evidence evidence.json --out seal.json
+fxapk recognize clue-pair --seal seal.json --seal-sha256 "$PIN" --labels labels.jsonl --manifest split.json --evidence evidence.json --runs runs.json --out paired.json
+```
+
+在查看输出前独立保管首次封存打印的 SHA-256，作为上述 PIN。封存从原始语料重新构建切分。同案、确认家族、确认正关联和派生关系合并为独立单元。训练与校准样本不参加测试。示例协议如下，版本与修订标识应换成实际值。
+
+```json
+{
+  "population": "synthetic",
+  "top_n": 10,
+  "stopping_rule": "one paired run",
+  "versions": {
+    "base": {"revision": "1111111111111111111111111111111111111111", "tool_version": "1", "ruleset_digest": "abcd"},
+    "candidate": {"revision": "2222222222222222222222222222222222222222", "tool_version": "2", "ruleset_digest": "abcd"}
+  }
+}
+```
+
+分别封存 synthetic、internal 和 external。仅外部集有资格报告真实效果。可在协议内预先设 `criteria` 对象，含 `primary`（strict_joint、target_recall 或 ownership_hit）、`min_units`、`min_coverage`、`max_recall_loss`。未约定时只给观察结果。停止条件由评测负责人执行，签收前核对封存时间和运行记录。
+
+先让两侧使用同一版本复跑，再按预定版本配对。运行清单以 `{"entries":[]}` 为外层。每个测试样本必须有 base 和 candidate 两侧的 offline 与 supplemented 共四项，每项有 `sample_sha256`、`side`、`mode`、`revision`、`status`。complete、partial 另填 `report`（相对清单目录的路径）及原件 `sha256`。failed 不增加命中，missing 单列缺材料。运行清单声明提交与证据面，评测程序核对声明、报告版本、规则和原件摘要。保留产生报告的运行记录，不能用版本号推证构建来源。若有 D04 回执，增加 `--review baseline-diff.json --review-sha256 "$REVIEW_PIN"`，按双侧版本、样本与原报告摘要关联决定。
+
+各样本分别报告 Top-5、协议指定的前 N 条及完整列表。有效性分类只用已裁定标签，严格联合命中分母为入选有标签条数，分子要求真值和预测均有效且匹配已知归属。目标召回分母含独立清单内所有已确认有效目标。失败计未检出，缺材料从配对差值两侧同时排除，另列成功子集和覆盖率。分层及总体按合并分子、分母计率。按独立单元同步有放回抽样 2,000 次，固定种子 0，给出差值的 95% 百分位区间。少于两个单元或不足 95% 有效抽样时不给区间。观察性结果不自动改变排序或建议。
+
 ## JADX 报告固定回归
 
 走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。

@@ -32,7 +32,7 @@ evaluate_app = typer.Typer(
 )
 
 
-_TASKS = {"family", "pair", "group", "clue"}
+_TASKS = {"family", "pair", "group", "clue", "clue-v2"}
 
 _PARAM_KEYS: dict[str, set[str]] = {
     "family": {"level", "layers", "known_unknown_samples"},
@@ -44,6 +44,7 @@ _PARAM_KEYS: dict[str, set[str]] = {
         "repack_subtypes",
     },
     "clue": {"top_n", "layers"},
+    "clue-v2": {"top_n", "layers"},
 }
 
 _PREDICTION_KEYS = {
@@ -157,7 +158,7 @@ def _load_labels(path: Path) -> tuple[Any, str]:
         _exit_error("labels_unreadable")
 
     try:
-        labels = rlabels.load_recognition_labels(path)
+        labels = rlabels.parse_recognition_labels(encoded.decode("utf-8"))
     except rlabels.RecognitionLabelValidationError as exc:
         typer.echo(f"error: {exc.code} at line {exc.line}", err=True)
         raise typer.Exit(code=2) from None
@@ -429,12 +430,14 @@ def _apply_gates(gates: Any, metrics: dict[str, Any], eligible: bool) -> dict[st
 def evaluate(
     manifest: Path = typer.Option(..., "--manifest", help="split manifest 路径。"),
     labels: Path = typer.Option(..., "--labels", help="识别标签 JSONL 路径。"),
-    task: str = typer.Option(..., "--task", help="family|pair|group|clue。"),
+    task: str = typer.Option(..., "--task", help="family|pair|group|clue|clue-v2。"),
     split: str = typer.Option(..., "--split", help="待评测切分名。"),
     params: Path = typer.Option(..., "--params", help="任务参数 JSON 路径。"),
     predictions: Path = typer.Option(..., "--predictions", help="预测 JSON 路径。"),
     out: Path = typer.Option(..., "--out", help="新建 metrics JSON 路径。"),
     gates: Path | None = typer.Option(None, "--gates", help="可选晋级门 JSON 路径。"),
+    report: Path | None = typer.Option(None, "--report", help="clue-v2 的冻结报告原件。"),
+    evidence: Path | None = typer.Option(None, "--evidence", help="clue-v2 的独立标注证据清单。"),
 ) -> None:
     """评测单个识别任务；门 fail 或 not_eligible 时退出 4。"""
     if task not in _TASKS:
@@ -446,17 +449,21 @@ def evaluate(
     labels_value, labels_digest = _load_labels(labels)
     params_payload = _read_json(params, "params_invalid")
     params_value = _validate_params(task, params_payload)
-    prediction_value = _load_predictions(predictions, task)
+    details: dict[str, Any] = {}
+    if task == "clue-v2":
+        from fxapk.commands.clue_cli import evaluate_v2
 
-    result = _evaluate(
-        task,
-        labels_value,
-        manifest_value,
-        split,
-        params_value,
-        prediction_value,
-    )
-    provenance, metrics = _metrics(result)
+        details = evaluate_v2(
+            predictions, report, evidence, labels_value, labels_digest, manifest_value, split, params_value,
+        )
+        metrics = details.pop("metrics")
+        provenance = details.pop("provenance")
+    else:
+        if report is not None or evidence is not None:
+            _exit_error("params_invalid")
+        prediction_value = _load_predictions(predictions, task)
+        result = _evaluate(task, labels_value, manifest_value, split, params_value, prediction_value)
+        provenance, metrics = _metrics(result)
     gate_payload = _load_gates(gates)
     gate_result = _apply_gates(
         gate_payload,
@@ -465,7 +472,8 @@ def evaluate(
     )
 
     document = {
-        "schema_version": "1.0",
+        **details,
+        "schema_version": "2.0" if task == "clue-v2" else "1.0",
         "task": task,
         "split_name": split,
         "manifest_digest": manifest_digest,

@@ -1236,6 +1236,24 @@ def _compact_visibility(
     }
 
 
+def rank_projected_leads(
+    leads: list[dict[str, Any]], meta: dict[str, Any], closure: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ordered = sorted(leads, key=_lead_sort_key)
+    coverage = collect_coverage(meta)
+    capture = meta.get("web_capture_visibility")
+    if isinstance(capture, dict) and capture:
+        coverage["web_capture"] = {
+            key: capture.get(key) for key in (
+                "status", "bound_files", "truncated_files", "unloaded_files", "blocked_claims",
+            )
+        }
+    if (meta.get("runtime_variant") == "original-runtime" and not coverage
+            and not meta.get("capture_safety_comparison") and not meta.get("repack_identity")):
+        ordered = order_admitted_lead_reviews(ordered, closure, band=_lead_sort_key)
+    return ordered, coverage
+
+
 def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     """report.json 解析出的对象 → 紧凑摘要 dict（线索按优先级排序）。绝不抛。
 
@@ -1282,7 +1300,6 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                 serialized_lead_case_evidence_refs(report, raw_lead),
                 "model_summary",
             )
-    leads_sorted = sorted(leads, key=_lead_sort_key)
     pii_flag = [False]  # 单元素可变标记：任一 lead 自由文本抹掉 PII 即置 True（见 _compact_lead）
     # 人工放行凭据：让「这条是被人放行的」在 digest（AI 的主消费面）上直接可见。
     restored_index = restore_index(meta)
@@ -1308,19 +1325,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     )
 
     closure = project_serialized_closure(report)
-    _coverage = collect_coverage(meta)
-    capture = meta.get("web_capture_visibility")
-    if isinstance(capture, dict) and capture:
-        _coverage["web_capture"] = {
-            key: capture.get(key) for key in (
-                "status", "bound_files", "truncated_files", "unloaded_files", "blocked_claims",
-            )
-        }
-    # A changed/mixed/unknown runtime or a known coverage gap stays in the
-    # existing order. The review model never supplies missing evidence.
-    if (meta.get("runtime_variant") == "original-runtime" and not _coverage
-            and not meta.get("capture_safety_comparison") and not meta.get("repack_identity")):
-        leads_sorted = order_admitted_lead_reviews(leads_sorted, closure, band=_lead_sort_key)
+    leads_sorted, _coverage = rank_projected_leads(leads, meta, closure)
     closure_targets = closure.get("targets")
     compact_closure = {
         "status": closure_status_for_display(closure.get("status")),

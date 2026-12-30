@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, NoReturn, cast
 
@@ -22,6 +22,7 @@ __all__ = [
     "RecognitionLabelSet",
     "RecognitionLabelValidationError",
     "load_recognition_labels",
+    "parse_recognition_labels",
 ]
 
 
@@ -224,6 +225,9 @@ class RecognitionLabelRecord:
     coverage_reason_codes: tuple[str, ...] | None = None
 
     _line: int = field(repr=False, compare=False, hash=False, default=0)
+    subject_ref: str | None = None
+    recipient_ref: str | None = None
+    advice: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,7 +387,7 @@ def _validate_common(
     schema_version = _require_string(
         raw["schema_version"], "schema_version_invalid", line
     )
-    if schema_version != "1.0":
+    if schema_version != "1.0" and not (kind == "clue_judgment" and schema_version == "2.0"):
         _fail("schema_version_invalid", line)
 
     record_id = _require_opaque_ref(
@@ -547,12 +551,25 @@ def _validate_clue(
     ownership = _require_enum(
         raw["ownership"], _OWNERSHIPS, "ownership_invalid", line
     )
-    return _make_record(
+    record = _make_record(
         common,
         line,
         clue_ref=clue_ref,
         verdict=verdict,
         ownership=ownership,
+    )
+    if record.schema_version == "1.0":
+        return record
+    from fxapk.core.models import ADVICE_INVESTIGATE, ADVICE_REVIEW, ADVICE_SKIP
+
+    advice = raw["advice"]
+    if advice is not None and advice not in (ADVICE_INVESTIGATE, ADVICE_REVIEW, ADVICE_SKIP):
+        _fail("advice_invalid", line)
+    return replace(
+        record, sample_sha256=_require_sha256(raw["sample_sha256"], line),
+        subject_ref=_require_sha256(raw["subject_ref"], line) if raw["subject_ref"] is not None else None,
+        recipient_ref=_require_sha256(raw["recipient_ref"], line) if raw["recipient_ref"] is not None else None,
+        advice=cast(str | None, advice),
     )
 
 
@@ -670,6 +687,8 @@ def _validate_record(
     kind = kind_value
 
     expected_fields = _COMMON_FIELDS | _KIND_FIELDS[kind]
+    if kind == "clue_judgment" and raw.get("schema_version") == "2.0":
+        expected_fields = expected_fields | {"sample_sha256", "subject_ref", "recipient_ref", "advice"}
     if frozenset(raw.keys()) != expected_fields:
         _fail("field_set_mismatch", line)
 
@@ -805,8 +824,11 @@ def load_recognition_labels(path: str | Path) -> RecognitionLabelSet:
     """Load and strictly validate a recognition-label JSONL file."""
 
     source = Path(path)
-    text = read_text_bounded(source, SMALL_JSON_MAX_BYTES)
+    return parse_recognition_labels(read_text_bounded(source, SMALL_JSON_MAX_BYTES))
 
+
+def parse_recognition_labels(text: str) -> RecognitionLabelSet:
+    """Validate the same UTF-8 content used to compute the label digest."""
     # 「首个违规行」= 全文件行号最小者：逐行错误与跨记录错误都收集后取最小行
     # （codex 复审 P1：早行的跨记录违规不能被晚行的行内违规抢报）。
     errors: list[RecognitionLabelValidationError] = []

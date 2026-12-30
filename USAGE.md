@@ -231,6 +231,21 @@ Java 主扫描、持久索引和查询源快照的覆盖各自独立：分别看
 
 在本分支/源码检出目录下，可选安装 `python -m pip install ".[jadx]"` 以引入 `tree-sitter` 与 `tree-sitter-java`。默认结构解析仍为正则；仅 Python API 支持 `structure_backend="tree_sitter"`，遇不支持或解析受限时自动回退到有界正则，不提供公开 CLI 参数。
 
+## 线索评测与版本对照
+
+`fxapk recognize evaluate --task clue` 保留原有输入、指标与门禁。v1 的有效率统计前 N 条已标注项中真值有效的比例，联合命中包含双方归属均未知的情况。新增 `clue-v2` 将已确认归属命中、错误、弃判和正确保留未知分开。所有命令只读本地材料，输出须为新文件。
+
+```bash
+fxapk recognize clue-export --report report.json --out predictions.json
+fxapk recognize evaluate --task clue-v2 --manifest split.json --labels labels.jsonl --split test_temporal_seen --params params.json --predictions predictions.json --report report.json --evidence evidence.json --gates gates.json --out score.json
+```
+
+参数示例为 `{"top_n":10,"layers":["gold_external","adversarial"]}`。阈值示例为 `{"strict_joint":{"min":0.5},"ownership_error":{"max":0.1}}`。阈值由评测方事先确定。输入错误退出 2，请求门禁但不适格或未通过退出 4，成功退出 0。无分母的比率输出 null，并列入 `undefined`。
+
+导出按 digest 的有效证据投影和优先级顺序进行，取完整列表，保留原件中从 0 起算的位置、引用摘要和版本。只对准入来源读取显式 `predicted_verdict` 和 `predicted_ownership`。前者缺失时以准入线索作为有效性正预测，后者缺失时保持 unknown。建议、归属、主体与受文方分别计分。未自动将无需调证解释为无效。未准入时有效性与归属都弃判。重复身份需人工消歧。
+
+原人工 `{"candidates":[...]}` 可直接用于 v2 观察。只有对原报告逐项回查、独立证据已核验、切分与标签摘要相符且符合外部评测条件的结果可通过门禁。引用验证只证明能定位报告中准入的来源，不能证明线索真实。详见 [标签、封存与配对说明](DEVELOPMENT.md#线索评测协议)。
+
 ## 语料库
 
 所有 `corpus` 子命令须 `--corpus <库>` 或 `FXAPK_CORPUS` 指向 **git 工作树外** 的库目录。

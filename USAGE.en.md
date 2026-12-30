@@ -242,6 +242,19 @@ The Java scan, persisted index, and query source snapshots have separate coverag
 
 From a checkout of this branch/source, optionally install `python -m pip install ".[jadx]"` for `tree-sitter` and `tree-sitter-java`. Regex remains the default; only the Python API exposes `structure_backend="tree_sitter"` with bounded regex fallback and no CLI flag.
 
+## Clue evaluation
+
+`recognize evaluate --task clue` keeps the v1 wire format and historical scores. Use `clue-v2` for strict joint hits, separate ownership errors and abstentions, typed subject and recipient identities, advice, and recall against independently listed targets. An undefined rate has a null value.
+
+```bash
+fxapk recognize clue-export --report report.json --out predictions.json
+fxapk recognize evaluate --task clue-v2 --manifest split.json --labels labels.jsonl --split test_temporal_seen --params params.json --predictions predictions.json --report report.json --evidence evidence.json --gates gates.json --out score.json
+```
+
+Use `{"top_n":10,"layers":["gold_external","adversarial"]}` for parameters and numeric min/max rules such as `{"strict_joint":{"min":0.5}}` for optional gates. The export follows digest ranking. An admitted lead without an explicit validity prediction counts as a positive prediction. Ownership stays unknown unless expressly predicted. Manual candidates can still be scored. Gates require reproducible references to the frozen report and independently reviewed labels. Exit codes are 0 for success, 2 for bad input and 4 for a failed or ineligible requested gate.
+
+Use `recognize clue-seal` before examining results and `recognize clue-pair` to compare frozen offline and supplemented runs. See [the evaluation protocol](DEVELOPMENT.md#线索评测协议). Keep the input files and detailed results local. Output paths must be new.
+
 ## Corpus
 
 Every `corpus` subcommand needs `--corpus <dir>` or `FXAPK_CORPUS` pointing at a library directory **outside the git worktree**.
