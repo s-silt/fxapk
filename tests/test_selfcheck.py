@@ -485,7 +485,7 @@ def test_selfcheck_distinguishes_optional_extras_from_executables(
         return dists[key]
 
     monkeypatch.setattr(importlib.metadata, "distribution", fake_distribution)
-    monkeypatch.setattr("fxapk.core.tools.has_jadx", lambda: True)
+    monkeypatch.setattr("fxapk.core.tools.jadx_selection", lambda: ("path", (["jadx"], {})))
     monkeypatch.setattr("fxapk.core.tools.has_adb", lambda: False)
     monkeypatch.setattr("fxapk.core.device.has_frida", lambda: False)
     monkeypatch.setattr("fxapk.core.device.has_frida_dexdump", lambda: False)
@@ -509,6 +509,7 @@ def test_selfcheck_distinguishes_optional_extras_from_executables(
     # jadx executable is installed, whereas Python extra:jadx lacks tree-sitter-java.
     assert by_name["jadx"]["category"] == "tool"
     assert by_name["jadx"]["status"] == "ok"
+    assert "source=path" in by_name["jadx"]["detail"]
     assert by_name["extra:jadx"]["category"] == "extra"
     assert by_name["extra:jadx"]["status"] == "missing"
     assert "tree-sitter-java" in by_name["extra:jadx"]["detail"]

@@ -53,12 +53,23 @@ def audit(
     sleep: Callable[[float], None],
     log: Callable[[str], None],
     emit: Callable[[str, str], None],
+    requirements: str | None = None,
 ) -> Outcome:
     """Run one audit plus at most one retry, within a 180-second wall budget."""
-    deadline = clock() + 180
+    started = clock()
+
+    def remaining_budget() -> float:
+        return 180 - (clock() - started)
+
     command = [sys.executable, "-m", "pip_audit", "--path", site, "--timeout", "30"]
+    if requirements is not None:
+        command = [
+            sys.executable, "-m", "pip_audit", "-r", requirements, "--disable-pip", "--no-deps",
+            "--strict", "--format", "json", "--aliases", "on", "--desc", "off",
+            "--progress-spinner", "off", "--timeout", "30",
+        ]
     for attempt in (1, 2):
-        remaining = deadline - clock()
+        remaining = remaining_budget()
         if remaining <= 0:
             return Outcome("AUDIT_BUDGET_EXHAUSTED", 1, attempt - 1)
         try:
@@ -78,16 +89,24 @@ def audit(
         if attempt == 2:
             emit(result.stdout, result.stderr)
             return Outcome("AUDIT_PYPI_READ_TIMEOUT", 1, attempt)
-        if deadline - clock() <= 2:
+        if remaining_budget() <= 2:
             emit(_timeout_tail(result.stdout), _timeout_tail(result.stderr))
             return Outcome("AUDIT_BUDGET_EXHAUSTED", 1, attempt)
         sleep(2)
     raise RuntimeError("unreachable")
 
 
+def invoke(argv: list[str], seconds: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, text=True, capture_output=True, timeout=seconds, check=False)
+
+
 def main(site: str) -> int:
-    def invoke(argv: list[str], seconds: float) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(argv, text=True, capture_output=True, timeout=seconds, check=False)
+    from importlib.metadata import distributions
+
+    if not any(distributions(path=[site])):
+        print("AUDIT_SITE_EMPTY", file=sys.stderr)
+        return 1
+
     def emit(stdout: str, stderr: str) -> None:
         print(stdout, end="", file=sys.stdout)
         print(stderr, end="", file=sys.stderr)
@@ -99,7 +118,7 @@ def main(site: str) -> int:
 
 if __name__ == "__main__":
     from pathlib import Path
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_dir():
+    if len(sys.argv) != 2 or not sys.argv[1].strip() or not Path(sys.argv[1]).is_dir():
         print("AUDIT_SITE_INVALID", file=sys.stderr)
         raise SystemExit(1)
     raise SystemExit(main(sys.argv[1]))

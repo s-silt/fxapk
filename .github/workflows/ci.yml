@@ -524,6 +524,7 @@ jobs:
           python -m pip install -r requirements.lock
           # --no-deps：不加会让 pip 重新解析依赖，把刚锁住的版本又升上去，这一关就白跑了。
           python -m pip install --no-deps .
+          python -m pip check
           # fxapk-rea 与 fxapk-ebpf 的运行时依赖只有 core+typer（都在锁内），websockets 是可选 trace 附加项，不装。
           python -m pip install --no-deps -e ./plugins/fxapk-rea
           python -m pip install --no-deps -e ./plugins/fxapk-ebpf
@@ -548,17 +549,12 @@ jobs:
         run: |
           python - <<'PY'
           import re, subprocess, sys
+          from tools.audit_lock import read_lock
+          from pathlib import Path
           pin = re.compile(r"^([A-Za-z0-9._-]+)==([^\s;]+)")
           norm = lambda s: re.sub(r"[-_.]+", "-", s).lower()
-          want = {}
-          for line in open("requirements.lock", encoding="utf-8"):
-              line = line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              if 'sys_platform == "win32"' in line:
-                  continue  # 本关跑在 Linux 上，Windows-only 项按标记跳过
-              m = pin.match(line)
-              want[norm(m.group(1))] = m.group(2)
+          want, excluded = read_lock(Path("requirements.lock"))
+          print("Excluded by platform markers:", excluded)
           got = {}
           for line in subprocess.run([sys.executable, "-m", "pip", "freeze"],
                                      capture_output=True, text=True, check=True).stdout.splitlines():
@@ -843,6 +839,31 @@ jobs:
           echo "auditing: $SITE"
           test -d "$SITE" || { echo "site-packages 路径无效：$SITE"; exit 1; }
           python tools/audit_retry.py "$SITE"
+
+  audit-locked:
+    name: dependency audit (forensic lock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            pyproject.toml
+      - name: Install the exact forensic environment
+        run: |
+          python -m venv "$RUNNER_TEMP/forensic-audit"
+          PY="$RUNNER_TEMP/forensic-audit/bin/python"
+          "$PY" -m pip install -r requirements.lock
+          "$PY" -m pip install --no-deps .
+          "$PY" -m pip check
+      - name: Verify installed pins and audit every selected dependency
+        run: |
+          python -m pip install "pip-audit==2.10.1" "packaging>=22"
+          SITE=$("$RUNNER_TEMP/forensic-audit/bin/python" -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          python -m tools.audit_lock --site "$SITE" --lock requirements.lock
 
   fixed-jadx-snapshot:
     name: fixed JADX report snapshot (19 cases)

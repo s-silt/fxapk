@@ -97,6 +97,46 @@ def test_missing_source_is_not_consistent(monkeypatch):
     assert result.consistency == "unverifiable"
 
 
+@pytest.mark.parametrize("other", [False, True])
+def test_version_detects_swapped_launcher_without_running_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other: bool,
+) -> None:
+    from fxapk.core import tools
+
+    local, foreign = tmp_path / "current", tmp_path / "foreign"
+    chosen = foreign if other else local
+    monkeypatch.setattr(tools, "_python_scripts_dir", lambda: local)
+    monkeypatch.setattr(tools, "safe_which", lambda name: str(chosen / name))
+    monkeypatch.setenv("VIRTUAL_ENV", str(foreign))
+    detail = build_version_component()["detail"]
+    assert ("launcher=path" if other else "launcher=environment") in detail
+    assert ("entrypoint_check=conflict" if other else "entrypoint_check=match") in detail
+    assert "active_venv=conflict" in detail
+    assert str(foreign) not in detail
+
+
+def test_environment_metadata_cannot_be_hidden_by_source_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_distribution(monkeypatch, "2.0.0")
+    monkeypatch.setattr(fxapk, "__version__", "2.0.0")
+    monkeypatch.setattr(fxapk, "_FALLBACK_VERSION", "2.0.0")
+    monkeypatch.setattr(metadata, "distributions", lambda **kw: [SimpleNamespace(version="1.0.0")])
+    detail = build_version_component()["detail"]
+    assert "environment_distribution=1.0.0" in detail
+    assert "environment_check=conflict" in detail
+
+
+def test_report_records_installed_optional_and_transport_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {"tree-sitter", "tree-sitter-java", "cryptography", "certifi", "urllib3", "scikit-learn"}
+
+    def version(name: str) -> str:
+        if name in names:
+            return "1.2.3"
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    assert pipeline._dependency_versions() == dict.fromkeys(names, "1.2.3")
+
+
 @pytest.mark.parametrize(
     "dist,effective,status,consistency,exit_code",
     [

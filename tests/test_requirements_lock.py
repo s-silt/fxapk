@@ -130,6 +130,25 @@ def test_declared_dependencies_are_all_locked(source: str) -> None:
     assert not problems, f"{source} 与锁脱节：{problems}"
 
 
+@pytest.mark.parametrize(("platform", "machine", "expected"), [
+    ("linux", "x86_64", {"greenlet", "pexpect", "ptyprocess"}),
+    ("linux", "aarch64", {"greenlet", "pexpect", "ptyprocess"}),
+    ("darwin", "arm64", {"pexpect", "ptyprocess"}),
+    ("darwin", "x86_64", {"greenlet", "pexpect", "ptyprocess"}),
+    ("win32", "AMD64", {"greenlet"}),
+    ("win32", "ARM64", set()),
+])
+def test_ipython_and_sqlalchemy_platform_dependencies_are_locked(
+    platform: str, machine: str, expected: set[str],
+) -> None:
+    env = {"sys_platform": platform, "platform_machine": machine}
+    selected = {
+        name for name, req in _locked_requirements().items()
+        if name in {"greenlet", "pexpect", "ptyprocess"} and (not req.marker or req.marker.evaluate(env))
+    }
+    assert selected == expected
+
+
 def test_dev_tools_stay_out_of_the_lock() -> None:
     """★把"只锁运行时"这条范围钉成契约，免得日后被当成漏了而顺手加进去。
 

@@ -2,6 +2,26 @@
 
 **中文** · [English](TOOLCHAIN.en.md)
 
+## 核对当前入口与依赖
+
+在同一个终端分别运行 `python -m fxapk.cli --version-verbose` 和 `fxapk --version-verbose`。
+对照 `import_path`、`distribution_location`、`git_head`、源码和实际版本，确认读到预期工作树。
+`environment` 标明当前解释器的环境类型，`active_venv` 比较激活目录与解释器前缀。
+`launcher=environment` 表示 PATH 命中当前解释器的脚本目录，`launcher=path` 表示命中其他目录。
+`entrypoint_check=conflict` 时先确认命令来自哪个环境。检查只比较目录，未启动 PATH 中的程序。
+`environment_distribution` 独立读取当前环境的安装记录，能显示被源码目录中元数据遮住的旧版本。
+`environment_check` 与 `entrypoint_check` 是附加诊断，原版本一致性和退出码规则不变。
+
+`fxapk selfcheck --offline` 的 `jadx` 项给出解析来源。显式配置有效为 `configured`，失效为
+`invalid_config`，失效时不回退。未配置时按原顺序查找 PATH，再查 addon。PATH 命中当前
+脚本目录显示 `environment`，其余显示 `path`。插件包显示 `addon`，未找到显示 `missing`。
+路径检查本身发生异常时显示 `error`，保留其他组件的检查结果。
+该检查不启动 JADX、设备或联网探测，不证明反编译成功。Python extra 仍单独列出。
+本地诊断包含路径，对外分享前只摘录版本、来源类别和检查状态。新报告的
+`meta.dependency_versions` 增记已安装的可选分析依赖和传输依赖版本，不写入本机路径，不回填旧报告。
+
+## 安装工具
+
 使用运行 fxapk 的同一个 Python 解释器安装其 Python 工具：
 
 ```powershell

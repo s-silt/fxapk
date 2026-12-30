@@ -10,9 +10,13 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import logging
+import os
 import re
+import sys
+import sysconfig
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -160,6 +164,43 @@ def _git_head(package_dir: str) -> str:
     return ""
 
 
+def _runtime_detail(effective: str) -> str:
+    from fxapk.core import tools
+
+    environment = "venv" if sys.prefix != sys.base_prefix else "system"
+    try:
+        launcher = tools.executable_source(tools.safe_which("fxapk"))
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("Cannot inspect the fxapk launcher", exc_info=True)
+        launcher = "unknown"
+    entry_check = {"environment": "match", "path": "conflict"}.get(launcher, "unverified")
+    active = os.environ.get("VIRTUAL_ENV")
+    active_check = "unset"
+    if active:
+        try:
+            active_check = "match" if Path(active).resolve() == Path(sys.prefix).resolve() else "conflict"
+        except (OSError, RuntimeError):
+            logger.warning("Cannot compare virtual environment directories", exc_info=True)
+            active_check = "unverified"
+    try:
+        roots = sorted({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")})
+        versions = {
+            dist.version for dist in importlib.metadata.distributions(name="fxapk", path=roots)
+            if dist.version
+        }
+    except (OSError, ValueError, TypeError):
+        logger.warning("Cannot read environment distribution metadata", exc_info=True)
+        version, check = "error", "unverified"
+    else:
+        version = ",".join(sorted(versions)) or "missing"
+        check = ("match" if versions == {effective} else "conflict") if versions else "unverified"
+    return (
+        f"python={sys.version.split()[0]} environment={environment} active_venv={active_check} "
+        f"launcher={launcher} entrypoint_check={entry_check} "
+        f"environment_distribution={version} environment_check={check}"
+    )
+
+
 def build_version_component() -> dict[str, str]:
     """版本自诊断：报告实际导入的是哪份代码，并在被遮蔽时 fail-closed 告警。
 
@@ -170,8 +211,6 @@ def build_version_component() -> dict[str, str]:
     取证工具的"同版本同结果"承诺正是栽在这种地方。
     """
     from fxapk._version import resolve_version
-    from pathlib import Path
-
     import fxapk
 
     imported_version = getattr(fxapk, "__version__", "") or ""
@@ -218,7 +257,7 @@ def build_version_component() -> dict[str, str]:
         f"distribution_location={dist_location or '-'} "
         f"git_head={head or '-'} "
         f"distribution_status={provenance.distribution_status} "
-        f"consistency={provenance.consistency}"
+        f"consistency={provenance.consistency} {_runtime_detail(imported_version)}"
     )
 
     # 只有"两边都拿到了版本号且不一致"才算故障——未安装时对不上是正常的。
@@ -611,7 +650,6 @@ def _local_tool_capabilities() -> set[str]:
     from fxapk.core import device, tools
 
     checks = (
-        ("jadx", tools.has_jadx),
         ("adb", tools.has_adb),
         ("frida", device.has_frida),
         ("frida-dexdump", device.has_frida_dexdump),
@@ -723,6 +761,23 @@ def run_selfcheck(
             )
             continue
         ok = cap in caps
+        if cap == "jadx":
+            from fxapk.core.tools import jadx_selection
+
+            try:
+                source, command = jadx_selection()
+            except Exception:
+                logger.exception("[selfcheck] 检查 JADX 路径失败")
+                source, command = "error", None
+            why = f"{why} source={source}"
+            if source in {"invalid_config", "error"}:
+                components.append(_component(
+                    cap, category, _STATUS_UNREACHABLE, why,
+                    "检查 FXAPK_TOOLCHAIN_FILE 和配置中的 jadx 绝对路径，显式配置失效时不回退。"
+                    if source == "invalid_config" else "检查本机工具目录是否可访问。",
+                ))
+                continue
+            ok = command is not None
         components.append(
             _component(cap, category, _STATUS_OK if ok else _STATUS_MISSING, why, "" if ok else fix)
         )

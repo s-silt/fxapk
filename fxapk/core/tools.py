@@ -242,6 +242,34 @@ def jadx_addon_dir() -> Path | None:
     return None
 
 
+def executable_source(path: str | None) -> str:
+    if not path:
+        return "missing"
+    try:
+        return "environment" if Path(path).parent.resolve() == _python_scripts_dir().resolve() else "path"
+    except (OSError, RuntimeError):
+        logger.warning("Cannot classify executable directory", exc_info=True)
+        return "unknown"
+
+
+def jadx_selection() -> tuple[str, tuple[list[str], dict[str, str]] | None]:
+    selected = _configured_tool("jadx")
+    if selected is not None:
+        return ("configured", ([selected], {})) if selected else ("invalid_config", None)
+    on_path = safe_which("jadx")
+    if on_path:
+        return executable_source(on_path), ([on_path], {})
+    addon = jadx_addon_dir()
+    if addon is not None:
+        bat = addon / "jadx" / "bin" / _jadx_bat_name()
+        env: dict[str, str] = {}
+        jre = addon / "jre"
+        if (jre / "bin").is_dir():
+            env["JAVA_HOME"] = str(jre)
+        return "addon", ([str(bat)], env)
+    return "missing", None
+
+
 def resolve_jadx() -> tuple[list[str], dict[str, str]] | None:
     """解析 jadx 启动方式：返回 ``(命令前缀 argv, 需注入的环境变量)``；都不可用返回 None。
 
@@ -253,21 +281,7 @@ def resolve_jadx() -> tuple[list[str], dict[str, str]] | None:
 
     完整路径而非裸名：Windows 上 jadx 是 .bat，裸名经 subprocess 启动会 WinError 2。
     """
-    selected = _configured_tool("jadx")
-    if selected is not None:
-        return ([selected], {}) if selected else None
-    on_path = safe_which("jadx")
-    if on_path:
-        return [on_path], {}
-    addon = jadx_addon_dir()
-    if addon is not None:
-        bat = addon / "jadx" / "bin" / _jadx_bat_name()
-        env: dict[str, str] = {}
-        jre = addon / "jre"
-        if (jre / "bin").is_dir():
-            env["JAVA_HOME"] = str(jre)
-        return [str(bat)], env
-    return None
+    return jadx_selection()[1]
 
 
 def has_jadx() -> bool:

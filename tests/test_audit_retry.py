@@ -1,4 +1,6 @@
+from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -13,8 +15,8 @@ def cp(code, stdout="", stderr=""):
     return subprocess.CompletedProcess([], code, stdout, stderr)
 
 
-def run_case(results, expected, delays=None):
-    now = [0.]
+def run_case(results, expected, delays=None, *, start: float = 0.0):
+    now = [start]
     observed = []
     events = []
     output = []
@@ -49,6 +51,11 @@ def run_case(results, expected, delays=None):
 ])
 def test_result_policy(results, expected):
     run_case(results, expected)
+
+
+def test_budget_never_rounds_above_180_seconds() -> None:
+    observed, _, _ = run_case([cp(0)], ("AUDIT_COMPLETED", 0, 1), start=131000.2)
+    assert observed[0][1] == 180
 
 
 def test_network_recovers():
@@ -94,3 +101,13 @@ def test_process_timeout_without_output_stays_red():
     _, _, out = run_case([subprocess.TimeoutExpired(["synthetic"], 180)],
                          ("AUDIT_BUDGET_EXHAUSTED", 1, 1))
     assert out == [("", "")]
+
+
+@pytest.mark.parametrize(("path", "reason"), [("", "AUDIT_SITE_INVALID"), (".", "AUDIT_SITE_EMPTY")])
+def test_cli_rejects_empty_audit_target(tmp_path: Path, path: str, reason: str) -> None:
+    result = subprocess.run(
+        [sys.executable, str(Path(layer.__file__).resolve()), path],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == reason

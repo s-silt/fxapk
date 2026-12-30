@@ -49,6 +49,59 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
 - `fixed-jadx-snapshot` 作业例外：按锁安装运行依赖与 pytest，不可编辑安装项目；隔离 worker 直接从暂存树导入项目，刻意不加载 `.pth` 可编辑映射。
 
+### 复验根锁与普通安装
+
+`audit` 在独立环境按 `pyproject.toml` 做普通安装和 `--path` 审计。`audit-locked` 从
+`requirements.lock` 安装，逐项比对当前平台应装的发行包、实际安装记录和 PyPI 审计回执。
+两者分别运行。ASC 的锁、外部工具和开发工具各自维护，不计入根锁覆盖数。
+
+在仓库根目录用相同平台与 Python 版本创建三个空环境。以下命令适用于 Linux 和 macOS。
+
+```bash
+set -eu
+work=$(mktemp -d)
+for env in regular forensic audit; do
+    python -m venv "$work/$env"
+done
+regular="$work/regular/bin/python"
+forensic="$work/forensic/bin/python"
+audit="$work/audit/bin/python"
+"$regular" -m pip install --upgrade pip
+"$regular" -m pip install .
+"$regular" -m pip check
+"$forensic" -m pip install -r requirements.lock
+"$forensic" -m pip install --no-deps .
+"$forensic" -m pip check
+"$audit" -m pip install "pip-audit==2.10.1" "packaging>=22"
+regular_site=$("$regular" -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+locked_site=$("$forensic" -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+"$audit" tools/audit_retry.py "$regular_site"
+"$audit" -m tools.audit_lock --site "$locked_site" --lock requirements.lock
+```
+
+Windows 使用每个环境下的 `Scripts\python.exe`。保留两份安装日志、`pip list --format=json`、
+审计输出和退出码。锁回执的 `lock_sha256` 按工作树实际字节计算，跨平台比较须留意换行。
+`selected` 与 `excluded` 按运行审计的解释器求值。`outside_lock` 单列项目自身及锁外的
+`pip`、`setuptools`、`wheel`。环境空缺、版本漂移、多装或漏审均失败。
+工具按验证过的精确版本请求实时审计。每个包内按公告 ID 与别名的交集传递合并，
+`raw_findings` 保留原始条数，`findings` 列出去重结果。
+
+只有完整覆盖且未命中已知公告时，根锁检查才返回 0 和 `AUDIT_COMPLETED`。
+命中为 `AUDIT_FINDINGS`。目录与版本错误见 `AUDIT_SITE_*`，回执不完整见 `AUDIT_REPORT_*`。
+网络、超时和工具错误同样阻断检查，不能据此判定无命中。用
+`python -m pytest -q tests/test_audit_lock.py tests/test_audit_retry.py tests/test_requirements_lock.py`
+离线复验旧版命中、错指环境和失败分支。固定公告样本仅供测试。
+
+本轮根锁更新了 [certifi](https://github.com/advisories/GHSA-6q48-6c7w-9gw2)、
+[cryptography](https://github.com/advisories/GHSA-g6cj-pr64-35w5) 和
+[urllib3](https://github.com/advisories/GHSA-8988-9cw3-xx77)。`certifi` 和 `urllib3` 由上游传递引入。
+`pcap`、`dynamic` 与 `review` 共用 `cryptography>=42.0`。保留安装约束，避免给已有消费者
+额外施加取证环境的版本限制。普通安装可能沿用已有旧包，升级已有环境需另核实际版本和审计结果。
+根锁还补齐了 SQLAlchemy 在指定架构上使用的 `greenlet`，以及 IPython 在非 Windows、
+非 Emscripten 平台所需的 `pexpect` 和它依赖的 `ptyprocess`。这些条件取自对应发行包的
+`Requires-Dist`。更新上游后请对不同平台重算依赖闭包，仅比较本机的 `pip freeze` 会漏掉其他平台的依赖。
+要复现历史分析，请取对应提交的根锁，并对照报告里的 `meta.dependency_versions`。
+
 ## CI 计时
 
 - `test` 作业每次打印 CPU 型号、核数与 xdist `-n auto` 实际 worker 数（`Report runner CPU and xdist worker count` 步骤），各平台 pytest 带 `--durations=50 --durations-min=1`，JUnit 上传为 `junit-<os>-py<ver>-<attempt>` artifact（保留 30 天）。Linux 覆盖率步骤日志里的 `ci-phase` 行是各阶段的起止时间戳。

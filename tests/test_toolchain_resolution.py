@@ -16,6 +16,65 @@ def configure(monkeypatch, tmp_path, data):
     return config
 
 
+@pytest.mark.parametrize("source", ["configured", "environment", "path", "addon", "missing", "invalid_config"])
+def test_jadx_resolution_matches_offline_receipt(
+    source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from fxapk.selfcheck import run_selfcheck
+
+    scripts = tmp_path / "scripts"
+    monkeypatch.setattr(tools, "_python_scripts_dir", lambda: scripts)
+    monkeypatch.setattr(tools, "app_data_dirs", lambda: [tmp_path])
+    monkeypatch.delenv("FXAPK_TOOLCHAIN_FILE", raising=False)
+    path = (scripts if source == "environment" else tmp_path / "external") / "jadx"
+    addon = tmp_path / tools._JADX_ADDON_NAME / "jadx" / "bin" / tools._jadx_bat_name()
+    if source != "missing":
+        addon.parent.mkdir(parents=True)
+        addon.touch()
+    selected = str(tmp_path / "explicit" / "jadx")
+    config = {"jadx": selected} if source in ("configured", "invalid_config") else {}
+    configure(monkeypatch, tmp_path, {"schema": 1, "tools": config})
+
+    def which(name: str) -> str | None:
+        if name == selected and source == "configured":
+            return selected
+        if name == "jadx" and source not in ("addon", "missing"):
+            return str(path)
+        return None
+
+    monkeypatch.setattr(tools.shutil, "which", which)
+    resolved = tools.resolve_jadx()
+    if source in ("invalid_config", "missing"):
+        assert resolved is None
+    else:
+        expected = {"configured": selected, "addon": str(addon)}.get(source, str(path))
+        assert resolved == ([expected], {})
+    report = run_selfcheck(online=False, probe_network=False)
+    rows = {row["name"]: row for row in report["components"]}
+    assert rows["core"]["status"] == "ok"
+    assert rows["jadx"]["status"] == {"invalid_config": "unreachable", "missing": "missing"}.get(source, "ok")
+    assert f"source={source}" in rows["jadx"]["detail"]
+    assert str(tmp_path) not in rows["jadx"]["detail"]
+
+
+def test_offline_jadx_probe_failure_is_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.selfcheck import run_selfcheck
+
+    calls = []
+
+    def fail() -> None:
+        calls.append("jadx")
+        raise OSError("synthetic directory failure")
+
+    monkeypatch.setattr(tools, "jadx_selection", fail)
+    result = run_selfcheck(online=False, probe_network=False)
+    rows = {row["name"]: row for row in result["components"]}
+    assert calls == ["jadx"]
+    assert rows["core"]["status"] == "ok" and rows["device"]["status"] == "disabled"
+    assert rows["jadx"]["status"] == "unreachable" and "source=error" in rows["jadx"]["detail"]
+    assert not result["ok"]
+
+
 def test_current_environment_beats_system_path(monkeypatch, tmp_path):
     local = tmp_path / ("frida.exe" if os.name == "nt" else "frida")
     local.write_bytes(b"placeholder")

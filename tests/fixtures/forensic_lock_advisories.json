@@ -1,0 +1,52 @@
+{
+  "origin": "PyPI via pip-audit 2.10.1",
+  "observed": "2026-12-30",
+  "dependencies": [
+    {
+      "name": "certifi",
+      "version": "2026.7.22",
+      "vulns": [
+        {
+          "id": "PYSEC-2026-4320",
+          "aliases": ["GHSA-6q48-6c7w-9gw2"]
+        },
+        {
+          "id": "PYSEC-2026-4320",
+          "aliases": ["GHSA-6q48-6c7w-9gw2"]
+        }
+      ]
+    },
+    {
+      "name": "cryptography",
+      "version": "49.0.0",
+      "vulns": [
+        {
+          "id": "PYSEC-2026-3552",
+          "aliases": ["CVE-2026-69247", "GHSA-g6cj-pr64-35w5"]
+        },
+        {
+          "id": "PYSEC-2026-3552",
+          "aliases": ["CVE-2026-69247", "GHSA-g6cj-pr64-35w5"]
+        }
+      ]
+    },
+    {
+      "name": "urllib3",
+      "version": "2.7.0",
+      "vulns": [
+        {
+          "id": "PYSEC-2026-4177",
+          "aliases": ["CVE-2026-97689", "GHSA-vxq7-64xx-v4gw"]
+        },
+        {
+          "id": "PYSEC-2026-4176",
+          "aliases": ["CVE-2026-97688", "GHSA-gh4c-6fx4-qh6g"]
+        },
+        {
+          "id": "PYSEC-2026-4175",
+          "aliases": ["CVE-2026-97687", "GHSA-8988-9cw3-xx77"]
+        }
+      ]
+    }
+  ]
+}

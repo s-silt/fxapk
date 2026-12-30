@@ -186,7 +186,11 @@ def _tool_version() -> str:
 
 
 #: 写进 report.meta 复现锚点的关键依赖（解析/富化结果与其版本强相关）。名字按分发名（importlib 会归一）。
-_TRACKED_DEPS = ("androguard", "requests", "pyyaml", "typer", "jinja2", "python-whois", "psutil")
+_TRACKED_DEPS = (
+    "androguard", "requests", "pyyaml", "typer", "jinja2", "python-whois", "psutil",
+    "backports.zstd", "certifi", "urllib3", "cryptography", "tree-sitter", "tree-sitter-java",
+    "pyelftools", "capstone", "unicorn", "scikit-learn",
+)
 
 
 def _dependency_versions() -> dict[str, str]:
