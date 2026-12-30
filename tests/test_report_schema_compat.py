@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +40,52 @@ def _legacy_payload(version: str | None = "1.1") -> dict:
     if version is not None:
         payload["schema_version"] = version
     return payload
+
+
+def test_native_review_roundtrip_preserves_limits_and_local_coordinates(tmp_path: Path) -> None:
+    pytest.importorskip("elftools")
+    from fxapk.core.offline_review import runner
+    from tests.test_offline_evidence_review import elf_fixture
+
+    sample = elf_fixture()[:0x1000] + b"probe-first".ljust(16, b"\0") + b"probe-later".ljust(16, b"\0")
+    tasks = []
+    for name, data, options in (
+        ("cut", sample[:119], {"query": "info"}),
+        ("limited", sample, {"query": "strings", "needle": "probe", "limit": 1}),
+        ("last", sample, {"query": "map", "address_kind": "file", "address": 0x101F}),
+    ):
+        source = tmp_path / f"{name}.elf"
+        source.write_bytes(data)
+        tasks.append({"id": name, "kind": "native", "input": source.name,
+                      "sha256": hashlib.sha256(data).hexdigest(), **options})
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "schema_version": "fxapk.offline-review.v1", "sample_sha256": "a" * 64, "tasks": tasks,
+    }), encoding="utf-8")
+    output = tmp_path / "out"
+    receipt = runner.run(plan, output)
+    assert receipt["state"] == "partial" and receipt["publication"] == "ok"
+    report = load_report(output / "report.json")
+    summary = report.meta["offline_evidence_review"]
+    assert report.analysis_status == summary["state"] == "partial"
+    assert summary["source_binding_verified"] is False
+    assert [(r["id"], r["state"], r["reason_codes"]) for r in summary["tasks"]] == [
+        ("cut", "failed", ["elf_table_outside_file"]),
+        ("limited", "partial", ["result_or_scan_budget"]),
+        ("last", "ok", []),
+    ]
+    details = {}
+    for task, row in zip(tasks, summary["tasks"], strict=True):
+        blob = (output / f"{row['id']}.json").read_bytes()
+        assert row["receipt_sha256"] == hashlib.sha256(blob).hexdigest()
+        detail = details[row["id"]] = json.loads(blob)
+        assert row["input_sha256"] == detail["input_sha256"] == task["sha256"]
+        assert detail["runtime_observed"] is False and detail["source_binding_verified"] is False
+    hit, = details["limited"]["matches"]
+    assert hit["text"] == "probe-first" and hit["file_offset"] == 0x1000
+    assert hit["mappings"] == [{"file_offset": 0x1000, "elf_va": 0x4000, "file_backed": True}]
+    assert details["last"]["mappings"] == [{"file_offset": 0x101F, "elf_va": 0x401F, "file_backed": True}]
+    assert "probe-first" not in json.dumps(summary)
 
 
 def test_missing_schema_is_legacy_not_current() -> None:

@@ -4,6 +4,7 @@ import hashlib
 import json
 import socket
 import struct
+import sys
 from dataclasses import fields
 from pathlib import Path
 
@@ -78,6 +79,95 @@ def elf_fixture(machine=183):
     struct.pack_into("<IIII", data, 0x1000, 0x94000004, 0xD503201F, 0xFFFFFFFF, 0xD65F03C0)
     data[0x1010:0x1020] = b"needle-synthetic"
     return bytes(data)
+
+
+@pytest.mark.parametrize("bits, encoding, machine", [(32, 1, 40), (32, 2, 40), (64, 1, 183), (64, 2, 183)])
+def test_elf_header_without_tables_respects_class_and_byte_order(
+    bits: int, encoding: int, machine: int,
+) -> None:
+    pytest.importorskip("elftools")
+    size = 52 if bits == 32 else 64
+    layout = ("<" if encoding == 1 else ">") + ("HHIIIIIHHHHHH" if bits == 32 else "HHIQQQIHHHHHH")
+    ident = b"\x7fELF" + bytes((bits // 32, encoding, 1)) + bytes(9)
+    data = ident + struct.pack(layout, 1, machine, 1, 0, 0, 0, 0, size, 0, 0, 0, 0, 0)
+    assert len(data) == size
+    info = native.review(data, {"query": "info"})
+    assert info["state"] == "ok" and info["segments"] == []
+    assert info["bits"] == bits and info["little_endian"] is (encoding == 1)
+    assert info["machine"] == ("EM_ARM" if bits == 32 else "EM_AARCH64")
+    assert info["coverage"] == "static_file_only" and info["runtime_observed"] is False
+    with pytest.raises(ValueError, match="^invalid_elf_header$"):
+        native.review(data[:-1], {"query": "info"})
+
+
+@pytest.mark.parametrize("offset, fmt, value, reason", [
+    (6, "B", 0, "invalid_elf_version"),
+    (20, "I", 0, "invalid_elf_version"),
+    (52, "H", 0, "invalid_elf_header_size"),
+    (32, "Q", 0, "elf_table_overlaps_header"),
+    (62, "H", 1, "invalid_elf_section_name_index"),
+])
+def test_elf_malformed_headers_are_explicit(offset: int, fmt: str, value: int, reason: str) -> None:
+    pytest.importorskip("elftools")
+    data = bytearray(elf_fixture())
+    struct.pack_into("<" + fmt, data, offset, value)
+    with pytest.raises(ValueError, match=f"^{reason}$"):
+        native.review(bytes(data), {"query": "info"})
+
+
+def test_elf_table_bounds_and_budget_are_distinct() -> None:
+    pytest.importorskip("elftools")
+    data = bytearray(elf_fixture())
+    struct.pack_into("<Q", data, 40, len(data))
+    struct.pack_into("<H", data, 60, 4096)
+    data.extend(bytes(4096 * 64))
+    assert native.review(bytes(data), {"query": "info"})["state"] == "ok"
+    with pytest.raises(ValueError, match="^elf_table_outside_file$"):
+        native.review(bytes(data[:-1]), {"query": "info"})
+    struct.pack_into("<H", data, 60, 4097)
+    data.extend(bytes(64))
+    limited = native.review(bytes(data), {"query": "info"})
+    assert limited["state"] == "unsupported"
+    assert limited["reason_codes"] == ["extended_or_excessive_elf_tables"]
+    assert limited["runtime_observed"] is False
+
+
+def test_elf_section_names_checked_even_for_segment_queries() -> None:
+    pytest.importorskip("elftools")
+    data = bytearray(elf_fixture())
+    start = len(data)
+    data.extend(bytes(128))
+    struct.pack_into("<Q", data, 40, start)
+    struct.pack_into("<HH", data, 60, 2, 1)
+    struct.pack_into("<IIQQQQIIQQ", data, start + 64, 0, 3, 0, 0, 0x200, 1, 0, 0, 1, 0)
+    query = {"query": "map", "address_kind": "file", "address": 0x1010}
+    mapped = native.review(bytes(data), query)
+    assert mapped["state"] == "ok"
+    assert mapped["mappings"] == [{"elf_va": 0x4010, "file_offset": 0x1010, "file_backed": True}]
+    struct.pack_into("<H", data, 62, 2)
+    with pytest.raises(ValueError, match="^invalid_elf_section_name_index$"):
+        native.review(bytes(data), query)
+    struct.pack_into("<H", data, 62, 1)
+    struct.pack_into("<I", data, start + 68, 1)
+    with pytest.raises(ValueError, match="^invalid_elf_section_name_table$"):
+        native.review(bytes(data), query)
+
+
+def test_isolated_elf_review_reports_actual_platform_coverage(tmp_path: Path) -> None:
+    pytest.importorskip("elftools")
+    task = {"id": "elf", "kind": "native", "query": "map", "address_kind": "elf_va", "address": 0x4010}
+    detail = runner.isolated_review(elf_fixture(), task, tmp_path)
+    assert detail["runtime_observed"] is False
+    if sys.platform == "darwin":
+        assert detail["state"] == "unsupported"
+        assert detail["reason_codes"] == ["platform_memory_limit_unavailable"]
+        assert "mappings" not in detail
+        return
+    assert detail["state"] == "ok"
+    assert detail["mappings"] == [{"elf_va": 0x4010, "file_offset": 0x1010, "file_backed": True}]
+    assert detail["process_isolation"] == {
+        "ownership_complete": True, "termination_complete": True, "memory_limit_enforced": True,
+    }
 
 
 def test_elf_mapping_keeps_bss_without_fabricated_file_offset():

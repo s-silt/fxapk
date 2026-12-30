@@ -95,6 +95,26 @@ DEX entry keeps extracted findings with partial coverage and disables indexing f
 that run, even with exit code 0. Timeouts, nonzero exits and truncated sources cannot
 reuse or replace a complete index. Synthetic fixtures do not establish device compatibility.
 
+The forensic lock and Flutter plugin both pin pyelftools 0.33. Pair the previous
+lock and plugin to reproduce 0.32. Core commands still install separately. ELF
+review covers static data only. Retain input and receipt hashes and compare bit
+width, byte order, segments, file offsets, virtual addresses and limitations.
+Check truncation, damage, budget exhaustion and missing dependencies separately.
+
+Androguard stays at `>=4.1,<5`, locked to 4.1.4. For the next major version,
+use identical APKs and record both environments and input hashes. Blank cells
+mean untested. Explain additions, losses and changed locations.
+
+| Area | What to compare | 4.1.4 | Candidate | Difference and retest |
+|---|---|---|---|---|
+| Manifest | Package, permissions, components, exported flags | | | |
+| AXML | Namespaces, attributes, parse failures, resource references | | | |
+| DEX | Class and method signatures per DEX, ordinal, failed shards | | | |
+| Strings | Raw text, encoding, repeated locations and source DEX | | | |
+
+Keep Capstone 5.0.9 and Unicorn 2.1.4 pinned. Verify decoding and isolated
+execution separately from parser compatibility.
+
 The optional `jadx` extra uses the lock's tree-sitter 0.27.0 and tree-sitter-java
 0.23.5 for Java AST checks. Compare bindings 0.25.2, 0.26.0, 0.26.1 and 0.27.0.
 Regex remains the default. Check `structure_backend` and `structure_backend_reason`

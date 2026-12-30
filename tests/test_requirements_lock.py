@@ -177,6 +177,16 @@ def test_explicit_upper_bound_rejects_point_exclusion() -> None:
     assert not _has_explicit_upper_bound(SpecifierSet(">=4.1,<6"), "5")
 
 
+def test_pyelftools_lock_matches_flutter_and_review() -> None:
+    plugin = _ROOT / "plugins" / "fxapk-flutter" / "pyproject.toml"
+    deps = tomllib.loads(plugin.read_text(encoding="utf-8"))["project"]["dependencies"]
+    flutter, = [req for req in map(Requirement, deps) if _normalize(req.name) == "pyelftools"]
+    review, = [req for req in _declared_requirements()["optional:review"] if _normalize(req.name) == "pyelftools"]
+    locked = _locked_versions()["pyelftools"]
+    assert _pinned_version(flutter) == locked
+    assert review.specifier.contains(locked)
+
+
 def test_androguard_lock_agrees_with_the_pyproject_upper_bound() -> None:
     """锁住的 androguard 必须落在 pyproject 声明的大版本区间内。
 

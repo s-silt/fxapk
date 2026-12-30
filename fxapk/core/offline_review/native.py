@@ -12,20 +12,34 @@ def review(data: bytes, options: dict) -> dict:
     from elftools.elf.elffile import ELFFile
     from elftools.elf.sections import SymbolTableSection
 
-    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] not in {1, 2} or data[5] not in {1, 2}:
+    if len(data) < 16 or data[:4] != b"\x7fELF" or data[4] not in {1, 2} or data[5] not in {1, 2}:
         raise ValueError("invalid_elf_header")
     endian = "<" if data[5] == 1 else ">"
     bits = 64 if data[4] == 2 else 32
-    header = struct.unpack_from(endian + ("HHIQQQIHHHHHH" if bits == 64 else "HHIIIIIHHHHHH"), data, 16)
-    phoff, shoff, phsize, phnum, shsize, shnum = header[4], header[5], header[8], header[9], header[10], header[11]
+    layout = struct.Struct(endian + ("HHIQQQIHHHHHH" if bits == 64 else "HHIIIIIHHHHHH"))
+    if len(data) < 16 + layout.size:
+        raise ValueError("invalid_elf_header")
+    header = layout.unpack_from(data, 16)
+    phoff, shoff = header[4:6]
+    ehsize, phsize, phnum, shsize, shnum, shstrndx = header[7:]
+    if data[6] != 1 or header[2] != 1:
+        raise ValueError("invalid_elf_version")
+    if not 16 + layout.size <= ehsize <= len(data):
+        raise ValueError("invalid_elf_header_size")
     if phnum == 65535 or (shoff and shnum == 0) or phnum > 4096 or shnum > 4096:
         return result("unsupported", ["extended_or_excessive_elf_tables"])
+    if (phnum and phoff < ehsize) or (shnum and shoff < ehsize):
+        raise ValueError("elf_table_overlaps_header")
+    if shstrndx and shstrndx >= shnum:
+        raise ValueError("invalid_elf_section_name_index")
     if (phnum and phsize != (56 if bits == 64 else 32)) or (shnum and shsize != (64 if bits == 64 else 40)):
         raise ValueError("invalid_elf_table_entry_size")
     if phoff + phsize * phnum > len(data) or shoff + shsize * shnum > len(data):
         raise ValueError("elf_table_outside_file")
     for index in range(shnum):
         section_header = struct.unpack_from(endian + ("IIQQQQIIQQ" if bits == 64 else "IIIIIIIIII"), data, shoff + index * shsize)
+        if shstrndx and index == shstrndx and section_header[1] != 3:
+            raise ValueError("invalid_elf_section_name_table")
         if section_header[2] & 0x800:
             return result("unsupported", ["compressed_elf_sections"])
         if section_header[1] != 8 and section_header[4] + section_header[5] > len(data):
