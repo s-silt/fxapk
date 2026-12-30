@@ -119,7 +119,7 @@ Windows 使用每个环境下的 `Scripts\python.exe`。保留两份安装日志
 发版前用真实样本对上一个标签做一次离线对照：
 
 ```bash
-python tools/release_baseline_diff.py --base v2.12.1 --sample <样本1> --sample <样本2> --out <目录>
+python tools/release_baseline_diff.py --base v2.12.2 --sample <样本1> --sample <样本2> --out <目录>
 ```
 
 - 基准版本由 `git archive` 导出到临时目录，不动工作树；两边都只跑 `analyze --offline`，子进程拦截全部套接字调用与 adb / frida 等外部工具。
