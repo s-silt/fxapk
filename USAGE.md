@@ -92,6 +92,12 @@
 
 两份报告各自明确的包名不同、同一报告内两处包名冲突，或至少有一个有效包名但另有无效记录时，命令会在标准错误流提醒：这是报告内容对比，不是同一应用的版本变化。提示不带包名原值，也不改变默认标准输出 JSON。
 
+线索按 `(category, value)` 配对。普通模式和 `--report-details` 都会输出 `leads.changed`。例如，同一域名从甲服务商改向乙服务商调证时，增删均为 0，`summary.leads_changed` 为 1。该行 `fields.where_to_request` 给出两侧的值和字段状态。主体、接收方与运营者应分别核实。
+
+- `old`、`new` 保存报告记录，`old_effective`、`new_effective` 分别按各自的证据范围、准入和上传回执重算。查看 `fields.effective_advice`、`evidence_admission` 和 `signals` 了解升降原因。对比不会改写报告。新增和移除的投影按下标对应 `added_effective` 和 `removed_effective`。
+- 同键多条时仅用双方唯一对应的观测坐标配对。其余冲突保留两侧记录，列入 `leads.incomparable`。`summary.leads_incomparable` 按组计数，`leads.accounting` 按原始行数核对每侧的已配对、单侧和不可比项。`context` 分别保留报告中可用的样本、版本、受限主张和观测窗口。
+- `corpus regress --json` 的每个样本用 `lead_changes` 列出增删、升降档、接收方变化、证据资格丢失和不可比数，`items` 用编号及字段名定位变化。等量升降也进入默认列表。报告校验失败或版本出处冲突时该项为 `null`。未变化的样本用 `--all` 查看。查看原值时在本地对两份报告运行 `diff`，其输出未经脱敏。
+
 加上 `--report-details` 才输出下面这些字段，默认保留既有顶层字段。
 
 `manifest_declarations` 仅在两份报告的明确包名一致时比较已读到的数值 `min_sdk` 和 `target_sdk`。每项单独判断；任一侧缺少可靠数值，或该侧的 APK 校验失败、清单不可信，该字段标记 `not_observed`；即使报告留有数字也不参与比较，不会套默认值。相同包名也不证明两份 APK 来自同一签名者。

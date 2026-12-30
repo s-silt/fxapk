@@ -1572,6 +1572,7 @@ def corpus_regress_cmd(
                     "is_hardened": [d.hardened_from, d.hardened_to],
                     "counts": [d.counts_from, d.counts_to],
                     "advice": [d.advice_from, d.advice_to],
+                    "lead_changes": d.lead_changes,
                     "visibility": [d.visibility_from, d.visibility_to],
                     **(
                         {"invalid_visibility_sides": d.invalid_visibility_sides}
@@ -1646,6 +1647,16 @@ def corpus_regress_cmd(
                 typer.echo(f"    计数 {d.counts_from} → {d.counts_to}")
             if d.advice_from != d.advice_to:
                 typer.echo(f"    线索分档 {d.advice_from} → {d.advice_to}")
+            if changes := d.lead_changes:
+                if changes["status"] == "not_compared":
+                    typer.echo(f"    线索不可比（{changes['items'][0]['reason']}）")
+                else:
+                    typer.echo(
+                        f"    线索新增 {changes['added']}，删除 {changes['removed']}，变化 {changes['changed']}，"
+                        f"升档 {changes['promoted']}，降档 {changes['demoted']}，"
+                        f"接收方变化 {changes['recipient_changed']}，证据资格丢失 {changes['eligibility_lost']}，"
+                        f"不可比 {changes['incomparable']}"
+                    )
             if d.hardened_from != d.hardened_to:
                 typer.echo(f"    加固判定 {d.hardened_from} → {d.hardened_to}")
             if not d.invalid_visibility_sides and d.visibility_changed:

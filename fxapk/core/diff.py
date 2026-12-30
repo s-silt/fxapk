@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Literal, NamedTuple, TypedDict
 
+from fxapk.core.lead_changes import compare_leads
 from fxapk.core.visibility import manifest_observation_unavailable
 
 
@@ -202,8 +203,9 @@ _META_TRACKED: tuple[str, ...] = (
 )
 
 
-def _lead_key(d: dict) -> tuple[str, str]:
-    return (str(d.get("category", "")), str(d.get("value", "")))
+def diff_leads(old: dict, new: dict) -> dict:
+    comparison = _comparison(old.get("leads", _ABSENT), new.get("leads", _ABSENT), ("category", "value"))
+    return compare_leads(old, new, comparison)
 
 
 def _endpoint_key(d: dict) -> tuple[str, str]:
@@ -288,12 +290,9 @@ def diff_reports(old: object, new: object) -> dict:
     """
     o = old if isinstance(old, dict) else {}
     n = new if isinstance(new, dict) else {}
-    lead_comparison = _comparison(o.get("leads", _ABSENT), n.get("leads", _ABSENT), ("category", "value"))
+    leads = diff_leads(o, n)
     endpoint_comparison = _comparison(o.get("endpoints", _ABSENT), n.get("endpoints", _ABSENT), ("value", "kind"))
     finding_comparison = _comparison(o.get("findings", _ABSENT), n.get("findings", _ABSENT), ("id",), ("description",))
-    leads = _diff_collection(o.get("leads"), n.get("leads"), _lead_key) if (
-        lead_comparison["status"] == "compared_report_values"
-    ) else {"added": [], "removed": []}
     endpoints = _diff_collection(o.get("endpoints"), n.get("endpoints"), _endpoint_key) if (
         endpoint_comparison["status"] == "compared_report_values"
     ) else {"added": [], "removed": []}
@@ -302,7 +301,7 @@ def diff_reports(old: object, new: object) -> dict:
     ) else {"added": [], "removed": [], "changed": []}
     meta_changes = _diff_meta(o.get("meta"), n.get("meta"))
     return {
-        "leads": {**leads, "comparison": lead_comparison},
+        "leads": leads,
         "endpoints": {**endpoints, "comparison": endpoint_comparison},
         "findings": {**findings, "comparison": finding_comparison},
         "meta_changes": meta_changes,
@@ -314,6 +313,9 @@ def diff_reports(old: object, new: object) -> dict:
         "summary": {
             "leads_added": len(leads["added"]),
             "leads_removed": len(leads["removed"]),
+            "leads_changed": leads["counts"]["changed"],
+            "leads_unchanged": leads["counts"]["unchanged"],
+            "leads_incomparable": leads["counts"]["incomparable"],
             "endpoints_added": len(endpoints["added"]),
             "endpoints_removed": len(endpoints["removed"]),
             "findings_added": len(findings["added"]),

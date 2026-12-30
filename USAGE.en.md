@@ -91,6 +91,12 @@ For each report, `diff` checks both `package_name` and `meta.package_name`. If o
 
 The command warns on stderr when two reports have different unambiguous package names, names conflict within either report, or a package record is invalid but at least one valid name is present. Such differences are report content, not version changes in the same app. These warnings do not include the recorded names or change the default stdout JSON.
 
+Both modes return `leads.changed` for matched `(category, value)` pairs. Moving a request from one recipient to another leaves additions and removals at zero and increments `summary.leads_changed`. Read `fields.where_to_request` for the two values and their field states. A recipient change does not establish operator identity.
+
+- Compare `old` and `new` with `old_effective` and `new_effective`. Each side applies its own evidence scope, admission and upload receipts. Inspect `fields.effective_advice`, `evidence_admission` and `signals` for the basis of a change. Reports are read-only. Entries in `added_effective` and `removed_effective` follow the corresponding original rows.
+- Duplicate keys require an unambiguous match on observation coordinates. Remaining conflicts retain both sets of rows in `leads.incomparable`. The summary counts groups. `leads.accounting` counts paired, one-sided and incomparable rows per side. `context` retains available sample, revision, blocked claims and observation window data separately.
+- In `corpus regress --json`, each sample's `lead_changes` includes additions, removals, promotions, demotions, recipient changes, lost eligibility and incomparable groups. Its `items` use opaque identifiers and field names. Equal numbers of promotions and demotions still appear by default. Failed report checks and conflicting version provenance yield `null`. Use `--all` to include unchanged samples. Run `diff` locally on the two reports for unredacted values.
+
 Use `--report-details` to include the fields below. Without it, the top-level keys stay unchanged.
 
 `manifest_declarations` compares numeric `min_sdk` and `target_sdk` values read from reports whose unambiguous package names match. Each field is evaluated separately. If either side lacks a reliable number, or its Manifest is untrustworthy (for example, APK validation failed), the field is `not_observed`. Even a recorded number from that side is not compared, and no default is substituted. Matching package names do not prove matching signers.

@@ -128,6 +128,21 @@ python tools/release_baseline_diff.py --base v2.12.2 --sample <样本1> --sample
 - 确属计划内去掉的条目，把输出里的条目编号连同原因写进 JSON（`{"<编号>": "<原因>"}`），用 `--allow-removed` 传入。
 - 默认只打印取值的长度与摘要前缀；`--show-values` 打印原值，输出只留本机。样本与对照结果不入库。
 
+### 逐项复核调证变化
+
+原命令保留离线双树和删除门禁。用可重复的 `--report-pair OLD NEW` 另行复核两份既有报告，例如包含服务商、动态或网页材料的报告。每对的 `meta.sample_sha256` 必须一致并匹配本轮某个 `--sample` 文件。两侧按同一套规则比较，分开记录 `samples` 与 `report_pairs`，各轮观测独立。
+
+```bash
+python tools/release_baseline_diff.py --base HEAD --sample fixture.apk --report-pair old.json new.json --strict-review --out first
+python tools/release_baseline_diff.py --base HEAD --sample fixture.apk --report-pair old.json new.json --strict-review --recheck first <上次保存的摘要> --decisions decisions.json --out checked
+```
+
+新增建议调证、升档、接收方变化、证据减弱而原建议未降及无法配对的线索进入复核。普通新增只列示。旧四元组删除仍独立报警，`--allow-removed` 不能代替逐项复核。默认保留原退出码。使用 `--strict-review` 时仅剩未决项返回 4，已知回退或明确拒绝返回 1，输入或执行错误返回 2，其余返回 0。
+
+首次分析后，独立留存命令打印的 `baseline-diff.json` SHA-256 和原目录。在本机核对该文件的 `lead_review` 及两侧原件，跨环境分享仅使用 `lead-review.json` 中的编号、状态和计数。决定文件按完整编号登记，例如 `{"<64位编号>":{"decision":"accept","review_id":"fixture-01","reason":"已逐条核对两侧原件"}}`。拒绝用 `reject`，空理由、重复键和通配编号无效。
+
+`--recheck` 只重读原分析目录，重复提供相同的样本、基准和有序报告对，另选空输出目录。复核绑定样本、版本与源码、规则、两侧报告及运行摘要。输入或执行树不符时重新分析。保留原始分析回执，复核结果不能替代一次新的双树执行。
+
 ## JADX 报告固定回归
 
 走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。

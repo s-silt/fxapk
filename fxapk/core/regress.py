@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from fxapk.core import corpus
-from fxapk.core.evidence_scope import (
-    project_serialized_closure,
-    project_serialized_leads,
-)
+from fxapk.core.diff import diff_leads
+from fxapk.core.evidence_scope import project_serialized_closure
+from fxapk.core.integrity import sha256_canonical_json
+from fxapk.core.lead_changes import effective_counts
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ class SampleDiff:
     unreadable_report_sides: tuple[str, ...] = ()
     #: Only the visibility dimension is unavailable on these readable report sides.
     invalid_visibility_sides: tuple[str, ...] = ()
+    lead_changes: dict | None = None
 
     @property
     def comparison_blocked(self) -> bool:
@@ -113,6 +114,7 @@ class SampleDiff:
     def changed(self) -> bool:
         return bool(
             self.findings_added or self.findings_removed or self.notes
+            or (self.lead_changes and self.lead_changes["items"])
             or self.counts_from != self.counts_to
             or self.advice_from != self.advice_to
             or self.visibility_changed
@@ -146,13 +148,25 @@ def advice_counts(report: dict | None) -> dict[str, int] | None:
     """
     if not isinstance(report, dict):
         return None
-    leads = report.get("leads")
-    if not isinstance(leads, list):
-        return None
-    c: Counter[str] = Counter()
-    for lead in project_serialized_leads(report):
-        c[str(lead.get("advice") or "(空)")] += 1
-    return dict(c)
+    return effective_counts(report)
+
+
+def _lead_summary(section: dict) -> dict:
+    items = []
+    for kind in ("added", "removed", "changed", "incomparable"):
+        for row in section[kind]:
+            item: dict[str, Any] = {"kind": kind}
+            if "category" in row:
+                key = [row["category"], row["value"]]
+                if kind == "changed" and row["matched_by"] == "occurrence":
+                    key.append(row["matched_occurrences"])
+                item["id"] = sha256_canonical_json(key)[:16]
+            if kind == "changed":
+                item.update(fields=sorted(row["fields"]), signals=row["signals"])
+            elif kind == "incomparable":
+                item["reason"] = row["reason"]
+            items.append(item)
+    return {**section["counts"], "status": section["comparison"]["status"], "items": items}
 
 
 def _closure_status(report: dict | None) -> str | None:
@@ -319,8 +333,6 @@ def diff_versions(
             hardened_to=eb.get("is_hardened") if rb is not None else None,
             counts_from=_safe_counts(ea) if ra is not None else {},
             counts_to=_safe_counts(eb) if rb is not None else {},
-            advice_from=advice_counts(ra),
-            advice_to=advice_counts(rb),
             # ★读报告全文而非 manifest 投影：upsert 按主键幂等跳过，存量行在 reindex 前没有
             #   visibility 字段，信投影会把「老行没记」读成「没有受限主张」。与 advice_counts 同路径。
             visibility_from=visibility_a,
@@ -336,10 +348,17 @@ def diff_versions(
                 side for side, report in (("from", ra), ("to", rb)) if report is None
             ),
         )
-        if not d.comparison_blocked:
+        section = None
+        if not d.comparison_blocked and ra is not None and rb is not None:
             fa, fb = _safe_finding_ids(ea), _safe_finding_ids(eb)
             d.findings_added = sorted(fb - fa)
             d.findings_removed = sorted(fa - fb)
+            section = diff_leads(ra, rb)
+            d.lead_changes = _lead_summary(section)
+        if section is not None and "advice_counts" in section:
+            d.advice_from, d.advice_to = section["advice_counts"]
+        else:
+            d.advice_from, d.advice_to = advice_counts(ra), advice_counts(rb)
         d.notes = _direction_notes(d)
         diffs.append(d)
 
@@ -526,6 +545,11 @@ def _summarize(
         "advice_unreadable": unreadable,
         "advice_investigate_from": inv_from,
         "advice_investigate_to": inv_to,
+        "lead_changes": {
+            key: sum(d.lead_changes[key] for d in qualified if d.lead_changes is not None)
+            for key in ("added", "removed", "changed", "unchanged", "promoted", "demoted",
+                        "recipient_changed", "eligibility_lost", "incomparable")
+        },
         "became_analyzable": sum(1 for d in qualified if any("由分析失败转为可分析" in n for n in d.notes)),
         "became_unanalyzable": sum(1 for d in qualified if any("由可分析转为分析失败" in n for n in d.notes)),
         "closure_downgraded": sum(d.closure_downgraded for d in diffs),
