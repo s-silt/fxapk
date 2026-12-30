@@ -3,6 +3,23 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## 2.12.2
+
+### 上传配置失效后的线索重算
+- 上传配置结果失效或撤回后，`digest` 与 HTML 按剩余证据重算线索，不再沿用已撤回证据的排序与上下文；离线说明继续保留。
+
+### 动态抓包与 JADX
+- TShark 明文 HTTP 解析遇到缺字段或非零退出时保留可信部分，按输入记入 `capture_signals.tshark_http`（退出码、请求数与缺口），并区分空抓包、工具缺失与解析失败。
+- 显式指定 mitmproxy 虚拟环境的 `mitmdump` 时，用同环境 Python 在独立进程只读解析已保存会话（限时 60 秒、输出上限 64 MiB），状态记入 `capture_signals.mitm_reader`；配置错误时不借用 PATH 上的同名程序。未指定虚拟环境时沿用原有读取方式。
+- JADX 复用索引前先校验；离线验证基线更新为 TShark 4.6.11、JADX 1.5.7 与 mitmproxy 12.3.2，见 [TOOLCHAIN.md](tools/TOOLCHAIN.md)。
+
+### 自检与取证锁
+- `selfcheck` 标明各外部工具的来源（工具配置、当前环境、PATH 或插件包）。
+- 新增取证锁独立漏洞审计 `tools/audit_lock.py`；`requirements.lock` 升级 cryptography 51.0.1、urllib3 2.8.1 与 certifi。核心包 `pyproject.toml` 依赖声明不变。
+
+### 发行与打包清单
+- 核心版本升级为 `2.12.2`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI。
+
 ## 2.12.1
 
 ### 上传配置候选地址并入常规分析
