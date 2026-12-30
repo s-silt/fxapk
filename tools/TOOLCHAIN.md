@@ -100,6 +100,14 @@ JADX 对照使用 1.5.6 和 1.5.7 CLI。独立 Java 运行时和编译器都使�
 即使退出码为 0，只要日志报告 DEX 条目不可读，仍保留发现、标为部分覆盖并停用本轮索引。
 超时、非零退出、源码截断等不完整结果不能复用或覆盖完整索引。离线合成样本不证明真机兼容。
 
+可选 `jadx` extra 的 Java AST 后端锁定 tree-sitter 0.27.0、tree-sitter-java 0.23.5。
+升级对照覆盖绑定 0.25.2、0.26.0、0.26.1、0.27.0。默认正则路径保持不变，显式请求
+AST 后通过 `structure_backend` 和 `structure_backend_reason` 区分实际解析、全局和逐文件回退。
+
+设备工具候选为 Platform-Tools 37.0.3、scrcpy 5.2，以及独立环境中的 Frida 17.32.3、
+frida-tools 14.13.2 和 frida-dexdump 2.0.1。主机对照不改变 `toolchain-requirements.txt`。
+切换前按[设备验收](../DEVICE-ACCEPTANCE.md)分项复核，显式选择 adb 可避免误用投屏包自带的版本。
+
 设备端 frida-server 应与主机 Frida 版本匹配，并在获授权的测试设备上确认 root、枚举、
 native attach 和 Java bridge。安装工具不应顺带升级另一台设备或替换其系统 tcpdump；
 主机版本检查不等于动态稳定性测试。

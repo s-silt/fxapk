@@ -124,9 +124,45 @@ def test_unsupported_version_falls_back(java_root, monkeypatch, fresh_backend) -
     assert result.structure_backend == "regex_fallback"
 
 
+@pytest.mark.parametrize("dist, version", [("tree-sitter", "0.27.1"), ("tree-sitter-java", "0.24.0")])
+def test_next_unverified_release_falls_back(java_root, monkeypatch, fresh_backend, dist, version) -> None:
+    versions = {"tree-sitter": "0.27.0", "tree-sitter-java": "0.23.5", dist: version}
+    monkeypatch.setattr(jadx_ast.importlib.metadata, "version", versions.__getitem__)
+    result = scan_java_sources(
+        java_root, [], lineage=_lineage(), limits=Limits(), structure_backend="tree_sitter"
+    )
+    assert result.structure_backend == "regex_fallback"
+    assert result.structure_backend_reason == f"unsupported:{dist}"
+
+
+def test_broken_binding_reports_load_failure(java_root, monkeypatch, fresh_backend) -> None:
+    versions = {"tree-sitter": "0.27.0", "tree-sitter-java": "0.23.5"}
+    monkeypatch.setattr(jadx_ast.importlib.metadata, "version", versions.__getitem__)
+    original = importlib.import_module
+
+    def load(name: str, package: str | None = None):
+        if name == "tree_sitter":
+            raise OSError("missing shared library")
+        return original(name, package)
+
+    monkeypatch.setattr(jadx_ast.importlib, "import_module", load)
+    baseline = scan_java_sources(java_root, [], lineage=_lineage(), limits=Limits())
+    result = scan_java_sources(
+        java_root, [], lineage=_lineage(), limits=Limits(), structure_backend="tree_sitter"
+    )
+    assert result.structure_backend == "regex_fallback"
+    assert result.structure_backend_reason == "load_failed:OSError"
+    assert result.structure == baseline.structure
+
+
 def _require_backend() -> None:
-    if not jadx_ast.backend_status().available:
-        pytest.skip("optional fxapk[jadx] backend not installed")
+    for dist in ("tree-sitter", "tree-sitter-java"):
+        try:
+            importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            pytest.skip(f"optional dependency missing: {dist}")
+    status = jadx_ast.backend_status()
+    assert status.available, status
 
 
 def test_ast_backend_declarations(java_root, fresh_backend) -> None:
@@ -145,6 +181,51 @@ def test_ast_backend_declarations(java_root, fresh_backend) -> None:
     run = next(m for m in outer["methods"] if m["name"] == "run")  # type: ignore[union-attr]
     assert run["start_line"] == 5
     assert [c["callee"] for c in run["calls"]] == ["helper"]
+
+
+def test_ast_utf8_overload_coordinates(java_root, fresh_backend) -> None:
+    _require_backend()
+    source = """package com.example;
+class Outer {
+    String label = "中文☕";
+    void add(String s) { use("多字节"); }
+    void add(int n) {
+        use(n);
+    }
+    static class Inner {
+        Inner() { emit("行"); }
+    }
+}
+"""
+    (java_root / "com" / "example" / "Outer.java").write_text(source, encoding="utf-8")
+    result = scan_java_sources(
+        java_root, [], lineage=_lineage(), limits=Limits(), structure_backend="tree_sitter"
+    )
+    assert result.structure_backend == "tree_sitter"
+    assert len(result.structure) == 2
+    assert sorted(
+        (cls["name"], method["name"], method["arity"], method["start_line"], method["end_line"],
+         [(call["callee"], call["line"]) for call in method["calls"]])
+        for cls in result.structure
+        for method in cls["methods"]
+    ) == [
+        ("com.example.Outer", "add", 1, 4, 4, [("use", 4)]),
+        ("com.example.Outer", "add", 1, 5, 7, [("use", 6)]),
+        ("com.example.Outer$Inner", "<init>", 0, 9, 9, [("emit", 9)]),
+    ]
+
+
+def test_ast_node_budget_preserves_regex_structure(java_root, monkeypatch, fresh_backend) -> None:
+    _require_backend()
+    baseline = scan_java_sources(java_root, [], lineage=_lineage(), limits=Limits())
+    monkeypatch.setattr(jadx_ast, "_NODES_PER_BYTE", 0)
+    monkeypatch.setattr(jadx_ast, "_NODE_BUDGET_FLOOR", 1)
+    result = scan_java_sources(
+        java_root, [], lineage=_lineage(), limits=Limits(), structure_backend="tree_sitter"
+    )
+    assert result.structure_backend == "tree_sitter_partial_fallback"
+    assert result.structure_backend_reason.endswith("fallback_files=1")
+    assert result.structure == baseline.structure
 
 
 def test_ast_evidence_is_raw_and_bounded(fresh_backend) -> None:
@@ -186,11 +267,13 @@ def test_syntax_error_file_falls_back_per_file(tmp_path, fresh_backend) -> None:
     root = tmp_path / "src"
     root.mkdir()
     (root / "Broken.java").write_text("class Broken { void f() { if ( } }\n", encoding="utf-8")
+    (root / "Outer.java").write_text(_SOURCE, encoding="utf-8")
     result = scan_java_sources(
         root, [], lineage=_lineage(), limits=Limits(), structure_backend="tree_sitter"
     )
     assert result.structure_backend == "tree_sitter_partial_fallback"
     assert result.structure_backend_reason.endswith("fallback_files=1")
+    assert ("com.example.Outer", "run", 2) in _methods(result)
 
 
 def test_v1_cache_rejects_ast_derived_scans(tmp_path) -> None:

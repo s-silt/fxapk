@@ -23,7 +23,7 @@
 写成"全部明确为 False 才算否定"会让这两类退回保留 contact，等于把过度断言放回来。
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from enum import Enum
 
 
@@ -33,7 +33,29 @@ __all__ = [
     "verdict_for_endpoint",
     "verdict_for_carriers",
     "is_denied",
+    "frida_compatibility",
 ]
+
+
+def frida_compatibility(
+    requested: bool, versions: Mapping[str, object], probe: Mapping[str, object],
+) -> dict[str, object]:
+    if not requested:
+        return {"status": "not_requested"}
+    device_match = probe.get("device_match_ok")
+    version_match = versions.get("version_match_ok")
+    if device_match is False:
+        status = "wrong_device"
+    elif version_match is False:
+        status = "version_mismatch"
+    elif (
+        device_match is True and version_match is True
+        and versions.get("python_version") and versions.get("tools_version")
+    ):
+        status = "matched"
+    else:
+        status = "unverified"
+    return {**versions, "device_match_ok": device_match, "status": status}
 
 
 class AttributionVerdict(str, Enum):

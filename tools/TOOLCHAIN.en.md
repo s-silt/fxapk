@@ -95,6 +95,17 @@ DEX entry keeps extracted findings with partial coverage and disables indexing f
 that run, even with exit code 0. Timeouts, nonzero exits and truncated sources cannot
 reuse or replace a complete index. Synthetic fixtures do not establish device compatibility.
 
+The optional `jadx` extra uses the lock's tree-sitter 0.27.0 and tree-sitter-java
+0.23.5 for Java AST checks. Compare bindings 0.25.2, 0.26.0, 0.26.1 and 0.27.0.
+Regex remains the default. Check `structure_backend` and `structure_backend_reason`
+for the selected parser and any global or per-file fallback.
+
+Device candidates are Platform-Tools 37.0.3, scrcpy 5.2, and a separate environment
+with Frida 17.32.3, frida-tools 14.13.2 and frida-dexdump 2.0.1. Host checks leave
+`toolchain-requirements.txt` unchanged. Select adb explicitly to avoid using a
+copy bundled with scrcpy. Follow the [device checklist](../DEVICE-ACCEPTANCE.md)
+before adopting a new combination.
+
 Match the device's frida-server to the host Frida version, confirm root, and test
 enumeration, native attach and Java bridge operation on an authorized test device.
 Do not upgrade another device or replace its system tcpdump as an installation

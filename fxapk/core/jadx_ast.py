@@ -16,7 +16,7 @@ from functools import lru_cache
 
 #: 支持的版本区间 [min, max)；与 pyproject 的 jadx extra 一致。
 _SUPPORTED = {
-    "tree-sitter": ((0, 23), (0, 26)),
+    "tree-sitter": ((0, 23), (0, 27, 1)),
     "tree-sitter-java": ((0, 23), (0, 24)),
 }
 _TYPE_DECLS = frozenset(

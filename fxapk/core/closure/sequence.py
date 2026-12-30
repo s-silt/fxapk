@@ -65,6 +65,8 @@ def evaluate_sequence(
         raw = row.get('quality_after_merge')
         raw = dict(raw) if isinstance(raw, Mapping) else {}
         raw.pop('sequence_rounds', None)
+        if isinstance(row.get('frida_compatibility'), Mapping):
+            raw['frida_compatibility'] = row['frida_compatibility']
         digest = row.get('runtime_report_sha256')
         sample_hash = row.get('sample_sha256')
         sample_bound = (_is_sha64(sample_hash)

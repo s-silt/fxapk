@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ class Preview:
         assert env["ADB"] == "/trusted/tools/adb.exe"
         assert env["ANDROID_SERIAL"] == SERIAL
         assert max_processes is None
+        self.ended = False
         return self
 
     def poll(self) -> int | None:
@@ -90,6 +93,78 @@ def test_disabled_preview_skips_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools, "adb_path", lambda: pytest.fail("disabled mirror looked up adb"))
     with mirror.mirror_session(None, enabled=False) as selected:
         assert selected is None
+
+
+@pytest.mark.real_adb_path
+@pytest.mark.parametrize("missing", [None, "adb", "scrcpy"])
+def test_mirror_uses_configured_pair_despite_bundled_adb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str | None,
+) -> None:
+    host = tmp_path / "platform tools"
+    viewer = tmp_path / "viewer"
+    host.mkdir()
+    viewer.mkdir()
+    adb, scrcpy = host / "adb.exe", viewer / "scrcpy.exe"
+    for file in (adb, scrcpy, viewer / "adb.exe"):
+        file.touch(mode=0o755)
+    config = tmp_path / "fxapk-tools.json"
+    config.write_text(json.dumps({
+        "schema": 1, "tools": {"adb": str(adb), "scrcpy": str(scrcpy)},
+    }), encoding="utf-8")
+    if missing:
+        (adb if missing == "adb" else scrcpy).unlink()
+    monkeypatch.setattr(tools, "_toolchain_file", lambda: config)
+    monkeypatch.delenv("FXAPK_NO_DEVICE_PROBE", raising=False)
+    monkeypatch.setenv("PATH", str(viewer))
+    monkeypatch.setenv("ADB", str(viewer / "adb.exe"))
+    probes: list[list[str]] = []
+    launches: list[tuple[str, str, str]] = []
+
+    def devices(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        probes.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, f"List of devices attached\n{SERIAL}\tdevice\n")
+
+    def launch(cmd: list[str], *, env: dict[str, str], **kwargs: Any) -> Preview:
+        launches.append((cmd[0], env["ADB"], env["ANDROID_SERIAL"]))
+        return Preview()
+
+    monkeypatch.setattr(device.subprocess, "run", devices)
+    monkeypatch.setattr(mirror.OwnedProcessSession, "start", launch)
+    with mirror.mirror_session(SERIAL, enabled=True) as selected:
+        assert selected == SERIAL
+    assert probes == ([] if missing else [[str(adb), "devices"]])
+    assert launches == ([] if missing else [(str(scrcpy), str(adb), SERIAL)])
+    assert os.environ["ADB"] == str(viewer / "adb.exe")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_owned_viewer_process_reaped_on_close_and_cancel(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    monkeypatch.setattr(device, "_online_serials_quiet", lambda: [SERIAL])
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb.exe")
+    monkeypatch.setattr(tools, "executable_path", lambda name: "scrcpy.exe")
+    start = mirror.OwnedProcessSession.start
+    sessions: list[mirror.OwnedProcessSession] = []
+
+    def launch(cmd: list[str], **kwargs: Any) -> mirror.OwnedProcessSession:
+        code = "import sys; print('Texture: 320x240', flush=True); sys.stdin.readline()"
+        session = start([sys.executable, "-I", "-c", code], **kwargs)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(mirror.OwnedProcessSession, "start", launch)
+    if cancel:
+        with pytest.raises(KeyboardInterrupt):
+            with mirror.mirror_session(SERIAL, enabled=True, wait_for_frame=True):
+                assert len(sessions) == 1 and sessions[0].is_alive()
+                raise KeyboardInterrupt
+    else:
+        with mirror.mirror_session(SERIAL, enabled=True, wait_for_frame=True):
+            assert len(sessions) == 1 and sessions[0].is_alive()
+            sessions[0].send_line(b"close\n")
+            assert sessions[0]._proc.wait(timeout=5) == 0
+    assert sessions[0].closed and sessions[0].poll() is not None
 
 
 @pytest.mark.parametrize("code", [0, 1, 2])
@@ -203,6 +278,42 @@ def test_auto_shares_one_window_across_rounds_and_reaps_on_cancel(
         [] if cancel else [f"round{i}:{SERIAL}" for i in range(1, 4)]
     )
     assert len(preview.launches) == preview.reaped == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_batch_owns_one_preview_per_apk(
+    tmp_path: Path, preview: Preview, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    for name in ("first", "second"):
+        (tmp_path / f"{name}.apk").write_bytes(name.encode())
+    step = auto._step("test", "done", "")
+    observed: list[tuple[str, int, int]] = []
+
+    def static(*args: Any, **kw: Any) -> tuple:
+        report = Report(package_name=PACKAGE, meta={}, leads=[], endpoints=[], findings=[], analyzer_status=[])
+        return step, report, PACKAGE, [], "synthetic"
+
+    def collect(package: str, **kw: Any) -> tuple:
+        observed.append((kw["serial"], len(preview.launches), preview.reaped))
+        return step, ""
+
+    monkeypatch.setattr(auto, "_run_static", static)
+    monkeypatch.setattr(auto, "_run_doctor", lambda **kw: step)
+    monkeypatch.setattr(auto, "_ensure_root_frida_server", lambda **kw: None)
+    monkeypatch.setattr(auto, "_run_install_app", lambda *a, **kw: step)
+    monkeypatch.setattr(auto, "_run_unpack", lambda *a, **kw: (step, [], None))
+    monkeypatch.setattr(auto, "_run_capture", collect)
+    monkeypatch.setattr(auto, "_run_closure", lambda *a, **kw: (step, {"status": "partial"}, []))
+    monkeypatch.setattr(auto, "_write_reports", lambda *a, **kw: ["synthetic.json"])
+    monkeypatch.setattr(batch, "_run_correlation", lambda *a: [])
+    monkeypatch.setattr(batch.provision, "uninstall_app", lambda *a, **kw: {"ok": True})
+    result = batch.run_folder(
+        str(tmp_path), out_dir=str(tmp_path / "out"), serial=SERIAL, online=False, mirror=enabled,
+    )
+    assert result["summary"]["analyzed"] == 2
+    expected = [(SERIAL, 1, 0), (SERIAL, 2, 1)] if enabled else [(SERIAL, 0, 0)] * 2
+    assert observed == expected
+    assert len(preview.launches) == preview.reaped == (2 if enabled else 0)
 
 
 @pytest.mark.parametrize("command", ["batch", "auto", "capture"])

@@ -134,6 +134,9 @@ def run_rounds(package: str, *, report: Any, unpacked: bool, out_dir: str,
                 if not isinstance(result, Mapping) or result.get("status") not in ("done", "degraded", "skipped", "error"):
                     raise ValueError("invalid_capture_result")
                 record.update(status=result["status"], reason=str(result.get("reason") or ""), result=dict(result))
+                signals = result.get("capture_signals")
+                if isinstance(signals, Mapping) and isinstance(signals.get("frida_compatibility"), Mapping):
+                    record["frida_compatibility"] = dict(signals["frida_compatibility"])
                 if isinstance(result.get("ui_observations"), list):
                     record["ui_observations"] = [item for item in result["ui_observations"] if isinstance(item, Mapping)]
                 if result["status"] in ("done", "degraded", "error"):

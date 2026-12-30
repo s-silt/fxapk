@@ -9,10 +9,18 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from fxapk.core import device
-from fxapk.dynamic import doctor
+from fxapk.core.closure import evaluate_capture_quality
+from fxapk.dynamic import _capture_frida, doctor, runtime_evidence
+from fxapk.dynamic.capture_sequence import run_rounds
+from fxapk.dynamic.merge import merge_capture_quality
 
 _HEALTHY = device.DeviceNetworkState(
     connected=True, validated=True, assignment=device.NET_ASSIGN_DHCP,
@@ -243,3 +251,107 @@ def test_read_network_state_parses_healthy_dhcp(monkeypatch: Any) -> None:
     state = device.read_network_state("dev1")
     assert state.healthy is True
     assert state.assignment == device.NET_ASSIGN_DHCP
+
+
+@pytest.mark.parametrize(("observed", "version_ok", "expected"), [
+    ("synthetic-target", True, "matched"),
+    ("synthetic-other", True, "wrong_device"),
+    ("synthetic-target", False, "version_mismatch"),
+    (None, True, "unverified"),
+])
+def test_device_and_version_conflicts_remain_visible_after_merge(
+    tmp_path: Path, observed: str | None, version_ok: bool, expected: str,
+) -> None:
+    from tests.test_capture_sequence import report
+    from tests.test_capture_sequence_quality import complete
+
+    probe: dict[str, Any] = {}
+    _capture_frida._record_frida_device(SimpleNamespace(id=observed, type="usb"), "synthetic-target", probe)
+    if observed == "synthetic-other":
+        retry = SimpleNamespace(id="synthetic-target", type="usb")
+        _capture_frida._record_frida_device(retry, "synthetic-target", probe)
+    versions = {
+        "version_match_ok": version_ok, "host_version": "17.32.3", "python_version": "17.32.3",
+        "server_version": "17.32.3" if version_ok else "17.18.0", "tools_version": "14.13.2",
+    }
+    receipt = runtime_evidence.frida_compatibility(True, versions, probe)
+    assert receipt["status"] == expected
+    assert "synthetic-" not in json.dumps(receipt)
+    assert runtime_evidence.frida_compatibility(False, versions, probe) == {"status": "not_requested"}
+    row = complete(2)
+    signals = {"quality": row["quality_after_merge"], "frida_compatibility": receipt}
+    path = tmp_path / "runtime_report.json"
+    path.write_text(json.dumps({"capture_signals": signals}), encoding="utf-8")
+    quality = merge_capture_quality(report(), str(path))
+    limited = expected in ("wrong_device", "version_mismatch")
+    assert quality["dynamic_status"] == ("partial" if limited else "complete")
+    assert quality["frida_compatibility_status"] == expected
+    assert evaluate_capture_quality(quality) == quality
+    assert quality["bidirectional_target_count"] == 1
+    row["frida_compatibility"] = receipt
+    proof = evaluate_capture_quality({"sequence_rounds": [row]})
+    assert proof["proof_round_refs"] == ([] if limited else ["round-1"])
+    if limited:
+        assert expected in quality["reason"]
+        assert proof["dynamic_status"] == "partial"
+
+
+def test_version_warning_does_not_erase_independent_floor_proof() -> None:
+    quality = evaluate_capture_quality({
+        "business_candidate_count": 1, "target_attributed_count": 1,
+        "bidirectional_floor_count": 1, "bidirectional_target_count": 1,
+        "frida_compatibility": {"status": "version_mismatch"},
+    })
+    assert quality["frida_compatibility_status"] == "version_mismatch"
+    assert quality["dynamic_status"] == "complete"
+    assert evaluate_capture_quality(quality) == quality
+    wrong_device = evaluate_capture_quality({
+        "quality": quality, "frida_compatibility": {"status": "wrong_device"},
+    })
+    assert wrong_device["dynamic_status"] == "partial"
+    assert wrong_device["frida_compatibility_status"] == "wrong_device"
+    assert evaluate_capture_quality(wrong_device) == wrong_device
+
+
+def test_each_compatibility_receipt_stays_with_its_own_evidence(tmp_path: Path) -> None:
+    from tests.test_capture_sequence import report
+
+    main = report()
+    observed = [
+        ("not_requested", {}),
+        ("matched", {"business_candidate_count": 1, "target_attributed_count": 1}),
+        ("matched", {"business_candidate_count": 1, "bidirectional_business_count": 1}),
+    ]
+
+    def runner(package: str, **kwargs: Any) -> dict[str, Any]:
+        number = int(kwargs["pass_tag"][-1])
+        status, counts = observed[number - 1]
+        signals = {"frida_compatibility": {"status": status}, "quality": counts}
+        path = Path(kwargs["out"]) / "runtime_report.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({
+            "package_name": package, "capture_signals": signals, "runtime_variant": "original-runtime",
+        }), encoding="utf-8")
+        return {"status": "done", "capture_signals": signals, "report_paths": [str(path)]}
+
+    rows = run_rounds(
+        main.package_name, report=main, unpacked=True, out_dir=str(tmp_path),
+        serial="synthetic-target", sample_sha256="a" * 64, runner=runner,
+    )
+    assert len(rows) == 3
+    for row, (expected, _) in zip(rows, observed, strict=True):
+        assert row["status"] == "done"
+        assert row["frida_compatibility"]["status"] == expected
+        path = row["runtime_report_path"]
+        quality = merge_capture_quality(main, path)
+        assert quality["frida_compatibility_status"] == expected
+        row.update(
+            quality_after_merge=quality, artifact_verified=True, merge_status="done",
+            identity_which="original", original_sample_sha256="a" * 64, runtime_variant="original-runtime",
+            package_matches=json.loads(Path(path).read_text(encoding="utf-8"))["package_name"] == main.package_name,
+        )
+    assert [row["quality_after_merge"]["dynamic_status"] for row in rows] == ["failed", "partial", "partial"]
+    combined = evaluate_capture_quality({"sequence_rounds": rows})
+    assert combined["dynamic_status"] == "partial"
+    assert combined["proof_round_refs"] == []
+    assert combined["bidirectional_target_count"] == 0

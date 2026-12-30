@@ -127,6 +127,15 @@ def evaluate_capture_quality(
         )
     raw = _mapping(meta.get("quality"))
     raw.update({key: value for key, value in meta.items() if key not in raw})
+    compatibility = _mapping(raw.get("frida_compatibility"))
+    frida_observations = (
+        raw.get("frida_compatibility_status"), meta.get("frida_compatibility_status"),
+        compatibility.get("status"), _mapping(meta.get("frida_compatibility")).get("status"),
+    )
+    frida_status = next((
+        value for value in ("wrong_device", "version_mismatch", "unverified", "matched", "not_requested")
+        if value in frida_observations
+    ), None)
 
     attribution = _mapping(raw.get("pcap_app_attribution"))
     attributed = sum(
@@ -225,6 +234,13 @@ def evaluate_capture_quality(
         status = CLOSURE_FAILED
         reason = "no target business candidate observed"
 
+    has_floor_proof = _non_negative_int(raw.get("bidirectional_floor_count")) > 0
+    if status == CLOSURE_COMPLETE and (
+        frida_status == "wrong_device" or (frida_status == "version_mismatch" and not has_floor_proof)
+    ):
+        status = CLOSURE_PARTIAL
+        reason = f"Frida compatibility check failed ({frida_status})"
+
     result_dict: dict[str, object] = {
         "channel_ready": channel_ready,
         "pcap_valid": pcap_valid,
@@ -258,6 +274,8 @@ def evaluate_capture_quality(
         #   下一步动作完全不同（前者补采集面，后者去做归因）。取值见 :func:`_capture_meta`。
         "quality_input_source": str(raw.get("quality_input_source") or "unknown"),
     }
+    if frida_status is not None:
+        result_dict["frida_compatibility_status"] = frida_status
     if has_ecapture_parse_status or ecapture_parse_status not in ("absent", ""):
         result_dict["ecapture_parse_status"] = ecapture_parse_status
     return result_dict

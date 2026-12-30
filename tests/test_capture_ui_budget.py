@@ -23,7 +23,8 @@ def test_expired_capture_budget_skips_ui_and_delivers_report(monkeypatch, tmp_pa
     clock = {"now": 0.0}
     monkeypatch.setattr(capture, "_monotonic", lambda: clock["now"])
 
-    def startup(_serial):
+    def startup(_serial, *, receipt):
+        assert receipt == {}
         clock["now"] = 11.0
         return True, ""
 

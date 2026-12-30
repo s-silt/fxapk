@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import hashlib
 import uuid
 import logging
@@ -397,6 +398,20 @@ def _frida_device_serial(handle: Any) -> str | None:
     return None
 
 
+def _record_frida_device(
+    handle: Any, serial: str | None, probe_state: dict[str, Any] | None,
+) -> None:
+    if not serial or probe_state is None or probe_state.get("device_match_ok") is False:
+        return
+    try:
+        observed = _frida_device_serial(handle)
+    except Exception:
+        logger.debug("[capture] 无法核对 Frida 设备标识", exc_info=True)
+        return
+    if observed:
+        probe_state["device_match_ok"] = observed == serial
+
+
 def _addressing_context(context: dict[str, Any], serial: str | None, *, modified: bool) -> dict[str, Any]:
     scope = {**context, "capture_ref": "observer:" + uuid.uuid4().hex,
              "runtime_variant": "modified-runtime" if modified else "original-runtime",
@@ -487,6 +502,7 @@ def _start_frida_session(
             device_handle = frida.get_device(serial, timeout=_facade()._FRIDA_USB_TIMEOUT)
         else:
             device_handle = frida.get_usb_device(timeout=_facade()._FRIDA_USB_TIMEOUT)
+        _record_frida_device(device_handle, serial, probe_state)
         pid = device_handle.spawn([package])
         valid_spawned_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
         if probe_state is not None and valid_spawned_pid:
@@ -705,12 +721,7 @@ def _device_frida_version(serial: str | None = None) -> str:
         logger.exception("[capture] 取设备 frida-server 版本异常")
         return ""
 
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    match = re.search(r"(\d+\.\d+\.\d+)", text)
-    if match is None:
-        logger.debug("[capture] 无法从设备解析 frida-server 版本：%r", text.strip())
-        return ""
-    return match.group(1)
+    return provision._frida_version_output(proc)
 
 
 def _frida_device_reachable(serial: str | None = None) -> bool | None:
@@ -740,7 +751,18 @@ def _frida_device_reachable(serial: str | None = None) -> bool | None:
         return False
 
 
-def _check_frida_version_match(serial: str | None = None) -> tuple[bool, str]:
+def _installed_version(distribution: str) -> str:
+    try:
+        version = importlib.metadata.version(distribution)
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        logger.debug("[capture] 无法读取 %s 版本", distribution, exc_info=True)
+        return ""
+    return version if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version) else ""
+
+
+def _check_frida_version_match(
+    serial: str | None = None, *, receipt: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     """校验主机 frida 与设备 frida-server 版本是否一致（best-effort，不阻断注入）。
 
     Returns:
@@ -751,9 +773,20 @@ def _check_frida_version_match(serial: str | None = None) -> tuple[bool, str]:
     """
     host_ver = provision.host_frida_version()
     dev_ver = _facade()._device_frida_version(serial)
+    if receipt is not None:
+        python_ver = _installed_version("frida")
+        versions = {host_ver, dev_ver, python_ver} - {""}
+        comparable = True if host_ver and dev_ver else None
+        receipt.update(
+            host_version=host_ver, server_version=dev_ver, python_version=python_ver,
+            tools_version=_installed_version("frida-tools"),
+            version_match_ok=False if len(versions) > 1 else comparable,
+        )
     # 任一取不到 → 版本不可比对：用 frida 实测枚举验收，而非静默通过。
     if not host_ver or not dev_ver:
         reachable = _facade()._frida_device_reachable(serial)
+        if receipt is not None:
+            receipt["enumeration_ok"] = reachable
         if reachable is False:
             msg = (
                 "frida 版本无法比对，且设备进程枚举验收失败"
@@ -776,6 +809,18 @@ def _check_frida_version_match(serial: str | None = None) -> tuple[bool, str]:
         logger.warning("[capture] %s", msg)
         return False, msg
     return True, ""
+
+
+def _record_frida_preflight(
+    serial: str | None, playbook: list[str], warnings: list[str],
+) -> dict[str, Any]:
+    receipt: dict[str, Any] = {}
+    ok, msg = _facade()._check_frida_version_match(serial, receipt=receipt)
+    if not ok:
+        logger.warning("[capture] %s", msg)
+        playbook.append(msg)
+        warnings.append(msg)
+    return receipt
 
 
 def _frida_bridge_status(session: Any) -> dict[str, Any]:

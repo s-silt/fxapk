@@ -13,12 +13,16 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from fxapk.core import device
-from fxapk.dynamic import capture, doctor
+from fxapk.dynamic import _capture_frida, capture, doctor
 
 
 # ---------------------------------------------------------------------------
@@ -62,16 +66,16 @@ def test_java_bridge_request_is_answered(monkeypatch: pytest.MonkeyPatch) -> Non
     assert not state.get("missing")
 
 
-@pytest.mark.skipif(
-    capture._bridge_source("java") is None,
-    reason="本机未安装 frida-tools（或其版本不带 java bridge）——CI 的默认环境即如此",
-)
 def test_real_frida_tools_bridge_is_readable() -> None:
     """★集成：装了 frida-tools 时，必须真能从中读出 java bridge 源码。
 
     与上一条分工：上一条锁应答协议（处处可跑），这条锁"路径/文件名约定还对不对"——
     frida-tools 改了 ``bridges/`` 布局时，这条会红。
     """
+    try:
+        importlib.metadata.version("frida-tools")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("本机未安装 frida-tools")
     found = capture._bridge_source("java")
     assert found is not None
     filename, source = found
@@ -644,3 +648,81 @@ def test_bridge_eval_error_removes_loaded_and_surfaces_in_status_and_readiness(
     assert final["eval_failed"] == ["Java"]
     assert final["failed"] == {"Java": "SyntaxError: bad"}
     assert final["affected_evidence_layers"] == list(capture._FRIDA_DEPENDENT_LAYERS)
+
+
+@pytest.mark.parametrize(("code", "stdout", "stderr"), [
+    (1, "17.32.3", ""),
+    (0, "", "error: expected 17.32.3"),
+    (0, "error from 192.0.2.1", ""),
+    (0, "17.32.3\n17.18.0", ""),
+])
+def test_diagnostic_text_cannot_confirm_frida_versions(
+    monkeypatch: pytest.MonkeyPatch, code: int, stdout: str, stderr: str,
+) -> None:
+    monkeypatch.setattr(capture.tools, "adb_path", lambda: "adb")
+    monkeypatch.setattr(capture.tools, "frida_invocation", lambda name: ["frida"])
+    result = subprocess.CompletedProcess([], code, stdout, stderr)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: result)
+    assert capture.provision.host_frida_version() == ""
+    assert capture._device_frida_version("synthetic") == ""
+
+
+def test_incomplete_package_metadata_does_not_interrupt_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: None)
+    assert _capture_frida._installed_version("frida") == ""
+    assert _capture_frida._installed_version("frida-tools") == ""
+
+
+@pytest.mark.parametrize(("server", "python", "expected", "matched"), [
+    ("17.32.3", "17.32.3", "matched", True),
+    ("17.18.0", "17.32.3", "version_mismatch", False),
+    ("17.32.3", "17.18.0", "version_mismatch", False),
+    ("", "17.32.3", "unverified", None),
+])
+def test_compatibility_survives_capture_and_merge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    server: str, python: str, expected: str, matched: bool | None,
+) -> None:
+    from fxapk.dynamic.merge import merge_capture_quality
+    from tests.test_capture import _FakeProc, _set_capabilities, _stub_orchestration
+    from tests.test_capture_sequence import report
+
+    _set_capabilities(monkeypatch)
+    calls = _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    monkeypatch.setattr(capture, "_check_frida_version_match", _capture_frida._check_frida_version_match)
+    monkeypatch.setattr(capture, "_parse_flows", lambda _: [])
+    monkeypatch.setattr(capture.provision, "host_frida_version", lambda: "17.32.3")
+    monkeypatch.setattr(capture, "_device_frida_version", lambda serial: server)
+    monkeypatch.setattr(_capture_frida, "_installed_version", {"frida": python, "frida-tools": "14.13.2"}.__getitem__)
+    enumerated: list[str] = []
+
+    def reachable(serial: str) -> bool:
+        enumerated.append(serial)
+        return True
+
+    def session(*args: Any, **kwargs: Any) -> tuple[None, None]:
+        kwargs["probe_state"]["device_match_ok"] = True
+        return None, None
+
+    monkeypatch.setattr(capture, "_frida_device_reachable", reachable)
+    monkeypatch.setattr(capture, "_start_frida_session", session)
+    main = report()
+    result = capture.run(
+        main.package_name, out_dir=str(tmp_path), serial="synthetic", duration=1, android_ui=False,
+    )
+    assert calls["waited"] and result["status"] == "done"
+    assert enumerated == ([] if server else ["synthetic"])
+    path = tmp_path / "runtime_report.json"
+    signals = json.loads(path.read_text(encoding="utf-8"))["capture_signals"]
+    receipt = signals["frida_compatibility"]
+    assert receipt == {
+        "host_version": "17.32.3", "python_version": python, "server_version": server,
+        "tools_version": "14.13.2", "version_match_ok": matched, "device_match_ok": True,
+        "status": expected, **({} if server else {"enumeration_ok": True}),
+    }
+    assert signals["frida_readiness"]["version_match_ok"] is matched
+    assert result["capture_signals"]["frida_compatibility"] == receipt
+    quality = merge_capture_quality(main, str(path))
+    assert main.meta["capture_signals"]["frida_compatibility"] == receipt
+    assert quality["frida_compatibility_status"] == expected
+    assert quality["dynamic_status"] != "complete"

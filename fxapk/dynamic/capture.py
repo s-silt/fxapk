@@ -136,6 +136,7 @@ from fxapk.dynamic._capture_frida import (
     _device_frida_version as _device_frida_version,
     _frida_device_reachable as _frida_device_reachable,
     _check_frida_version_match as _check_frida_version_match,
+    _record_frida_preflight as _record_frida_preflight,
     _frida_bridge_status as _frida_bridge_status,
     _extract_bridge_failures as _extract_bridge_failures,
     _FRIDA_DEPENDENT_LAYERS as _FRIDA_DEPENDENT_LAYERS,
@@ -1014,6 +1015,7 @@ def _capture(
     mitm_proc: subprocess.Popen[bytes] | None = None
     frida_proc: subprocess.Popen[bytes] | None = None
     frida_proc_exited = False
+    frida_versions: dict[str, Any] = {}
     # 窗口前 frida 就绪投影：未走到投影点（启动阶段异常）即 unobserved，不推断。
     frida_readiness: dict[str, Any] = _frida_readiness_projection(
         frida_requested=bool(frida), version_match_ok=None, session_alive=False,
@@ -1095,11 +1097,7 @@ def _capture(
                 warnings.append(warn)
 
         # 0.5) frida 主机/设备版本一致性校验。不一致不阻断（仍注入），但写入告警。
-        match_ok, match_msg = _check_frida_version_match(serial)
-        if not match_ok:
-            logger.warning("[capture] %s", match_msg)
-            playbook.append(match_msg)
-            warnings.append(match_msg)
+        frida_versions = _record_frida_preflight(serial, playbook, warnings)
 
         # 1) 起 mitmdump（-w flows.mitm）。超时 = duration + 缓冲。★#8：floor-only 模式跳过 mitm+代理，
         #    只靠带外 pcap（加固 IM / 反 frida 场景常用：不设代理、直连流量交 floor 抓）。
@@ -1315,7 +1313,7 @@ def _capture(
         # 窗口前就绪投影：只转述上面已测得的状态（版本校验 / 会话存活 / 秒退 / 子进程存活），不新增探测。
         frida_readiness = _frida_readiness_projection(
             frida_requested=bool(frida),
-            version_match_ok=bool(match_ok),
+            version_match_ok=frida_versions.get("version_match_ok") if frida else None,
             session_alive=frida_session is not None,
             subprocess_started=frida_proc is not None,
             subprocess_exited=frida_proc_exited,
@@ -1686,6 +1684,7 @@ def _capture(
         "warnings": list(warnings),
         "socket_snapshot": socket_snapshot,
         "frida_readiness": frida_readiness,
+        "frida_compatibility": runtime_evidence.frida_compatibility(frida, frida_versions, probe_state),
     }
     _attach_mitm_reader_signals(capture_signals, mitm_reader, result, playbook)
     if tshark_http:
@@ -1745,6 +1744,7 @@ def _capture(
         source_summaries=tuple(src for _, src in labeled_pcap_sources),
         labeled_sources=labeled_pcap_sources if labeled_pcap_sources else None,
         source_attrs=per_source_attr if per_source_attr else None,
+        frida_compatibility=capture_signals["frida_compatibility"],
     )
     capture_signals["quality"] = quality
     evidence_path_ok = (
@@ -3699,6 +3699,7 @@ def _build_capture_quality(
     source_summaries: tuple[Any, ...] | None = None,
     labeled_sources: Sequence[tuple[str, Any]] | None = None,
     source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    frida_compatibility: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """构建严格业务证据质量：强制单文件同连接代次纯载荷双向归因，并独立保留 floor 与 eCapture 解析状态。"""
     quality = _build_capture_quality_base(
@@ -3768,8 +3769,8 @@ def _build_capture_quality(
         if adjusted is None:
             adjusted = dict(quality)
         adjusted["ecapture_parse_status"] = ecapture_parse_status
-    if adjusted is not None:
-        return evaluate_capture_quality(adjusted)
+    if adjusted is not None or frida_compatibility:
+        return evaluate_capture_quality({**(adjusted or quality), "frida_compatibility": frida_compatibility})
     return quality
 
 

@@ -280,6 +280,15 @@ def device_abi(serial: str | None = None) -> str:
     return abi
 
 
+def _frida_version_output(proc: subprocess.CompletedProcess[str]) -> str:
+    if proc.returncode != 0:
+        return ""
+    match = re.fullmatch(
+        r"(?:frida(?:-server)?\s+)?(\d+\.\d+\.\d+)", (proc.stdout or "").strip(), re.IGNORECASE,
+    )
+    return match.group(1) if match else ""
+
+
 def host_frida_version() -> str:
     """返回主机 frida CLI 版本（规范化 'x.y.z'）。frida 不可用 / 解析失败 → ''（不抛）。
 
@@ -305,12 +314,10 @@ def host_frida_version() -> str:
     except Exception:
         logger.exception("[provision] frida --version 执行异常")
         return ""
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    match = re.search(r"(\d+\.\d+\.\d+)", text)
-    if match is None:
-        logger.warning("[provision] 无法从 frida --version 解析版本：%r", text.strip())
-        return ""
-    return match.group(1)
+    version = _frida_version_output(proc)
+    if not version:
+        logger.warning("[provision] 无法从 frida --version 解析版本")
+    return version
 
 
 # ---------------------------------------------------------------------------

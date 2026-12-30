@@ -34,13 +34,34 @@ fxapk evidence verify run-evidence.zip
 `doctor` 不加 `--no-fix` 会修改设备；只有在授权覆盖该操作时才去掉。
 `capture` 运行期间需要人工操作 App 触发业务请求，操作内容写进记录。
 
+## 更换设备工具时的对照
+
+保持同一设备、原版 APK、初始状态、操作和时长。先记录原组合，再分别只换 adb、只换
+scrcpy，最后验证组合。若原环境没有投屏工具，单列缺失对照。分别记录实际解析到的
+adb 和 scrcpy 路径与版本，留意 scrcpy 目录可能另带 adb。
+
+- 在授权范围内分别核对 `auto`、`capture`、`analyze --dynamic`、`batch` 和已装插件的
+  `ui run-plan`。默认每次动态会话开一个只读窗口，多轮共用，批量按样本回收。
+  记录 `--no-mirror`、缺工具、手动关窗和取消的实际结果。核对无输入控制、无音频、
+  无录制、不主动亮屏，观察窗口退出不应中断采集。只检查本次启动的进程是否已退出。
+- 固定 adb 和投屏组合，再成组验证 Frida。分别记录 CLI、Python 包、frida-tools、
+  设备端 frida-server 实际版本，核对 `capture_signals.frida_compatibility` 和各轮回执。
+  `matched` 仅说明已核对版本和目标设备。枚举成功不能填补缺失的版本或设备标识。
+  另查 bridge、取消、清理、报告合并与同轮同应用双向业务证据。
+- 错设备、版本冲突、单向、零业务、归因不唯一、跨轮互补分别核对，冲突可用离线回放。
+  版本冲突不抹去同轮已独立归因的双向底层抓包。保留原版与修改运行的标记差异，
+  修改运行及严格模式仅回放既有合成记录。主机检查、合成回放与授权设备实测分开签收。
+  未实测的组合标为待验，不替换已验动态基线。
+
 ## 记录（每次一份，存工作树外）
 
 | 项 | 内容 |
 |---|---|
 | 日期、操作人 | |
 | fxapk 版本 / 提交 | `fxapk --version`、tag 或 commit |
-| 主机 | OS、Python、frida、tshark 版本 |
+| 主机 | OS、Python、adb、scrcpy、frida CLI、Python frida、frida-tools、tshark 版本 |
+| 对照 | 组合、唯一变动项、投屏开关、关窗与取消、进程清理、采集产物差异 |
+| 兼容性 | frida-server 实测版本、设备匹配、逐轮版本回执、合并前后证据及限制 |
 | 设备 | 型号、Android 版本、ABI、root 方式（序列号脱敏） |
 | 样本 | 包名、SHA-256、来源授权 |
 | 每步退出码 | doctor / analyze / capture×2 / case close / evidence verify |
