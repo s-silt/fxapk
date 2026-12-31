@@ -836,7 +836,30 @@
     .rev-body { padding:0; font-size:inherit; line-height:inherit }
     .rev-sources > div { break-inside:avoid; margin:2px 0; padding:1px 5px }
   }
+{% set batch_review = review["items"]|length >= 192 -%}
+{% if batch_review %}
+  @media screen {
+    [data-review-loading] #toc:empty { display:block; visibility:hidden }
+    [data-review-loading] #toc:empty::before { content:""; display:block; height:29px }
+    [data-review-loading] .review-row,
+    [data-review-loading] #evidence-review ~ section { display:none }
+  }
+{% endif -%}
 </style>
+{% if batch_review %}
+<script>
+  if (document.readyState === "loading" && !location.hash) {
+    const root = document.documentElement;
+    const reveal = () => {
+      root.removeAttribute("data-review-loading");
+      document.removeEventListener("click", reveal, true);
+    };
+    document.addEventListener("readystatechange", reveal, {once:true});
+    document.addEventListener("click", reveal, true);
+    root.setAttribute("data-review-loading", "");
+  }
+</script>
+{% endif -%}
 </head>
 <body>
 <div class="report-layout">

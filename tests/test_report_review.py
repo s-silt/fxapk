@@ -423,3 +423,41 @@ def test_offline_apk_keeps_mined_sources_linked_to_report_and_draft(tmp_path: Pa
     assert draft["value"] in letter and draft["where_to_request"] in letter
     assert all(ref["evidence_id"] in letter for ref in draft["source_refs"])
     assert all(request in letter for request in draft["evidence_to_obtain"])
+
+
+@pytest.mark.parametrize(("count", "batch_layout"), [(191, False), (192, True)])
+def test_large_review_batches_layout_without_changing_offline_content(count: int, batch_layout: bool) -> None:
+    from tests.test_lead_changes import lead, report
+
+    items = [
+        lead(f"entry{i:03d}", "待核" if i % 2 else "建议调证", f"desk{i:03d}")
+        for i in range(count)
+    ]
+    for i, item in enumerate(items):
+        item["source_refs"][0]["location"] = f"classes.dex#read{i:03d}"
+    page = render_to_string(report_from_dict(report(items)))
+    head, body = page.split("<body>", 1)
+    assert ' id="' not in head
+    assert head.count("<script>") == int(batch_layout)
+    assert ("data-review-loading" in head) is batch_layout
+    assert "data-review-loading" not in head.split("<head>", 1)[0] + body
+    if batch_layout:
+        setup = head.split("<script>", 1)[1].split("</script>", 1)[0]
+        assert "!location.hash" in setup
+        assert setup.index('addEventListener("readystatechange"') < setup.index('setAttribute("data-review-loading"')
+        assert 'removeAttribute("data-review-loading")' in setup
+        screen = head.split("@media screen {", 1)[1].split("\n  }", 1)[0]
+        assert "[data-review-loading] .review-row" in screen
+        assert "[data-review-loading] #evidence-review ~ section" in screen
+    panel = body.split('id="evidence-review"', 1)[1].split("</section>", 1)[0]
+    rows = panel.split('<details class="review-row" open ')[1:]
+    assert len(rows) == count
+    positions = [*range(1, count + 1, 2), *range(2, count + 1, 2)]
+    for pos, row in zip(positions, rows, strict=True):
+        item = items[pos - 1]
+        assert f'href="#lead-{pos}"' in row and item["where_to_request"] in row
+        assert f'<b>{item["advice"]}</b>' in row
+        target = body.split(f'id="lead-{pos}"', 1)[1].split("</tr>", 1)[0]
+        assert item["value"] in target and item["where_to_request"] in target
+        source = item["source_refs"][0]["location"]
+        assert source in row and source in target
