@@ -510,3 +510,53 @@ def test_review_compiles_only_tables_with_visible_rows(monkeypatch: pytest.Monke
     assert all(f"&lt;{name}&gt;" in page for name in tables.values())
     assert render_to_string(report_from_dict(report([network]))) == empty
     assert not loaded
+
+
+def test_review_source_search_uses_complete_rows_in_review_order() -> None:
+    from html import unescape
+
+    from tests.test_lead_changes import lead, report
+
+    items = [lead(f"lookup{i:02d}", "待核" if i % 2 else "建议调证") for i in range(26)]
+    for i, item in enumerate(items):
+        ref, = item["source_refs"]
+        item["source_refs"].append({
+            **ref, "location": f"classes2.dex#MixedCase<{i:02d}>&read", "locator": {"slot": i + 2},
+        })
+    page = render_to_string(report_from_dict(report(items)))
+    rows = page.split('<details class="review-row" open ')[1:]
+    order = [*range(0, 26, 2), *range(1, 26, 2)]
+    assert len(rows) == len(items)
+    for row, i in zip(rows, order, strict=True):
+        card = row.split("</details>", 1)[0]
+        assert f'href="#lead-{i + 1}"' in card
+        sources = unescape(card.split('class="rev-sources">', 1)[1])
+        assert all(f'<code>{ref["location"]}</code>' in sources for ref in items[i]["source_refs"])
+        assert f"MixedCase<{(i + 1) % 26:02d}>" not in sources
+    script = page.split('<script id="toc-script">', 1)[1]
+    cache = script.index("const sourceTexts = [];")
+    show = script.index("const show = () => {")
+    rows_filter = script.index("rows.filter((row, index) => {")
+    source_guard = script.index("if (!source) return true;")
+    assert cache < show < rows_filter < source_guard
+    for field in ("advice", "change", "gap"):
+        assert rows_filter < script.index(f"if ({field} &&") < script.index("prepare(row);") < source_guard
+    assert rows_filter < script.index("if (!label.toLowerCase().includes(query)) return false;") < source_guard
+    miss = script.index("if (sourceTexts[index] === undefined)")
+    read = script.index('sourceTexts[index] = row.querySelector(".rev-sources").textContent.toLowerCase()')
+    assert source_guard < miss < read < script.index("sourceTexts[index].includes(source)")
+    assert script.count('row.querySelector(".rev-sources").textContent.toLowerCase()') == 1
+    assert script.index("sourceTexts[index].includes(source)") < script.index("matches.slice(")
+
+
+def test_review_print_restores_page_after_showing_all_rows() -> None:
+    from tests.test_lead_changes import lead, report
+
+    page = render_to_string(report_from_dict(report([lead(f"print{i}", "待核") for i in range(13)])))
+    assert page.count('<details class="review-row" open ') == 13
+    script = page.split('<script id="toc-script">', 1)[1]
+    show, printing = script.split('window.addEventListener("beforeprint"', 1)
+    assert show.index("let visible = rows;") < show.index("visible.forEach(") < show.index("visible = next;")
+    start, finish = printing.split('window.addEventListener("afterprint"', 1)
+    assert start.index("prior = rows.map(row => row.open)") < start.index("row.hidden = false; row.open = true;")
+    assert finish.index("row.open = prior[i]") < finish.index("visible = rows;") < finish.index("show();")

@@ -53,6 +53,11 @@
     line-height: 1.65;
   }
 
+  #control-domains > h2, #review-domains > h2,
+  #toc a[href="#control-domains"], #toc a[href="#review-domains"] {
+    font-family: system-ui, "Segoe UI Emoji", "Segoe UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+
   a {
     color: var(--brand);
     text-decoration-color: #a5b4d8;
@@ -1581,23 +1586,39 @@
     };
     const size = 12;
     let page = 0;
+    const sourceTexts = [];
+    let visible = rows;
     const value = name => get(name)?.value.trim().toLowerCase() || "";
     const show = () => {
       const query = value("object"), source = value("source");
       const change = value("change"), advice = value("advice"), gap = value("gap");
-      let count = 0;
-      rows.forEach(row => {
-        if (query) prepare(row);
-        const match = (!advice || row.dataset.advice.toLowerCase() === advice)
-          && (!change || row.dataset.change.split(" ").includes(change))
-          && (!gap || row.dataset.gap.split(" ").includes(gap))
-          && (!query || objects.get(row).includes(query) || (row.dataset.reviewId + " " + row.querySelector(".rev-line").textContent).toLowerCase().includes(query))
-          && (!source || row.querySelector(".rev-sources").textContent.toLowerCase().includes(source));
-        const hide = !match || Math.floor(count / size) !== page;
-        if (!hide) prepare(row);
-        if (row.hidden !== hide) row.hidden = hide;
-        if (match) count++;
+      const matches = rows.filter((row, index) => {
+        if (advice && row.dataset.advice.toLowerCase() !== advice) return false;
+        if (change && !row.dataset.change.split(" ").includes(change)) return false;
+        if (gap && !row.dataset.gap.split(" ").includes(gap)) return false;
+        if (query) {
+          prepare(row);
+          if (!objects.get(row).includes(query)) {
+            const label = row.dataset.reviewId + " " + row.querySelector(".rev-line").textContent;
+            if (!label.toLowerCase().includes(query)) return false;
+          }
+        }
+        if (!source) return true;
+        if (sourceTexts[index] === undefined) {
+          sourceTexts[index] = row.querySelector(".rev-sources").textContent.toLowerCase();
+        }
+        return sourceTexts[index].includes(source);
       });
+      const count = matches.length;
+      const next = new Set(matches.slice(page * size, (page + 1) * size));
+      visible.forEach(row => {
+        if (!next.has(row)) row.hidden = true;
+      });
+      next.forEach(row => {
+        prepare(row);
+        if (row.hidden) row.hidden = false;
+      });
+      visible = next;
       nav.firstElementChild.textContent = count
         ? "匹配 " + count + " / " + rows.length + " 条　·　第 " + (page+1) + " / " + Math.ceil(count/size) + " 页"
         : "没有匹配的线索";
@@ -1624,6 +1645,7 @@
       if (!prior) return;
       rows.forEach((row, i) => row.open = prior[i]);
       prior = null;
+      visible = rows;
       show();
     });
     show();
