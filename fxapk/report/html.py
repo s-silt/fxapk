@@ -10,6 +10,7 @@ import importlib.resources
 import ipaddress
 from copy import deepcopy
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import urlsplit
@@ -595,6 +596,9 @@ def _project_visibility(raw: object) -> tuple[_VisibilityView | None, str]:
     return view, PERSISTED_VISIBILITY_INVALID_NOTE if malformed else ""
 
 
+_filesystem_environment = lru_cache(maxsize=4)(_build_environment)
+
+
 def render_to_string(report: Report, *, review: dict[str, Any] | None = None) -> str:
     """渲染 Report 为 HTML 字符串。
 
@@ -605,7 +609,8 @@ def render_to_string(report: Report, *, review: dict[str, Any] | None = None) ->
     templates_res = importlib.resources.files("fxapk") / "report" / "templates"
     with ExitStack() as stack:
         template_dir = stack.enter_context(importlib.resources.as_file(templates_res))
-        env = _build_environment(str(template_dir))
+        build = _filesystem_environment if isinstance(templates_res, Path) else _build_environment
+        env = build(str(template_dir))
         template = env.get_template(_TEMPLATE_NAME)
         return _render_template(template, report, review)
 

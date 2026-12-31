@@ -824,11 +824,14 @@
   @media screen and (max-width:650px) { .rev-line { grid-template-columns:1fr; gap:5px } }
   @media print {
     .review-nav, .review-controls, .review-title a { display:none }
-    #evidence-review, .review-row { break-inside:auto; overflow:visible }
-    .review-row summary { break-after:avoid; padding:6px 0 }
-    .rev-body { padding:0; font-size:9pt; line-height:1.45 }
-    .rev-body p, .rev-facts { margin:3px 0 }
-    .rev-sources > div { break-inside:avoid; margin:3px 0; padding:3px 6px }
+    #evidence-review { break-inside:auto; overflow:visible }
+    .review-row { break-inside:avoid; font-size:9pt; line-height:1.3; padding:4px 0 }
+    .review-row summary { break-after:avoid; padding:0; display:block }
+    .rev-line, .rev-line small, .rev-facts, .rev-body p { display:inline; margin:0 }
+    .rev-line b, .rev-change { display:inline-block; max-width:100% }
+    .rev-line > span, .rev-body p { margin-right:1em }
+    .rev-body { padding:0; font-size:inherit; line-height:inherit }
+    .rev-sources > div { break-inside:avoid; margin:2px 0; padding:1px 5px }
   }
 </style>
 </head>
@@ -2082,18 +2085,20 @@
     const fields = Array.from(controls.querySelectorAll("input,select"));
     const rows = Array.from(panel.querySelectorAll(".review-row"));
     const objects = new Map();
-    rows.forEach(row => {
+    const prepare = row => {
+      if (objects.has(row)) return;
       const link = row.querySelector(".review-origin");
-      if (!link) return;
-      const target = document.getElementById(link.hash.slice(1));
-      if (!target) return;
-      const value = (target.querySelector(".mono-strong") || target.cells[0]).textContent;
-      objects.set(row, value.toLowerCase());
-      link.title = value;
-      const preview = document.createElement("bdi");
-      preview.textContent = value.length > 42 ? value.slice(0, 28) + "…" + value.slice(-10) : value;
-      link.replaceChildren(preview);
-    });
+      const target = link && document.getElementById(link.hash.slice(1));
+      const text = target ? (target.querySelector(".mono-strong") || target.cells[0]).textContent : "";
+      if (link && text) {
+        link.title = text;
+        const preview = document.createElement("bdi");
+        preview.textContent = text.length > 42 ? text.slice(0, 28) + "…" + text.slice(-10) : text;
+        link.replaceChildren(preview);
+      }
+      objects.set(row, text.toLowerCase());
+      row.open = false;
+    };
     const size = 12;
     let page = 0;
     const value = name => get(name)?.value.trim().toLowerCase() || "";
@@ -2102,13 +2107,15 @@
       const change = value("change"), advice = value("advice"), gap = value("gap");
       let count = 0;
       rows.forEach(row => {
-        const data = row.dataset;
-        const match = (!advice || data.advice.toLowerCase() === advice)
-          && (!change || data.change.split(" ").includes(change))
-          && (!gap || data.gap.split(" ").includes(gap))
-          && (!query || objects.get(row)?.includes(query) || (data.reviewId + " " + row.querySelector(".rev-line").textContent).toLowerCase().includes(query))
+        if (query) prepare(row);
+        const match = (!advice || row.dataset.advice.toLowerCase() === advice)
+          && (!change || row.dataset.change.split(" ").includes(change))
+          && (!gap || row.dataset.gap.split(" ").includes(gap))
+          && (!query || objects.get(row).includes(query) || (row.dataset.reviewId + " " + row.querySelector(".rev-line").textContent).toLowerCase().includes(query))
           && (!source || row.querySelector(".rev-sources").textContent.toLowerCase().includes(source));
-        row.hidden = !match || Math.floor(count / size) !== page;
+        const hide = !match || Math.floor(count / size) !== page;
+        if (!hide) prepare(row);
+        if (row.hidden !== hide) row.hidden = hide;
         if (match) count++;
       });
       nav.firstElementChild.textContent = count
@@ -2129,6 +2136,7 @@
     let prior;
     window.addEventListener("beforeprint", () => {
       if (prior) return;
+      rows.forEach(prepare);
       prior = rows.map(row => row.open);
       rows.forEach(row => { row.hidden = false; row.open = true; });
     });
@@ -2138,7 +2146,6 @@
       prior = null;
       show();
     });
-    rows.forEach(row => row.open = false);
     show();
     controls.hidden = nav.hidden = false;
   })();

@@ -9,11 +9,13 @@
 摘要与计数。差分报红时先看 ``first divergent stage``，它指出证据第一次消失或结论第一次改变的阶段。
 
 基准跑两次、候选跑一次。两次基准之间必须一致（归一化之后）；不一致说明基准有未登记的不确定性，
-直接报出路径，不会被悄悄剔除。
+直接报出路径，不会被悄悄剔除。构建来源逐侧对照 Git。跨越 X01–H02 时仅向旧版期望
+补入固定的两处复核摘要，合成样本按输入写死语义，外部样本另用首版独立重放。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +24,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 BASE = os.environ.get("FXAPK_PHASE_B_BASE", "")
+REVIEW_V1 = "680257e97f57cdf18100a1c0516c93cef2415036"
+CONFIG_VALUE = "https://cfg.beta.test/config/keys.json"
 
 needs_base = pytest.mark.skipif(not BASE, reason="set FXAPK_PHASE_B_BASE=<commit> to run the Phase B differential")
 
@@ -343,13 +348,11 @@ def test_build_commit_is_normalized_only_when_it_matches_the_checkout() -> None:
     assert other == {"build_commit": "a" * 40, "build_dirty": True}
 
 
-@pytest.fixture(scope="module")
-def base_tree() -> Iterator[Path]:
-    if not BASE:
-        pytest.skip("FXAPK_PHASE_B_BASE not set")
+@contextmanager
+def _checkout(commit: str) -> Iterator[Path]:
     root = Path(tempfile.mkdtemp(prefix="fxapk-phase-b-base-"))
     tree = root / "tree"
-    subprocess.run(["git", "worktree", "add", "--detach", str(tree), BASE], cwd=REPO, check=True,
+    subprocess.run(["git", "worktree", "add", "--detach", str(tree), commit], cwd=REPO, check=True,
                    capture_output=True)
     try:
         yield tree
@@ -358,30 +361,163 @@ def base_tree() -> Iterator[Path]:
         shutil.rmtree(root, ignore_errors=True)
 
 
+@pytest.fixture(scope="module")
+def base_tree() -> Iterator[Path]:
+    if not BASE:
+        pytest.skip("FXAPK_PHASE_B_BASE not set")
+    with _checkout(BASE) as tree:
+        yield tree
+
+
+def _pre_review(commit: str) -> bool:
+    proc = subprocess.run(["git", "merge-base", "--is-ancestor", commit, REVIEW_V1 + "^"], cwd=REPO)
+    if proc.returncode != 1:
+        proc.check_returncode()
+    return proc.returncode == 0
+
+
+def _dirty(tree: Path) -> bool:
+    return bool(subprocess.run(["git", "status", "--porcelain"], cwd=tree, check=True, capture_output=True).stdout)
+
+
+def _check_build(report: dict[str, Any], commit: str, dirty: bool) -> None:
+    manifest = report["meta"]["evidence_manifest"]
+    assert manifest["build_commit"] == commit
+    assert manifest["build_dirty"] is dirty
+
+
+def _synthetic_review(sample: str) -> dict[str, Any]:
+    """合成 DEX 只声明一个远程配置，无方法引用回执、运行观测或调证建议。"""
+    identity = [sample, "REMOTE_CONFIG", CONFIG_VALUE]
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    return {
+        "schema": "lead-review/1", "counts": {"missing": 1}, "quality": {}, "omitted": 0,
+        "items": [{
+            "id": key, "source_groups": 1, "source_count": 1, "sources_omitted": 0,
+            "claims": {
+                "declaration": True, "reference": "missing", "consumed": False, "contacted": False,
+                "bidirectional": False, "bridge_registered": False, "bridge_called": False,
+                "advice": False, "draft_eligible": False, "operator_verified": False,
+            },
+        }],
+    }
+
+
+def _review_at_release(apk: Path, out: Path) -> dict[str, Any] | None:
+    with _checkout(REVIEW_V1) as tree:
+        ref = _run(tree, apk, out, real_sample=True)
+        _check_build(ref["report"], REVIEW_V1, False)
+    assert ref["process_exit"] == ref["records"]["exit_code"] == 0
+    meta, digest = ref["report"]["meta"], ref["digest"]
+    assert ("lead_review" in meta) == ("lead_review" in digest)
+    if "lead_review" not in meta:
+        return None
+    assert isinstance(meta["lead_review"], dict)
+    assert not list(flat_diff(meta["lead_review"], digest["lead_review"]))
+    return meta["lead_review"]
+
+
+def _expected_outputs(base: dict[str, Any], dirty: bool, addition: dict[str, Any] | None) -> dict[str, Any]:
+    """仅构造期望副本。基准两次稳定性、候选实值和逐阶段记录均不经过此处。"""
+    meta = base["report"]["meta"]
+    manifest = meta["evidence_manifest"]
+    assert manifest["build_dirty"] is False
+    meta = {**meta, "evidence_manifest": {**manifest, "build_dirty": dirty}}
+    digest = base["digest"]
+    if addition is not None:
+        assert "lead_review" not in meta and "lead_review" not in digest
+        meta["lead_review"] = addition
+        digest = {**digest, "lead_review": addition}
+    return {"report": {**base["report"], "meta": meta}, "digest": digest}
+
+
+def test_review_extension_keeps_both_copies_and_every_old_field_strict() -> None:
+    base = {"report": {"meta": {"evidence_manifest": {"build_dirty": False}}, "leads": [{"value": "x"}]},
+            "digest": {"count": 1}}
+    contract = _synthetic_review("a" * 64)
+    expected = _expected_outputs(base, False, contract)
+    assert list(flat_diff(base, expected)) == [
+        "digest.lead_review: only in candidate", "report.meta.lead_review: only in candidate",
+    ]
+    assert _expected_outputs(expected, False, None) == expected
+    with pytest.raises(AssertionError):
+        _expected_outputs(expected, False, contract)
+    broken = json.loads(json.dumps(expected))
+    for doc in (broken["report"]["meta"], broken["digest"]):
+        row = doc["lead_review"]["items"][0]
+        row["claims"]["contacted"] = True
+        row["claims"]["declaration"] = 1
+        row["id"] = "wrong"
+        row["value"] = "leaked"
+    broken["report"]["leads"].clear()
+    broken["digest"]["count"] = 0
+    assert {p for p, _ in diff_items(expected, broken)} == {
+        "report.leads[0]", "digest.count",
+        *(f"{path}.lead_review.items[0].{key}" for path in ("report.meta", "digest")
+          for key in ("claims.contacted", "claims.declaration", "id", "value")),
+    }
+
+
+def test_build_provenance_must_match_git_including_dirty_type() -> None:
+    manifest = {"build_commit": "a" * 40, "build_dirty": True}
+    report = {"meta": {"evidence_manifest": manifest}}
+    _check_build(report, "a" * 40, True)
+    with pytest.raises(AssertionError):
+        _check_build(report, "b" * 40, True)
+    for invalid in (False, 1, None):
+        manifest["build_dirty"] = invalid
+        with pytest.raises(AssertionError):
+            _check_build(report, "a" * 40, True)
+
+
 @needs_base
 def test_phase_b_candidate_matches_base_on_cli_entry(base_tree: Path, tmp_path: Path,
                                                      record_property: Any) -> None:
     failures: list[str] = []
     base_commit, cand_commit = _head(base_tree), _head(REPO)
+    legacy = not (base_tree / "fxapk/core/lead_review.py").exists() and _pre_review(base_commit)
+    assert not _dirty(base_tree)
     for apk, real_sample in _inputs(tmp_path):
+        dirty = _dirty(REPO)
         label = f"FXAPK_TEST_APK:{apk.stem[:8]}" if real_sample else apk.name
         runs = {
             side: _run(tree, apk, tmp_path / side / apk.stem, real_sample=real_sample)
             for side, tree in (("base", base_tree), ("base-again", base_tree), ("cand", REPO))
         }
         commits = {"base": base_commit, "base-again": base_commit, "cand": cand_commit}
+        assert _dirty(REPO) is dirty and _head(REPO) == cand_commit
+        for side, run in runs.items():
+            _check_build(run["report"], commits[side], dirty if side == "cand" else False)
         normalized = {
             side: {part: (normalize_report(run[part], expected_commit=commits[side], real_sample=real_sample)
                           if isinstance(run[part], dict) else run[part])  # 缺失（None）与其他类型原样比较
                    for part in ("report", "digest")}
             for side, run in runs.items()
         }
+        addition = None
+        if not real_sample:
+            sample = hashlib.sha256(apk.read_bytes()).hexdigest()
+            assert runs["base"]["report"]["meta"]["sample_sha256"] == sample
+            config, = [r for r in runs["base"]["report"]["leads"] if r["category"] == "REMOTE_CONFIG"]
+            assert config["advice"] == "待核" and config["value"] == CONFIG_VALUE
+            ref, = config["source_refs"]
+            assert (ref["source"], ref["location"], ref["scope"]) == ("dex", "dex-string[27]", "case_evidence")
+            contract = _synthetic_review(sample)
+            if legacy:
+                addition = contract
+            else:
+                for doc in (normalized["base"]["report"]["meta"], normalized["base"]["digest"]):
+                    assert not list(flat_diff(contract, doc["lead_review"]))
+        elif legacy:
+            addition = _review_at_release(apk, tmp_path / "review-v1" / apk.stem)
+        expected = _expected_outputs(normalized["base"], dirty, addition)
+        record_property(f"candidate_dirty:{label}", dirty)
         record_property(f"real_sample:{label}", real_sample)
         for part in ("report", "digest"):
             unstable = [f"{p}: {t}" for p, t in diff_items(normalized["base"][part], normalized["base-again"][part])]
             record_property(f"base_unstable_paths:{label}:{part}", unstable)
             failures.extend(f"{label}: base itself unstable in {part} {line}" for line in unstable[:20])
-            drift = list(flat_diff(normalized["base"][part], normalized["cand"][part]))
+            drift = list(flat_diff(expected[part], normalized["cand"][part]))
             failures.extend(f"{label}: {part} {line}" for line in drift[:50])
         base_stages, again_stages = runs["base"]["records"]["stages"], runs["base-again"]["records"]["stages"]
         unstable_stages = [f"{p}: {t}" for p, t in diff_items(base_stages, again_stages)]

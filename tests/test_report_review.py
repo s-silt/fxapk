@@ -183,3 +183,65 @@ def test_script_shaped_text_and_missing_location_in_old_report(tmp_path: Path) -
     assert html.count("值" * 1500) == 1 and 'href="#lead-1"' in head and 'id="lead-1"' in html
     assert "位置缺失" in head and "未脱敏" in got.stderr and not got.stdout
     assert 'href="http' not in head and "<script" not in head
+
+
+def test_review_reuses_templates_without_sharing_report_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jinja2 import Environment
+
+    from fxapk.report import html
+    from tests.test_lead_changes import lead, report
+
+    compiled = []
+    compile_template = Environment.compile
+
+    def record(self, source, name=None, *args, **kwargs):
+        compiled.append(name)
+        return compile_template(self, source, name, *args, **kwargs)
+
+    monkeypatch.setattr(Environment, "compile", record)
+    html._filesystem_environment.cache_clear()
+    first = report([lead("alpha", "建议调证", "<alpha>")])
+    other = report([lead("beta", "建议调证", "<beta>")])
+    page = render_to_string(report_from_dict(first))
+    second = render_to_string(report_from_dict(other))
+    assert "&lt;alpha&gt;" in page and "&lt;beta&gt;" not in page
+    assert "&lt;beta&gt;" in second and "&lt;alpha&gt;" not in second
+    assert render_to_string(report_from_dict(first)) == page
+    assert compiled.count("report.html.j2") == compiled.count("lead_review.html.j2") == 1
+
+
+def test_review_keeps_repeated_sources_in_order_and_counts_omitted() -> None:
+    from fxapk.core.lead_review import MAX_REFS
+    from tests.test_lead_changes import lead, report
+
+    item = lead("repeat", "建议调证")
+    ref, = item["source_refs"]
+    item["source_refs"] = [ref, ref] + [{**ref, "location": f"classes.dex#{i}"} for i in range(MAX_REFS)]
+    data = report([item])
+    plain, = review_leads(data, all_leads=True)["items"]
+    row, = review_leads(data, all_leads=True, package_id="p")["items"]
+    assert row["source_count"] == MAX_REFS + 2 and row["sources_omitted"] == 2
+    assert [r["location"] for r in row["sources"]] == [r["location"] for r in item["source_refs"][:MAX_REFS]]
+    assert row["source_groups"] == MAX_REFS - 1
+    assert row["sources"][0]["candidate_id"] and row["sources"][0] == row["sources"][1]
+    assert all(s["candidate_id"] is None for s in plain["sources"])
+    for source in row["sources"]:
+        source["candidate_id"] = None
+    assert row == plain
+
+
+def test_large_offline_review_preserves_every_open_row_origin_and_source() -> None:
+    from tests.test_lead_changes import lead, report
+
+    items = [lead(f"object{i}", "建议调证", f"recipient{i}") for i in range(320)]
+    for i, item in enumerate(items):
+        item["source_refs"][0]["location"] = f"classes.dex#method{i:04d}"
+    html = render_to_string(report_from_dict(report(items)))
+    panel = html.split('id="evidence-review"', 1)[1].split("</section>", 1)[0]
+    rows = panel.split('<details class="review-row" open ')[1:]
+    assert len(rows) == len(items)
+    for index, (row, item) in enumerate(zip(rows, items, strict=True), 1):
+        assert f'href="#lead-{index}"' in row and f'id="lead-{index}"' in html
+        assert item["value"] in html and item["where_to_request"] in row
+        assert item["source_refs"][0]["location"] in row
+        assert all(text in row for text in ("受文依据", "不能据此认定运营主体", "待补依据", "下一步"))

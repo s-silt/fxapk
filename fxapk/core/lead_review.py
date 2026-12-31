@@ -16,8 +16,6 @@ MAX_LEADS = 4096
 
 
 def _source(ref: Row, state: str, package: str, collection: str, parent: str) -> Row:
-    from fxapk.core.phase2.inventory import candidate_id
-
     scope = str(ref.get("scope") or "legacy_unspecified")
     origin = mapping(ref.get("provenance"))
     location = str(ref.get("location") or "")
@@ -25,11 +23,15 @@ def _source(ref: Row, state: str, package: str, collection: str, parent: str) ->
     eid = evidence_id(source, location)
     group = origin.get("artifact_sha256") or origin.get("member_sha256") or eid
     consistent = ref.get("evidence_id", eid) == eid
+    candidate = None
+    if package and parent and consistent:
+        from fxapk.core.phase2.inventory import candidate_id
+
+        candidate = candidate_id(package, collection, parent, eid, scope)
     return {
         "source": source, "location": location, "scope": scope, "state": state, "evidence_id": eid,
         "collection": collection, "identity_consistent": consistent,
-        "candidate_id": candidate_id(package, collection, parent, eid, scope)
-        if package and parent and consistent else None,
+        "candidate_id": candidate,
         "group": digest(group), "locator": mapping(ref.get("locator")),
     }
 
@@ -57,40 +59,54 @@ def _identity(lead: Row, endpoint: Row) -> tuple[bool, str]:
 
 
 def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str, context: Any) -> Row:
-    from fxapk.core.phase2.inventory import _stable_parent_id
     from fxapk.report.letters import _is_actionable
 
     meta = mapping(report.get("meta"))
     value = str(raw.get("value") or "")
     category = str(raw.get("category") or "")
     sample = meta.get("sample_sha256")
-    identity = _stable_parent_id("leads", raw)
-    parent = identity[0] if identity else ""
     relevant = {"meta": meta, "endpoints": related}
     projected = project_serialized_lead(relevant, raw)
     effective = rows(projected.get("source_refs"))
     refs = rows(raw.get("source_refs"))
-    admitted = {digest(r, allow_nan=True) for r in effective}
-    known = {digest(r, allow_nan=True) for r in refs}
-    inherited = [r for r in effective if digest(r, allow_nan=True) not in known]
+    known: set[str] = set()
+    admitted: set[str] = set()
+    combined: list[tuple[str, Row]] = []
+    for ref in refs:
+        token = digest(ref, allow_nan=True)
+        known.add(token)
+        if len(combined) < MAX_REFS:
+            combined.append((token, ref))
+    source_count = len(refs)
+    for ref in effective:
+        token = digest(ref, allow_nan=True)
+        admitted.add(token)
+        if token not in known:
+            source_count += 1
+            if len(combined) < MAX_REFS:
+                combined.append((token, ref))
+    parent = ""
     owners = {}
-    if inherited and package:
-        for target in related:
-            owner = _stable_parent_id("endpoints", target)
-            if owner:
-                for ref in rows(target.get("evidences")):
-                    owners[digest(ref, allow_nan=True)] = owner[0]
-    refs.extend(inherited)
+    if package:
+        from fxapk.core.phase2.inventory import _stable_parent_id
+
+        identity = _stable_parent_id("leads", raw)
+        parent = identity[0] if identity else ""
+        if source_count > len(refs):
+            for target in related:
+                owner = _stable_parent_id("endpoints", target)
+                if owner:
+                    for ref in rows(target.get("evidences")):
+                        owners[digest(ref, allow_nan=True)] = owner[0]
     sources: list[Row] = []
     methods: list[Row] = []
     gaps: set[str] = set()
     eligible: list[Row] = []
     if not sample:
         gaps.add("sample_missing")
-    if len(refs) > MAX_REFS:
+    if source_count > MAX_REFS:
         gaps.add("reference_limit")
-    for ref in refs[:MAX_REFS]:
-        token = digest(ref, allow_nan=True)
+    for token, ref in combined:
         active = token in admitted
         state = receipt_status(report, value, ref)
         if state in ("receipt_mismatch", "unverified_receipt"):
@@ -147,7 +163,7 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
         "advice": projected.get("advice"), "readiness": readiness, "claims": claims,
         "sources": sources, "source_groups": len({s["group"] for s in sources if s["state"] in ("admitted", "exact")}),
         "methods": methods, "observations": events, "conflicts": sorted(conflicts), "gaps": sorted(gaps),
-        "source_count": len(refs), "sources_omitted": max(0, len(refs) - MAX_REFS),
+        "source_count": source_count, "sources_omitted": source_count - len(combined),
         "shape_uncertain": bool(raw.get("shape_uncertain")), "sni_masquerade": bool(raw.get("sni_masquerade")),
     }
 

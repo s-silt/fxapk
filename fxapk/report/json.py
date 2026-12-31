@@ -29,6 +29,8 @@ def _to_jsonable(obj: Any) -> Any:
     - dict / list / tuple / set → 逐元素递归
     - 其它原样返回（基础类型）；不可序列化的兜底为 str()。
     """
+    if obj is None or type(obj) in (str, int, float, bool):
+        return obj
     if isinstance(obj, Enum):
         return obj.value
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
