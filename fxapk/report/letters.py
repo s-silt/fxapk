@@ -1307,12 +1307,16 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     # into network Leads for the valid case+batch scenario.
     leads = project_serialized_leads(report) if isinstance(raw_leads, list) else []
 
+    from fxapk.core.lead_review import compact, review_leads
     from fxapk.core.subpoena_return import confirmed_pending_hops
 
     pending_hops = confirmed_pending_hops(report)
     if not leads and not pending_hops:
         return []
 
+    reviews: dict[tuple[str, str], list[dict]] = {}
+    for row in review_leads(report)["items"]:
+        reviews.setdefault((row["category"], row["value"]), []).append(row)
     templates = _load_templates()
     attr_index = _attribution_index(report)  # {端点 value: 五层归因}，按 Lead.value 关联进正文
     # 人工放行索引：文书正文要写「本条系人工放行」——最危险的消费面，必须显式。
@@ -1362,6 +1366,20 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 _verified_subpoena_hop=pending_by_key.get(dedup_key),
                 clock_skew_ms=clock_skew_ms,
             )
+            matches = reviews.get((_str_or_empty(lead.get("category")), _str_or_empty(lead.get("value"))), [])
+            if len(matches) == 1:
+                item = matches[0]
+                letter["lead_review"] = compact(item)
+                claims = item["claims"]
+                supported = [label for code, label in (
+                    ("consumed", "配置消费"), ("contacted", "归属实连"), ("bidirectional", "双向业务"),
+                    ("bridge_registered", "桥接注册"), ("bridge_called", "桥接调用"),
+                ) if claims[code]]
+                letter["body_md"] += (
+                    f"\n## 证据复核 · {item['id'][:12]}\n\n"
+                    f"- 已核运行事实：{'、'.join(supported) or '暂无匹配依据'}\n"
+                    f"- 运营主体：{'已核实' if claims['operator_verified'] else '仍待核实'}\n"
+                )
             out.append(letter)
             emitted_keys.add(dedup_key)
         except Exception:  # 单条套打异常不应炸掉整体；记录后跳过。

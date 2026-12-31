@@ -26,6 +26,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Phase-2 review record | `fxapk case review out/case-package.json --reviewer reviewer --status accepted --gate-receipt phase2/gate-receipt.json --out out/case-review.json` |
 | View the four states side by side | `fxapk case status out/case-package.json --review out/case-review.json` |
 | One-page digest (**redacted by default**; requires a top-level JSON object report, non-objects exit 1 before output) | `fxapk digest out/app.json`; add `--no-redact` for raw values |
+| Review evidence and recipients offline | `fxapk report-review out/app.json --compare old/app.json --out review.html`. Omit `--compare` for a single report. Use `--format json --package-id ID` for candidate references. Both formats contain raw values and require a new file. |
 | Android UI screenshots, layouts and fixed actions (optional plugin) | `fxapk ui --help`, see [ANDROID-UI.en.md](ANDROID-UI.en.md) |
 | Capture traffic on a device | `fxapk capture <package>` (supports `--mode`, `--antidetect`, and `--tls-backend auto\|frida\|ecapture`) |
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |

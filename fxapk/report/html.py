@@ -595,7 +595,7 @@ def _project_visibility(raw: object) -> tuple[_VisibilityView | None, str]:
     return view, PERSISTED_VISIBILITY_INVALID_NOTE if malformed else ""
 
 
-def render_to_string(report: Report) -> str:
+def render_to_string(report: Report, *, review: dict[str, Any] | None = None) -> str:
     """渲染 Report 为 HTML 字符串。
 
     模板目录用 importlib.resources 锚顶层包 ``fxapk`` 定位（templates/ 是数据目录、
@@ -607,10 +607,10 @@ def render_to_string(report: Report) -> str:
         template_dir = stack.enter_context(importlib.resources.as_file(templates_res))
         env = _build_environment(str(template_dir))
         template = env.get_template(_TEMPLATE_NAME)
-        return _render_template(template, report)
+        return _render_template(template, report, review)
 
 
-def _render_template(template: Any, report: Report) -> str:
+def _render_template(template: Any, report: Report, review: dict[str, Any] | None = None) -> str:
     """用已加载的模板对象渲染（提出来便于在 as_file 作用域内调用）。"""
     from fxapk.core.admission import admitted_refs
     from fxapk.core.evidence_scope import (
@@ -627,6 +627,10 @@ def _render_template(template: Any, report: Report) -> str:
     )
     from fxapk.report import json as report_json
 
+    from fxapk.report.review import CHANGE_LABELS, FACT_LABELS, GAP_LABELS as REVIEW_GAPS, build_review
+
+    if review is None:
+        review = build_review(report_json._to_jsonable(report))
     meta_map: dict[str, Any] = dict(report.meta) if isinstance(report.meta, dict) else {}
     upload_view = project_upload(meta_map)
     report = filter_upload_report(report, upload_view)
@@ -658,6 +662,7 @@ def _render_template(template: Any, report: Report) -> str:
             for endpoint in report.endpoints
         ],
     }
+    serialized_projection["meta"] = meta_map
     for lead, serialized_lead in zip(
         report.leads, serialized_projection["leads"], strict=True
     ):
@@ -743,7 +748,26 @@ def _render_template(template: Any, report: Report) -> str:
     dex_query_handoff = project_dex_handoff(meta_map)
     runtime_diagnostics_view = project_runtime_diagnostics(meta_map)
     visibility_view, visibility_warning = _project_visibility(project_persisted_visibility(meta_map))
+    positions = {id(lead): i for i, lead in enumerate(report.leads, 1)}
+    visible = []
+    collapsed = 0
+    for item in review["items"]:
+        pos = item.get("position", 0)
+        current = report.leads[pos - 1] if 0 < pos <= len(report.leads) else None
+        if current and (current.value != item["value"] or
+                        (current.raw_category or current.category.value) != item["category"]):
+            current = None
+        if ((current and _advice_of(current) == ADVICE_SKIP)
+                or str(item.get("advice") or "").strip() == ADVICE_SKIP):
+            collapsed += 1
+            continue
+        visible.append({**item, "linked": current is not None})
+    review = {**review, "items": visible, "collapsed": collapsed}
     return template.render(
+        lead_position=lambda lead: positions[id(lead)],
+        review=review,
+        review_gaps=sorted({code for row in review["items"] for code in row["gaps"]}),
+        change_labels=CHANGE_LABELS, fact_labels=FACT_LABELS, gap_labels=REVIEW_GAPS,
         report=report,
         upload_view=upload_view,
         # 没有专属区块的类别（后台入口 / 自建 IM·C2 / 后端凭据 / 四方支付 / 短信转发 …）。

@@ -350,6 +350,9 @@ def import_receipt(
     merged = json.loads(report_bytes.decode("utf-8"))
     _merge_receipt(merged, receipt, receipt_bytes, xref)
     attachment_note = _retain_report_attachments(report_path, merged, prior_dex)
+    from fxapk.core.lead_review import refresh_summary
+
+    refresh_summary(merged)
     encoded_report = _canonical_text(merged)
     digest_bytes, html_bytes = _render_projections(merged)
     receipt_rel = f"dex-query/{receipt['receipt_id']}.json"
@@ -784,8 +787,9 @@ def _merge_receipt(
     fields["xref_verification"] = xref.status
     summary = project_dex_query({"dex_query": {"receipts": [fields]}})
     assert summary is not None
-    dex_query["receipts"].append(summary["receipts"][0] | {"sha256": digest})
-    _attach_observations(report, receipt, xref.hit_ids)
+    record = summary["receipts"][0] | {"sha256": digest}
+    dex_query["receipts"].append(record)
+    _attach_observations(report, receipt, xref.hit_ids, record)
 
 
 def _summary_fields(receipt: Mapping[str, Any], digest: str) -> dict[str, Any]:
@@ -802,6 +806,7 @@ def _summary_fields(receipt: Mapping[str, Any], digest: str) -> dict[str, Any]:
 
 def _attach_observations(
     report: dict[str, Any], receipt: Mapping[str, Any], verified_ids: frozenset[int],
+    record: dict[str, Any],
 ) -> None:
     values = receipt.get("query_values")
     if not isinstance(values, list):
@@ -829,6 +834,7 @@ def _attach_observations(
             _add_observation(
                 leads, raw_value, member, hit, str(receipt["receipt_id"]),
                 xref_checked=id(hit) in verified_ids,
+                sample=report["meta"]["sample_sha256"], record=record,
             )
     closure = report.get("meta", {}).get("closure")
     if isinstance(closure, dict) and closure.get("status") == "complete":
@@ -843,11 +849,13 @@ def _add_observation(
     receipt_id: str,
     *,
     xref_checked: bool,
+    sample: str,
+    record: dict[str, Any],
 ) -> None:
     source = SOURCE_STATIC_XREF
     location = f"{member.get('name')}!{hit.get('descriptor')}@{hit.get('offset_unit')}:{hit.get('offset')}"
     marker = "xref=verified" if xref_checked else "xref=unverified"
-    evidence = {
+    evidence: dict[str, Any] = {
         "source": source,
         "location": location,
         "snippet": (
@@ -872,6 +880,12 @@ def _add_observation(
     from fxapk.core.observations import evidence_identity, occurrence_id
     from fxapk.core.report_io import _evidence_from_dict
 
+    if xref_checked:
+        from fxapk.core.method_links import method_binding
+
+        stamp = method_binding(sample, value, evidence, record)
+        evidence["provenance"]["method_binding"] = stamp
+        record.setdefault("method_bindings", []).append(stamp)
     evidence["occurrence_id"] = occurrence_id(_evidence_from_dict(evidence))
     evidence["admission"] = evaluate_usage([evidence], "dex_query")
     for lead in leads:

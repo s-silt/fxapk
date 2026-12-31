@@ -119,7 +119,9 @@ from fxapk.commands.case_cmd import (
     _read_report_json as _read_report_json,
     _read_report_object as _read_report_object,
     export_impl as export_impl,
+    digest,
     digest_impl as digest_impl,
+    report_review,
     letters_impl as letters_impl,
 )
 
@@ -1295,37 +1297,8 @@ def export(
     return export_impl(report_json=report_json, out=out, only_investigate=only_investigate)
 
 
-@app.command()
-def digest(
-    report_json: Path = typer.Argument(
-        ...,
-        help="已产出的 report.json 路径（analyze/auto/batch 写出的 JSON 报告）。",
-    ),
-    redact: bool = typer.Option(
-        True,
-        "--redact/--no-redact",
-        help=(
-            "脱敏高敏值（钱包私钥/助记词、后端凭据、个人隐私数据、加密配方）。"
-            "**默认脱敏**；确需明文原值时显式加 --no-redact。"
-        ),
-    ),
-) -> None:
-    """把 report.json 压成**紧凑摘要 JSON** 打印到 stdout（供任意 AI agent / 脚本低 token 消费）。
-
-    线索按优先级排序（最高档 > 待核 > 无需再核；同档高可信、C2 在前），只保留用于摘要分流与
-    回查定位的扁平字段 + 计数摘要，去掉端点全表 / 技术附录 / 富化原始数据等冗长内容。digest 不能
-    替代 canonical report 或原始 evidence；形成正式结论、调证动作或报告前必须回查二者。绝不抛——
-    读不到 / 坏 JSON 打印友好错误并退出码 1。
-
-    ★**默认脱敏**（本命令的默认值曾是明文，已翻转）。理由是这个出口的实际用法：本工具的主推
-      路径就是把 digest 的输出喂给 AI，而报告里可能含钱包私钥 / 助记词、个人手机号 / 身份证 /
-      银行卡、后端凭据与加密配方。默认明文意味着「按最省事的方式用」就等于把这些原值交出去，
-      而想要安全得额外记得加一个参数——安全选项不该是要额外记得的那个。
-
-      翻转之后两类失误的后果也不对称：忘了加 --no-redact 只是少看见几个值（回头补跑即可），
-      忘了加 --redact 则是高敏原值已经出去了、收不回来。
-    """
-    return digest_impl(report_json=report_json, redact=redact)
+app.command("report-review")(report_review)
+app.command()(digest)
 
 
 @app.command()

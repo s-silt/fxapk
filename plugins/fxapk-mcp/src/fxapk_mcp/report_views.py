@@ -380,7 +380,19 @@ def project_evidence_slice(report: Mapping[str, Any], *, evidence_id: object) ->
             "matches": [],
         }
 
+    reviewed: list[dict[str, Any]] = []
+    if not scan_truncated:
+        from fxapk.core.lead_review import compact, review_leads
+
+        for row in review_leads(dict(report))["items"]:
+            if not any(source["evidence_id"] == eid for source in row["sources"]):
+                continue
+            if len(reviewed) >= MAX_EVIDENCE_MATCHES:
+                truncated = True
+                break
+            reviewed.append(compact(row))
     return {
+        **({"lead_review": reviewed} if reviewed else {}),
         "status": "partial" if truncated else "ok",
         "evidence_id": eid,
         "match_count": total_matches,

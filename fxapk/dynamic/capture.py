@@ -53,6 +53,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fxapk.core import device, infra, tools
+from fxapk.dynamic import _capture_review
 from fxapk.dynamic.mirror import mirror_session
 from fxapk.core.closure import evaluate_capture_quality
 from fxapk.core.models import OBSERVED_CONTACT_SOURCES, SNI_MASQUERADE_KEY, Endpoint, Evidence
@@ -382,6 +383,7 @@ def _annotate_runtime_endpoints(
             }
         )
         if attributed:
+            _capture_review.annotate(runtime, matched_by_source)
             runtime["attribution"] = sorted(
                 {str(item.get("attribution", "unknown")) for item in attributed}
             )
@@ -1719,19 +1721,15 @@ def _capture(
     #   位置须在 _annotate_runtime_endpoints 之后：那里先对"归因否定"的端点做另一种 source 降级，
     #   本 remap 只处理仍在 observed-contact allowlist 内的证据，两种语义不相互覆盖。
     runtime_variant = "modified-runtime" if shim_injected_ever else "original-runtime"
-    if runtime_variant == "modified-runtime":
-        for endpoint in endpoints:
-            runtime_enrichment = endpoint.enrichment.setdefault("runtime", {})
-            if isinstance(runtime_enrichment, dict):
-                runtime_enrichment["variant"] = runtime_variant
-            for evidence in endpoint.evidences:
-                if evidence.source in OBSERVED_CONTACT_SOURCES:
-                    evidence.source = RUNTIME_MODIFIED_SOURCE
+    if shim_injected_ever:
+        _capture_review.mark_modified(endpoints, OBSERVED_CONTACT_SOURCES, RUNTIME_MODIFIED_SOURCE)
     capture_signals["runtime_variant"] = runtime_variant
+    verified_windows: _capture_review.ReviewWindows = {}
     quality = _build_capture_quality(
         floor_summary,
         mitm_endpoints,
         pcap_app_attr,
+        verified_windows=verified_windows,
         channel_ready=mitm_channel_ok or floor_handle is not None or ecapture_handle is not None,
         runtime_variant=runtime_variant,
         snapshot_table=snapshot_table,
@@ -1746,6 +1744,7 @@ def _capture(
         source_attrs=per_source_attr if per_source_attr else None,
         frida_compatibility=capture_signals["frida_compatibility"],
     )
+    _capture_review.bind_verified_windows(endpoints, verified_windows)
     capture_signals["quality"] = quality
     evidence_path_ok = (
         mitm_channel_ok
@@ -3362,20 +3361,6 @@ def _attribute_pcap_sources(
     return _merge_per_source_attributions(list(per_source.values())), per_source
 
 
-def _flow_payload_epochs(flow: Any) -> list[tuple[int, float, float]]:
-    """提取单条 ``Flow`` 的纯载荷 ``(conn_gen, first_ts, last_ts)`` 列表；仅对无载荷时间戳的合成测试 Flow 回退。"""
-    raw_epochs = getattr(flow, "payload_epochs", None)
-    if isinstance(raw_epochs, list) and raw_epochs:
-        return [(int(g), float(eft), float(elt)) for g, eft, elt in raw_epochs]
-    p_ft = float(getattr(flow, "payload_first_ts", 0.0) or 0.0)
-    p_lt = float(getattr(flow, "payload_last_ts", 0.0) or 0.0)
-    if p_ft > 0.0 or p_lt > 0.0:
-        return [(0, p_ft, p_lt)]
-    if bool(getattr(flow, "epochs_overflow", False)):
-        return []
-    return [(0, float(getattr(flow, "first_ts", 0.0) or 0.0), float(getattr(flow, "last_ts", 0.0) or 0.0))]
-
-
 def _count_same_conn_target_bidirectional(
     summary: Any,
     pcap_app_attr: Mapping[str, Any],
@@ -3384,6 +3369,7 @@ def _count_same_conn_target_bidirectional(
     source_summaries: tuple[Any, ...] | None = None,
     labeled_sources: Sequence[tuple[str, Any]] | None = None,
     source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    verified_windows: _capture_review.ReviewWindows | None = None,
 ) -> int | None:
     """统计存在**单文件内同一五元组、同一连接代次（conn_gen）**纯载荷双向交互且具备目标归因的业务端点数。"""
     if labeled_sources is not None:
@@ -3410,6 +3396,7 @@ def _count_same_conn_target_bidirectional(
             tuple[str, str, int, str, int],
             tuple[dict[int, list[tuple[float, float]]], dict[int, list[tuple[float, float]]]],
         ] = {}
+        names: dict[tuple[str, str, int, str, int], set[str]] = {}
         for f in flows:
             dst_pub = pcap_ingest._ip_public(f.dst_ip)
             src_pub = pcap_ingest._ip_public(f.src_ip)
@@ -3436,12 +3423,15 @@ def _count_same_conn_target_bidirectional(
                 local_ip, local_port, remote_ip, remote_port = str(f.dst_ip), int(f.dst_port), str(f.src_ip), int(f.src_port)
             if pcap_ingest.is_known_intercept_ip(remote_ip) or pcap_ingest.is_infrastructure_endpoint(remote_ip, remote_port):
                 continue
-            epochs = _flow_payload_epochs(f)
+            epochs = _capture_review.flow_payload_epochs(f)
             if not epochs:
                 continue
             proto = str(f.proto)
             canon_lip = _canon_local_ip(local_ip) or local_ip
             ckey = (proto, canon_lip, local_port, remote_ip, remote_port)
+            if (verified_windows is not None and remote_is_dst and len({e[0] for e in epochs}) == 1
+                    and not getattr(f, "epochs_overflow", False)):
+                names.setdefault(ckey, set()).update(getattr(f, "sni", set()))
             bucket = conns.get(ckey)
             if bucket is None:
                 bucket = ({}, {})
@@ -3454,22 +3444,26 @@ def _count_same_conn_target_bidirectional(
             if not shared_gens:
                 continue
             ep_key = f"{proto}/{rip}:{rport}"
-            if ep_key in verified_eps:
+            if ep_key in verified_eps and verified_windows is None:
                 continue
             ep_attr = src_attr.get(ep_key)
             if not (isinstance(ep_attr, dict) and ep_attr.get("is_target_app") is True):
                 continue
-            if snapshot_table is None:
+            for gen in shared_gens:
+                windows = []
+                for side in (out_by_gen, in_by_gen):
+                    match = next(((ft, lt) for ft, lt in side[gen] if snapshot_table is None or
+                                  _is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table)), None)
+                    if match is None:
+                        break
+                    windows.append(match)
+                if len(windows) != 2:
+                    continue
                 verified_eps.add(ep_key)
-                continue
-            # 要求同一 conn_gen 内的出站与入站纯载荷时间窗各自具备非冲突的本地 IP+端口级 confirmed 目标匹配，
-            # 绝不放行控制包拉宽的时间窗、跨连接代次复用、probable 回退或多宿主不同本地 IP。
-            if any(
-                any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in out_by_gen[gen])
-                and any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in in_by_gen[gen])
-                for gen in shared_gens
-            ):
-                verified_eps.add(ep_key)
+                if verified_windows is None:
+                    break
+                _capture_review.record(verified_windows, label, ep_key, windows, lport, gen,
+                                       names.get((proto, lip, lport, rip, rport), set()))
     return len(verified_eps) if saw_valid_flows else None
 
 
@@ -3564,7 +3558,7 @@ def _source_confirmed_mitm_flows(
         has_epochs = isinstance(raw_epochs, list) and bool(raw_epochs)
         epochs_overflow = bool(getattr(f, "epochs_overflow", False))
         windows = (
-            [(p_ft, p_lt) for _g, p_ft, p_lt in _flow_payload_epochs(f)]
+            [(p_ft, p_lt) for _g, p_ft, p_lt in _capture_review.flow_payload_epochs(f)]
             if pbytes > 0
             else [(float(getattr(f, "first_ts", 0.0) or 0.0), float(getattr(f, "last_ts", 0.0) or 0.0))]
         )
@@ -3700,6 +3694,7 @@ def _build_capture_quality(
     labeled_sources: Sequence[tuple[str, Any]] | None = None,
     source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
     frida_compatibility: Mapping[str, object] | None = None,
+    verified_windows: _capture_review.ReviewWindows | None = None,
 ) -> dict[str, object]:
     """构建严格业务证据质量：强制单文件同连接代次纯载荷双向归因，并独立保留 floor 与 eCapture 解析状态。"""
     quality = _build_capture_quality_base(
@@ -3716,6 +3711,7 @@ def _build_capture_quality(
             strict_floor_bidir = _count_same_conn_target_bidirectional(
                 floor_summary,
                 pcap_app_attr,
+                verified_windows=verified_windows,
                 snapshot_table=snapshot_table,
                 source_summaries=source_summaries,
                 labeled_sources=labeled_sources,

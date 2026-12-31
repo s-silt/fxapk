@@ -255,6 +255,44 @@ def _read_report_object(path: Path, *, digest_hints: bool = False) -> dict[str, 
     return report
 
 
+def report_review(
+    report_json: Path = typer.Argument(..., help="当前本地 report.json。"),
+    out: Path = typer.Option(..., "--out", help="新文件路径，不覆盖已有文件。"),
+    compare: Path | None = typer.Option(None, "--compare", help="显式指定旧版 report.json。"),
+    output_format: str = typer.Option("html", "--format", help="html 或 json，均保留原值。"),
+    package_id: str = typer.Option("", "--package-id", help="当前证据包编号，用于复算候选编号。"),
+) -> None:
+    """离线复核已保存的线索、来源、受文对象及变化。"""
+    report_review_impl(report_json, out, compare, output_format, package_id)
+
+
+def report_review_impl(report_json: Path, out: Path, compare: Path | None, output_format: str, package_id: str) -> None:
+    import json
+
+    from fxapk.core.atomic import atomic_create_bytes
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.html import render_to_string
+    from fxapk.report.review import build_review
+
+    if output_format not in ("html", "json"):
+        raise typer.BadParameter("--format 仅支持 html 或 json")
+    typer.echo("复核文件包含未脱敏原值，请仅在授权范围内保存和查看。", err=True)
+    report = _read_report_object(report_json)
+    previous = _read_report_object(compare) if compare is not None else None
+    try:
+        review = build_review(report, previous, package_id=package_id)
+        if output_format == "json":
+            body = json.dumps(review, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        else:
+            body = render_to_string(report_from_dict(report), review=review)
+        if not atomic_create_bytes(out, body.encode("utf-8")):
+            typer.echo("复核输出文件已存在，请另选新路径。", err=True)
+            raise typer.Exit(code=1)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        typer.echo(f"复核失败（{type(exc).__name__}），请核对报告结构与输出目录。", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 def export_impl(
     report_json: Path,
     out: str,
@@ -286,6 +324,38 @@ def export_impl(
         logger.exception("[cli] export 导出 IOC CSV 异常")
         typer.echo(f"错误：导出失败：{safe_exception_text(exc)}", err=True)
         raise typer.Exit(code=1) from exc
+
+
+def digest(
+    report_json: Path = typer.Argument(
+        ...,
+        help="已产出的 report.json 路径（analyze/auto/batch 写出的 JSON 报告）。",
+    ),
+    redact: bool = typer.Option(
+        True,
+        "--redact/--no-redact",
+        help=(
+            "脱敏高敏值（钱包私钥/助记词、后端凭据、个人隐私数据、加密配方）。"
+            "**默认脱敏**；确需明文原值时显式加 --no-redact。"
+        ),
+    ),
+) -> None:
+    """把 report.json 压成**紧凑摘要 JSON** 打印到 stdout（供任意 AI agent / 脚本低 token 消费）。
+
+    线索按优先级排序（最高档 > 待核 > 无需再核；同档高可信、C2 在前），只保留用于摘要分流与
+    回查定位的扁平字段 + 计数摘要，去掉端点全表 / 技术附录 / 富化原始数据等冗长内容。digest 不能
+    替代 canonical report 或原始 evidence；形成正式结论、调证动作或报告前必须回查二者。绝不抛——
+    读不到 / 坏 JSON 打印友好错误并退出码 1。
+
+    ★**默认脱敏**（本命令的默认值曾是明文，已翻转）。理由是这个出口的实际用法：本工具的主推
+      路径就是把 digest 的输出喂给 AI，而报告里可能含钱包私钥 / 助记词、个人手机号 / 身份证 /
+      银行卡、后端凭据与加密配方。默认明文意味着「按最省事的方式用」就等于把这些原值交出去，
+      而想要安全得额外记得加一个参数——安全选项不该是要额外记得的那个。
+
+      翻转之后两类失误的后果也不对称：忘了加 --no-redact 只是少看见几个值（回头补跑即可），
+      忘了加 --redact 则是高敏原值已经出去了、收不回来。
+    """
+    return _facade().digest_impl(report_json=report_json, redact=redact)
 
 
 def digest_impl(

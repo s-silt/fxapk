@@ -75,7 +75,10 @@ def to_dict(report: Report) -> dict[str, Any]:
     # callers need not go through report_io.write_report).  Normalize the copy
     # so every new external representation uses the object-valued contract
     # without mutating the caller's typed report.
+    from fxapk.core.lead_review import refresh_summary
+
     canonicalize_source_status_tree(payload)
+    refresh_summary(payload)
     return payload
 
 

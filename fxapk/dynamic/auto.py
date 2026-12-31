@@ -1842,6 +1842,10 @@ def _merge_capture_stage(
                             original_identity.get("sha256") if isinstance(original_identity, dict) else None)
                         row["runtime_variant"] = payload.get("runtime_variant", "unknown")
                         row["package_matches"] = payload.get("package_name") == report.package_name
+                        signals = payload.get("capture_signals")
+                        attribution = signals.get("pcap_app_attribution") if isinstance(signals, dict) else None
+                        if isinstance(attribution, dict) and type(attribution.get("target_uid")) is int:
+                            row["target_uid"] = attribution["target_uid"]
                         row["quality_after_merge"] = (
                             dict(report.meta.get("capture_quality", {}))
                             if merge_step["status"] == _DONE else {}

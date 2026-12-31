@@ -59,6 +59,7 @@ from fxapk.core.models import (
     Severity,
     seal_base_advice,
 )
+from fxapk.dynamic._capture_review import bridge_refs
 from fxapk.dynamic._merge_decrypt import _parse_envelope as _parse_envelope
 from fxapk.dynamic._merge_envelopes import (
     _load_runtime_messages as _load_runtime_messages,
@@ -1135,8 +1136,7 @@ def _add_runtime_jsbridge_leads(report: Report, jb_hints: list[str], event_index
     for hint in jb_hints:
         value = f"JSBridge:{hint}"
         key = (LeadCategory.CONFIG_KEY.value, value)
-        refs = scoped_event_refs((event_index or {}).get(hint), source=_RUNTIME_SOURCE,
-                                 location="runtime", snippet=f"运行时暴露/调用：{hint}")
+        refs = bridge_refs(hint, (event_index or {}).get(hint), _RUNTIME_SOURCE)
         if key in existing:
             for ref in refs:
                 append_capture_ref(report, LeadCategory.CONFIG_KEY, value, ref)

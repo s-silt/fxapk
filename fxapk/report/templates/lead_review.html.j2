@@ -1,0 +1,127 @@
+<section id="evidence-review" aria-labelledby="review-heading">
+  {% set entries = review["items"] %}
+  {% set current = entries|rejectattr("historical")|list %}
+  <div class="review-title">
+    <h2 id="review-heading">线索复核</h2>
+    <a href="#overview">跳至原报告 ↓</a>
+  </div>
+  <div class="review-stats">
+    <strong>{{ current|selectattr("claims.draft_eligible")|list|length }} 条可起草</strong>
+    <span>{{ current|selectattr("conflicts")|list|length }} 条有冲突</span>
+    {% if review.collapsed %}<span>另有 {{ review.collapsed }} 条无需调证，完整条目见 JSON</span>{% endif %}
+    {% if review.comparison %}
+      {% set counts = review.comparison.counts %}
+      <span>升档 {{ counts.promoted }} · 降档 {{ counts.demoted }} · 受文对象变化 {{ counts.recipient_changed }}</span>
+      <span>新增 {{ counts.added }} · 仅旧版 {{ counts.removed }} · 无变化 {{ counts.unchanged }} · 不可比 {{ counts.incomparable }}</span>
+    {% else %}<span>单份报告 · 未指定对照</span>{% endif %}
+  </div>
+  {% if review.comparison and not review.comparison.same_sample %}
+    <p class="rev-warn">两份报告的样本指纹不一致或缺失。仅对比报告值，不合并证据。</p>
+  {% endif %}
+  {% if review.comparison and review.comparison.status == 'not_compared' %}
+    <p class="rev-warn">缺少可比较的线索集合，请核对两份原报告。</p>
+  {% endif %}
+  {% if review.omitted or (review.comparison and review.comparison.removed_omitted) %}
+    <p class="rev-warn">复核列表未展开当前 {{ review.omitted }} 条、旧版 {{ review.comparison.removed_omitted if review.comparison else 0 }} 条。请查原报告。</p>
+  {% endif %}
+  {% if review.quality %}
+    <p>动态质量　默认 <b>{{ review.quality.default }}</b> · 仅原始运行 <b>{{ review.quality.strict }}</b>
+    {% if review.quality.default != review.quality.strict %} · 严格模式限制修改运行提供的证明{% endif %}。全案闭环另见概览。</p>
+  {% endif %}
+  <div class="review-controls" hidden>
+    <label>对象或编号<input type="search" id="review-object" placeholder="线索、角色、受文对象"></label>
+    <label>来源<input type="search" id="review-source" placeholder="来源、位置或方法"></label>
+    <label>建议<select id="review-advice">
+      <option value="">全部建议</option>
+      {% for value in entries|map(attribute="advice")|select|map('string')|unique %}
+      <option value="{{ value }}">{{ value }}</option>
+      {% endfor %}
+    </select></label>
+    {% if review.comparison %}
+    <label>变化<select id="review-change">
+      <option value="">全部变化</option>
+      {% for code, label in change_labels.items() if code != "single" %}
+      <option value="{{ code }}">{{ label }}</option>
+      {% endfor %}
+    </select></label>
+    {% endif %}
+    <label>缺口<select id="review-gap">
+      <option value="">全部状态</option><option value="conflict">存在冲突</option>
+      {% for code in review_gaps %}
+      <option value="{{ code }}">{{ gap_labels.get(code, code) }}</option>
+      {% endfor %}
+    </select></label>
+    <button id="review-clear" type="button">清空筛选</button>
+  </div>
+  <div class="review-nav" hidden>
+    <span role="status" aria-live="polite"></span>
+    <button id="review-prev" type="button">上一页</button><button id="review-next" type="button">下一页</button>
+  </div>
+  {% for r in entries %}
+    <details class="review-row" open id="review-{{ r['id'] }}-{{ loop.index }}" data-review-id="{{ r['id'] }}"
+             data-change="{{ r.change|join(' ') }}" data-advice="{{ r.advice or '' }}"
+             data-gap="{{ r.gaps|join(' ') }}{% if r.conflicts %} conflict{% endif %}"
+             data-bidirectional="{{ 'yes' if r.claims.bidirectional else 'no' }}">
+      <summary>
+        <span class="rev-line">
+          <span class="rev-object"><small>{{ r.category }} · {{ r["id"][:12] }}</small>
+          {% if r.linked %}<a class="review-origin" href="#lead-{{ r.position }}">查看原值 #{{ r.position }}</a>
+          {% elif r.historical %}<bdi>{{ r.value }}</bdi>{% else %}请回查原始 JSON{% endif %}</span>
+          <span><small>{{ r.role or "候选受文对象" }}{% if r.subject %} · {{ r.subject }}{% endif %}</small>
+            <bdi>{{ r.recipient or "待核实" }}</bdi></span>
+          <span><small>{% if r.historical %}仅供核对旧版{% elif r.claims.draft_eligible %}可起草 · 待审核{% else %}未达到起草条件{% endif %}</small>
+            <b>{{ r.advice or "建议缺失" }}</b>
+            {% for code in r.change if code != 'single' and (code != 'changed' or r.change|length == 1) %}
+            <span class="rev-change">{{ change_labels.get(code,code) }}</span>
+            {% endfor %}
+          </span>
+        </span>
+        <span class="rev-facts">{{ r.source_groups }} 组可用依据 · {{ r.methods|length }} 处方法
+          {% for k,label in fact_labels.items() if r.claims[k] %} · {{ label }}{% endfor %}
+          {% if r.conflicts %}<span class="rev-warn">　{{ gap_labels.get(r.conflicts[0],r.conflicts[0]) }}</span>{% endif %}
+          {% if r.gaps %}　待核 · {{ gap_labels.get(r.gaps[0],r.gaps[0]) }}{% if r.gaps|length > 1 %} 等 {{ r.gaps|length }} 项{% endif %}{% endif %}
+        </span>
+      </summary>
+      <div class="rev-body">
+        {% if r.previous %}
+        <p><b>旧版</b>　{{ r.previous.advice or '建议未记录' }} · {{ r.previous.recipient or '对象未记录' }}　
+          变化字段 {{ r.previous.fields|join('、') }}</p>
+        {% endif %}
+        {% if r.shape_uncertain %}<p class="rev-warn">标的形态存疑，先核实它是否确为地址。</p>{% endif %}
+        {% if r.sni_masquerade %}<p class="rev-warn">存在借用 SNI 的迹象。请核实实际地址与端口，勿向被借用域名持有方发函。</p>{% endif %}
+        <p><b>受文依据</b>　{{ r.readiness }} · {{ r.requests|join("、") or "待核请求事项" }}
+          {% if not r.claims.operator_verified %}。接入、托管或共享基础设施均可能解释该关联，不能据此认定运营主体。{% endif %}</p>
+        <div class="rev-sources">
+          {% for s in r.sources if not r.claims.advice or s.state in ("admitted", "exact") %}
+          <div><b>{{ s.source or "旧版来源" }}</b>　{{ s.state }} · {{ s.scope }} · {{ s.evidence_id }}
+            <code>{{ s.location or "位置缺失" }}</code>
+            {% if s.locator %} · {{ s.locator }}{% endif %}
+            {% if s.candidate_id %} · {{ s.candidate_id }}{% endif %}
+          </div>
+          {% else %}<p>未记录可定位的来源。</p>{% endfor %}
+          {% if r.sources_omitted %}<p>还有 {{ r.sources_omitted }} 条引用未展开。</p>{% endif %}
+          {% for m in r.methods %}
+          <div><b>{{ "精确引用" if m.kind == "exact" else "方法上下文" }}</b>　<code>{{ m.method }} · {{ m.location }}</code>
+            <div>{{ m.dex }} · {% if m.kind == "exact" %}{{ m.offset }} {{ m.unit }} · 回执 {{ m.receipt }}
+            {% else %}{{ m.via }} · {{ m.tool }} · {{ m.index_key }} · {{ m.branches }} 个候选分支
+              {% for path in m.paths %}<div>调用方向 · 深度 {{ path.depth }}　{{ path.nodes|join(' → ') }}</div>{% endfor %}
+            {% endif %}</div>
+          </div>
+          {% endfor %}
+          {% for e in r.observations %}
+          <div><b>{{ e.kind }}</b>　{{ e.round }} · {{ e.variant }} · {{ e.capture_ref }}
+          {% if e.flow %} · {{ e.flow }}{% endif %}{% if e.pointer %} · {{ e.pointer }}{% endif %}
+          {% if e.field_path %} · {{ e.field_path }} · {{ e.events }}{% endif %}</div>
+          {% endfor %}
+        </div>
+        {% if r.conflicts %}<p class="rev-warn"><b>冲突</b>　{% for code in r.conflicts %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif %}
+        {% if r.gaps %}<p><b>待补依据</b>　{% for code in r.gaps %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif %}
+        <p><b>下一步</b>　{% if r.historical %}回查旧报告来源，勿沿用旧版建议。
+          {% elif r.conflicts %}对照来源坐标，复核样本、端点和采集轮次。
+          {% elif r.value.startswith("JSBridge:") %}核对桥接方法及调用事件。仅注册无法证明调用。
+          {% elif r.claims.draft_eligible %}按上列来源核对受理范围、时间窗和请求事项，审核后再签发。
+          {% else %}从原始位置核对方法、运行依据与受理主体。{% endif %}</p>
+      </div>
+    </details>
+  {% endfor %}
+</section>

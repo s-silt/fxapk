@@ -1869,6 +1869,11 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         digest["runtime_diagnostics"] = diagnostics
     if (rtc_view := _compact_rtc_screen_share(meta.get("rtc_screen_share"))) is not None:
         digest["rtc_screen_share"] = rtc_view
+    from fxapk.core.lead_review import review_leads, summary
+
+    review = review_leads(report)
+    if review["items"]:
+        digest["lead_review"] = summary(review)
     return digest
 
 

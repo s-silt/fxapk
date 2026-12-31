@@ -2089,6 +2089,10 @@ def run(ctx: "AnalysisContext", config: AnalysisConfig) -> Report:
     # meta/leads/endpoints/findings 信号加权定类，并据类型**追加**针对性调证 Lead（只追加、不改已有
     # Lead）。已自带 try/except 兜底、属组装后增强，不纳入核心阶段状态。
     classify_app(report)
+    if report.meta.get("jadx_judgment_ledger"):
+        from fxapk.core.method_links import attach_index
+
+        attach_index(report, getattr(state.ctx, "jadx_cache_root", None))
     return report
 
 

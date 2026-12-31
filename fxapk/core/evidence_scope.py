@@ -98,6 +98,10 @@ def serialized_lead_case_evidence_refs(
     qualification rule and preserves the valid case+batch scenario.
     """
     refs = serialized_case_evidence_refs(lead, "source_refs")
+    if any(r.get("source") == "static-dex-xref" for r in refs):
+        from fxapk.core.method_links import receipt_status
+
+        refs = [r for r in refs if receipt_status(report, lead.get("value"), r) != "receipt_mismatch"]
     wanted = _network_key(lead.get("category"), lead.get("value"))
     if wanted is None:
         return refs

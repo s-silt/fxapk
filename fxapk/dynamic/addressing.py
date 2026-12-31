@@ -91,10 +91,14 @@ def project_addressing(report: Report, payload: RuntimePayload) -> int:
                        "target_attributed": True, "business_traffic_observed": True,
                        "observed_values": sorted({r["value"] for r in observations if isinstance(r.get("value"), str)})})
     bindings = review_runtime(artifacts, events, sample_sha256=sample, body_records=bodies, rounds=rounds)
+    from fxapk.core.runtime_links import field_binding
     by_sha = {a.get("sha256"): a for a in artifacts if isinstance(a, dict) and isinstance(a.get("sha256"), str)}
     for binding in bindings:
         art = by_sha.get(binding["artifact_sha256"], {})
         binding["capture_ref"] = namespace
+        for link in binding["correlations"]:
+            if link["consumption"] == "verified":
+                link["binding"] = field_binding(binding, link)
         binding["material_comparisons"] = sorted([
             {**compare_material(art, b), "capture_ref": namespace, "runtime_variant": b.get("runtime_variant")}
             for b in bodies if b.get("source_url") == art.get("source_url")

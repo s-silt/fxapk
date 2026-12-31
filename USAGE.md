@@ -28,6 +28,7 @@
 | Phase-2 复核记录 | `fxapk case review out/case-package.json --reviewer reviewer --status accepted --gate-receipt phase2/gate-receipt.json --out out/case-review.json` |
 | 并列查看四种状态 | `fxapk case status out/case-package.json --review out/case-review.json` |
 | 一页要点（**默认脱敏**；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk digest out/app.json`；看原值加 `--no-redact` |
+| 离线复核线索与受文依据 | `fxapk report-review out/app.json --compare old/app.json --out review.html`。省略 `--compare` 即仅看本次。可加 `--format json --package-id 包编号` 输出候选定位。两种格式均含原值，指定新文件。|
 | Android UI 截图、布局与固定动作（可选插件） | `fxapk ui --help`，见 [ANDROID-UI.md](ANDROID-UI.md) |
 | 真机抓包 | `fxapk capture <包名>`（支持 `--mode`、`--antidetect`、`--tls-backend auto\|frida\|ecapture`） |
 | 设备基础信息 | `fxapk doctor --profile device-only` 仅读设备信息，即使加 `--fix` 也不修复；本机 adb 服务可能启停。通过不代表采集条件满足。 |
