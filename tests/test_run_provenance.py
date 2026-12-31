@@ -103,3 +103,75 @@ def analyzed_report():
     sample = SAMPLES[0]
     ctx = FakeContext(dex_strings=sample.dex_strings, files=sample.files)
     return pipeline.run(ctx, AnalysisConfig(online=False))
+
+
+@pytest.mark.parametrize(
+    ("process", "native", "reported", "expected"),
+    [
+        (0x8664, 0xAA64, "AMD64", "ARM64"),
+        (0x014C, 0x8664, "x86", "AMD64"),
+        (0, 0x014C, "x86", "x86"),
+        (0, 0x01C4, "ARM", "ARM"),
+        (0, 0xFFFF, "future", "future"),
+    ],
+)
+def test_run_environment_windows_uses_host_machine(
+    monkeypatch: pytest.MonkeyPatch, process: int, native: int, reported: str, expected: str
+) -> None:
+    import ctypes
+    import platform
+    import sys
+    from types import SimpleNamespace
+
+    calls: list[int] = []
+
+    def current() -> int:
+        return 123
+
+    def query(handle: int, guest: object, host: object) -> int:
+        calls.append(handle)
+        ctypes.cast(guest, ctypes.POINTER(ctypes.c_ushort))[0] = process
+        ctypes.cast(host, ctypes.POINTER(ctypes.c_ushort))[0] = native
+        return 1
+
+    kernel = SimpleNamespace(GetCurrentProcess=current, IsWow64Process2=query)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
+    monkeypatch.setattr(platform, "machine", lambda: reported)
+    monkeypatch.setattr(sys, "platform", "win32")
+    env = pipeline._run_environment()
+    assert env["machine"] == expected
+    assert calls == [123]
+    assert env.keys() <= set(pipeline._RUN_ENV_FIELDS)
+
+
+@pytest.mark.parametrize("mode", ["missing", "failed", "other_os"])
+def test_run_environment_preserves_machine_fallback(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import ctypes
+    import platform
+    import sys
+    from types import SimpleNamespace
+
+    calls: list[str] = []
+
+    def current() -> int:
+        return 123
+
+    def fail(handle: int, guest: object, host: object) -> int:
+        ctypes.cast(host, ctypes.POINTER(ctypes.c_ushort))[0] = 0xAA64
+        return 0
+
+    def load(name: str, **kwargs: object) -> SimpleNamespace:
+        calls.append(name)
+        kernel = SimpleNamespace(GetCurrentProcess=current)
+        if mode == "failed":
+            kernel.IsWow64Process2 = fail
+        return kernel
+
+    monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
+    monkeypatch.setattr(platform, "machine", lambda: "test-arch")
+    monkeypatch.setattr(sys, "platform", "linux" if mode == "other_os" else "win32")
+    env = pipeline._run_environment()
+    assert env["machine"] == "test-arch" and env["python"]
+    assert calls == ([] if mode == "other_os" else ["kernel32"])

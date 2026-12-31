@@ -220,6 +220,40 @@ def _dependency_versions() -> dict[str, str]:
 _RUN_ENV_FIELDS = ("os", "os_release", "machine", "python", "python_implementation")
 
 
+def _run_machine() -> str:
+    import platform
+    import sys
+
+    reported = platform.machine()
+    if sys.platform != "win32" or not reported:
+        return reported
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        current = kernel.GetCurrentProcess
+        current.argtypes = []
+        current.restype = wintypes.HANDLE
+        query = kernel.IsWow64Process2
+        machine_ptr = ctypes.POINTER(wintypes.USHORT)
+        query.argtypes = [wintypes.HANDLE, machine_ptr, machine_ptr]
+        query.restype = wintypes.BOOL
+        process = wintypes.USHORT()
+        native = wintypes.USHORT()
+        if not query(current(), ctypes.byref(process), ctypes.byref(native)):
+            logger.debug("IsWow64Process2 未返回宿主架构，沿用 platform.machine()")
+            return reported
+    except (AttributeError, ImportError, OSError):
+        logger.debug("无法查询 Windows 宿主架构，沿用 platform.machine()", exc_info=True)
+        return reported
+
+    return {0x014C: "x86", 0x01C4: "ARM", 0x8664: "AMD64", 0xAA64: "ARM64"}.get(
+        native.value, reported
+    )
+
+
 def _run_environment() -> dict[str, str]:
     """跑这次分析的运行环境 → report.meta 复现锚点。
 
@@ -234,7 +268,7 @@ def _run_environment() -> dict[str, str]:
     getters = {
         "os": _platform.system,
         "os_release": _platform.release,
-        "machine": _platform.machine,
+        "machine": _run_machine,
         "python": _platform.python_version,
         "python_implementation": _platform.python_implementation,
     }
