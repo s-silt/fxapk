@@ -843,6 +843,7 @@
     [data-review-loading] #toc:empty::before { content:""; display:block; height:29px }
     [data-review-loading] .review-row,
     [data-review-loading] #evidence-review ~ section { display:none }
+    #evidence-review ~ section { contain:layout style }
   }
 {% endif -%}
 </style>
@@ -1064,48 +1065,15 @@
   {% endmacro %}
 
   {#- ============ ★ 应用层加密配方（凭此可离线解密全部加密流量） ============ -#}
-  {% set crypto_recipe_visible_leads = [] %}
-  {% set crypto_recipe_skip = namespace(n=0) %}
-  {% for lead in crypto_recipe_leads %}
-    {% if (lead.advice|advice_label) != "无需调证" %}
-      {% set _ = crypto_recipe_visible_leads.append(lead) %}
-    {% else %}
-      {% set crypto_recipe_skip.n = crypto_recipe_skip.n + 1 %}
-    {% endif %}
-  {% endfor %}
-  {% if crypto_recipe_visible_leads or crypto_recipe_skip.n %}
+  {% set crypto_recipe_visible_leads, crypto_recipe_skip = document_rows(crypto_recipe_leads) %}
+  {% if crypto_recipe_visible_leads or crypto_recipe_skip %}
   <section id="crypto-recipe">
     <h2><span class="star">★</span> 应用层加密配方 <span class="muted" style="font-size:13px;font-weight:400">（算法 / key / iv 推导 / 信封字段 —— 凭此可离线解密全部 {data,timestamp} 信封流量）</span></h2>
     {% if crypto_recipe_visible_leads %}
-    <table class="lead-table">
-      <thead>
-        <tr>
-          <th class="c-val">配方摘要</th>
-          <th>调证建议</th>
-          <th>说明 / 用途</th>
-          <th>取证依据（APK 内位置）</th>
-          <th>置信度</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for lead in crypto_recipe_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td><span class="mono-strong">{{ lead.value }}</span>
-            {% if lead.where_to_request %}<div class="muted" style="font-size:12px">{{ lead.where_to_request }}</div>{% endif %}
-          </td>
-          <td>{{ advice_badge(lead.advice) }}</td>
-          <td>{% if lead.notes %}<div class="muted" style="font-size:12px">{{ lead.notes }}</div>{% endif %}
-            {% if lead.evidence_to_obtain %}<ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>{% endif %}
-          </td>
-          <td>{{ source_refs_cell(lead) }}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "crypto_recipe_leads.html.j2" +%}
     {% endif %}
-    {% if crypto_recipe_skip.n %}
-    <div class="muted">另有 {{ crypto_recipe_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if crypto_recipe_skip %}
+    <div class="muted">另有 {{ crypto_recipe_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
   </section>
   {% endif %}
@@ -1113,50 +1081,14 @@
   {#- ============ ② ★ 调用插件 / 配置键值 ============ -#}
   <section id="config-keys">
     <h2><span class="num">②</span> <span class="star">★</span> 调用插件 / 配置键值 <span class="muted" style="font-size:13px;font-weight:400">（具体 Key=值 / 所属公司 / 调证建议 / 取证依据）</span></h2>
-    {% set config_key_visible_leads = [] %}
-    {% set config_key_skip = namespace(n=0) %}
-    {% for lead in config_key_leads %}
-      {% if (lead.advice|advice_label) != "无需调证" %}
-        {% set _ = config_key_visible_leads.append(lead) %}
-      {% else %}
-        {% set config_key_skip.n = config_key_skip.n + 1 %}
-      {% endif %}
-    {% endfor %}
+    {% set config_key_visible_leads, config_key_skip = document_rows(config_key_leads) %}
     {% if config_key_visible_leads %}
-    <table class="lead-table">
-      <thead>
-        <tr>
-          <th class="c-val">Key = 值</th>
-          <th class="c-subj">所属公司</th>
-          <th>调证建议</th>
-          <th>取证依据（APK 内位置）</th>
-          <th>置信度</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for lead in config_key_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td><span class="mono-strong">{{ lead.value }}</span>
-            {% if lead.notes %}<div class="muted" style="font-size:12px">{{ lead.notes }}</div>{% endif %}
-            {% if lead.where_to_request %}<div class="muted" style="font-size:12px">向谁调取：{{ lead.where_to_request }}</div>{% endif %}
-          </td>
-          <td>{{ lead.subject or "—" }}</td>
-          <td>{{ advice_badge(lead.advice) }}
-            {% if lead.evidence_to_obtain %}
-            <ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>
-            {% endif %}
-          </td>
-          <td>{{ source_refs_cell(lead) }}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "config_key_leads.html.j2" +%}
     {% elif not config_key_leads %}
       <div class="empty">未抠取到配置键值（如 GETUI_APPID / PUSH_APPKEY 等）。可能为非 uni-app 工程或 manifest meta-data 为空。</div>
     {% endif %}
-    {% if config_key_skip.n %}
-    <div class="muted">另有 {{ config_key_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if config_key_skip %}
+    <div class="muted">另有 {{ config_key_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
   </section>
 
@@ -1377,112 +1309,39 @@
   {#- ============ ⑤ 第三方 SDK → 厂商 ============ -#}
   <section id="sdk">
     <h2><span class="num">⑤</span> 第三方 SDK → 厂商清单</h2>
-    {% set sdk_leads = [] %}
-    {% for group in lead_groups %}{% if group.category.value == "SDK_SERVICE" %}{% set _ = sdk_leads.extend(group.leads) %}{% endif %}{% endfor %}
-    {% set sdk_visible_leads = [] %}
-    {% set sdk_skip = namespace(n=0) %}
-    {% for lead in sdk_leads %}
-      {% if (lead.advice|advice_label) != "无需调证" %}
-        {% set _ = sdk_visible_leads.append(lead) %}
-      {% else %}
-        {% set sdk_skip.n = sdk_skip.n + 1 %}
-      {% endif %}
-    {% endfor %}
+    {% set sdk_visible_leads, sdk_skip = document_rows(sdk_leads) %}
     {% if sdk_visible_leads %}
-    <table>
-      <thead><tr><th>SDK / 服务</th><th>厂商（归属主体）</th><th>调证建议</th><th>向谁调取</th><th>可调取证据</th><th>置信度</th></tr></thead>
-      <tbody>
-        {% for lead in sdk_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td>{{ lead.value }}</td>
-          <td>{{ lead.subject or "—" }}</td>
-          <td>{{ advice_badge(lead.advice) }}</td>
-          <td>{{ lead.where_to_request or "—" }}</td>
-          <td>{% if lead.evidence_to_obtain %}<ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "sdk_leads.html.j2" +%}
     {% elif not sdk_leads %}
       <div class="empty">未识别到第三方 SDK / 服务。</div>
     {% endif %}
-    {% if sdk_skip.n %}
-    <div class="muted">另有 {{ sdk_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if sdk_skip %}
+    <div class="muted">另有 {{ sdk_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
   </section>
 
   {#- ============ ⑥ 支付/资金线索 · 联系方式线索 ============ -#}
   <section id="payment-contact">
     <h2><span class="num">⑥</span> 支付 / 资金线索 · 联系方式线索</h2>
-    {% set pay_leads = [] %}
-    {% set contact_leads = [] %}
-    {% for group in lead_groups %}
-      {% if group.category.value == "PAYMENT" %}{% set _ = pay_leads.extend(group.leads) %}{% endif %}
-      {% if group.category.value == "CONTACT" %}{% set _ = contact_leads.extend(group.leads) %}{% endif %}
-    {% endfor %}
 
-    {% set pay_visible_leads = [] %}
-    {% set pay_skip = namespace(n=0) %}
-    {% for lead in pay_leads %}
-      {% if (lead.advice|advice_label) != "无需调证" %}
-        {% set _ = pay_visible_leads.append(lead) %}
-      {% else %}
-        {% set pay_skip.n = pay_skip.n + 1 %}
-      {% endif %}
-    {% endfor %}
+    {% set pay_visible_leads, pay_skip = document_rows(pay_leads) %}
 
     <h3>支付 / 资金线索</h3>
     {% if pay_visible_leads %}
-    <table>
-      <thead><tr><th>线索值</th><th>归属主体</th><th>调证建议</th><th>向谁调取</th><th>可调取证据</th><th>置信度</th></tr></thead>
-      <tbody>
-        {% for lead in pay_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td><span class="mono-strong">{{ lead.value }}</span></td>
-          <td>{{ lead.subject or "—" }}</td>
-          <td>{{ advice_badge(lead.advice) }}</td>
-          <td>{{ lead.where_to_request or "—" }}</td>
-          <td>{% if lead.evidence_to_obtain %}<ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "payment_leads.html.j2" +%}
     {% elif not pay_leads %}<div class="empty">未提取到支付 / 资金线索。</div>{% endif %}
-    {% if pay_skip.n %}
-    <div class="muted">另有 {{ pay_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if pay_skip %}
+    <div class="muted">另有 {{ pay_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
 
-    {% set contact_visible_leads = [] %}
-    {% set contact_skip = namespace(n=0) %}
-    {% for lead in contact_leads %}
-      {% if (lead.advice|advice_label) != "无需调证" %}
-        {% set _ = contact_visible_leads.append(lead) %}
-      {% else %}
-        {% set contact_skip.n = contact_skip.n + 1 %}
-      {% endif %}
-    {% endfor %}
+    {% set contact_visible_leads, contact_skip = document_rows(contact_leads) %}
 
     <h3>联系方式线索</h3>
     {% if contact_visible_leads %}
-    <table>
-      <thead><tr><th>线索值</th><th>类型 / 备注</th><th>调证建议</th><th>取证依据</th><th>置信度</th></tr></thead>
-      <tbody>
-        {% for lead in contact_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td><span class="mono-strong">{{ lead.value }}</span></td>
-          <td>{{ lead.notes or lead.subject or "—" }}</td>
-          <td>{{ advice_badge(lead.advice) }}</td>
-          <td>{{ source_refs_cell(lead) }}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "contact_leads.html.j2" +%}
     {% elif not contact_leads %}<div class="empty">未提取到联系方式线索。</div>{% endif %}
-    {% if contact_skip.n %}
-    <div class="muted">另有 {{ contact_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if contact_skip %}
+    <div class="muted">另有 {{ contact_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
   </section>
 
@@ -1498,36 +1357,13 @@
   <section id="other-leads">
     <h2><span class="num">⑥+</span> 其余线索 <span class="muted" style="font-size:13px;font-weight:400">（后台入口 / 自建 IM·C2 / 凭据 / 四方支付 / 短信转发 等，按研判优先级排序）</span></h2>
     {% for group in other_lead_groups %}
-    {% set group_visible_leads = [] %}
-    {% set group_skip = namespace(n=0) %}
-    {% for lead in group.leads %}
-      {% if (lead.advice|advice_label) != "无需调证" %}
-        {% set _ = group_visible_leads.append(lead) %}
-      {% else %}
-        {% set group_skip.n = group_skip.n + 1 %}
-      {% endif %}
-    {% endfor %}
+    {% set group_visible_leads, group_skip = document_rows(group.leads) %}
     <h3>{{ group.label }} <span class="muted" style="font-size:13px;font-weight:400">（{{ group_visible_leads|length }} 条）</span></h3>
     {% if group_visible_leads %}
-    <table>
-      <thead><tr><th>线索值</th><th>归属主体</th><th>调证建议</th><th>向谁调取</th><th>可调取证据</th><th>置信度</th></tr></thead>{# leak-scan: allow 表头逐字沿用 ⑥ 区块，改一处两节表格就不一致了 #}
-      <tbody>
-        {% for lead in group_visible_leads %}
-        <tr id="lead-{{ lead_position(lead) }}">
-          <td><span class="mono-strong">{{ lead.value }}</span></td>
-          <td>{{ lead.subject or "—" }}</td>
-          <td>{{ advice_badge(lead.advice) }}</td>
-          <td>{{ lead.where_to_request or "—" }}</td>
-          <td>{% if lead.evidence_to_obtain %}<ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
-          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
-        </tr>
-        {% if lead.notes %}<tr><td colspan="6" class="muted" style="font-size:12px">{{ lead.notes }}</td></tr>{% endif %}
-        {% endfor %}
-      </tbody>
-    </table>
+    {% include "other_leads.html.j2" +%}
     {% endif %}
-    {% if group_skip.n %}
-    <div class="muted">另有 {{ group_skip.n }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
+    {% if group_skip %}
+    <div class="muted">另有 {{ group_skip }} 条判为“无需调证”的记录未在本文书展开，完整清单见 report.json。</div>
     {% endif %}
     {% endfor %}
   </section>

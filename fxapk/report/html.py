@@ -411,6 +411,11 @@ def _advice_of(lead: Lead) -> str:
     return advice.strip() if isinstance(advice, str) else ""
 
 
+def _document_rows(leads: list[Lead]) -> tuple[list[Lead], int]:
+    visible = [lead for lead in leads if _advice_of(lead) != ADVICE_SKIP]
+    return visible, len(leads) - len(visible)
+
+
 def advice_label(advice: str | None) -> str:
     """advice → 展示标签；空串显示「待核」。"""
     value = (advice or "").strip() if isinstance(advice, str) else ""
@@ -714,29 +719,13 @@ def _render_template(template: Any, report: Report, review: dict[str, Any] | Non
             lead.source_refs = preserved
         else:
             lead.source_refs = []
-    lead_groups = group_leads_by_category(report.leads)
+    grouped = {g["category"]: g["leads"] for g in group_leads_by_category(report.leads)}
     endpoints = split_endpoints(report.endpoints)
     enrichment_by_endpoint = build_enrichment_by_endpoint(report.endpoints, report.leads)
     raw_overseas_targets = (report.meta or {}).get("overseas_targets") or []
     overseas_targets = _project_overseas_profiles(raw_overseas_targets, report.leads)
     overseas_target_coverage = _overseas_target_coverage(
         report.endpoints, raw_overseas_targets, report.leads
-    )
-    config_key_leads = sort_leads_by_confidence(
-        [
-            lead
-            for lead in report.leads
-            if isinstance(lead.category, LeadCategory)
-            and lead.category is LeadCategory.CONFIG_KEY
-        ]
-    )
-    crypto_recipe_leads = sort_leads_by_confidence(
-        [
-            lead
-            for lead in report.leads
-            if isinstance(lead.category, LeadCategory)
-            and lead.category is LeadCategory.CRYPTO_RECIPE
-        ]
     )
     network_leads = network_leads_by_advice(report.leads)
     from fxapk.core.dex_query import project_dex_handoff, project_dex_query
@@ -788,10 +777,13 @@ def _render_template(template: Any, report: Report, review: dict[str, Any] | Non
         # 避免两个出口的口径分叉（分叉即意味着可见性在某个出口上悄悄消失）。
         restored_by_lead=restored_by_lead(report.leads, report.meta or {}),
         manual_restore_warning_text=letters.spans_to_plain(letters.MANUAL_RESTORE_WARNING_SPANS),
-        lead_groups=lead_groups,
+        document_rows=_document_rows,
         lead_total=len(report.leads),
-        config_key_leads=config_key_leads,
-        crypto_recipe_leads=crypto_recipe_leads,
+        config_key_leads=grouped.get(LeadCategory.CONFIG_KEY, []),
+        crypto_recipe_leads=grouped.get(LeadCategory.CRYPTO_RECIPE, []),
+        sdk_leads=grouped.get(LeadCategory.SDK_SERVICE, []),
+        pay_leads=grouped.get(LeadCategory.PAYMENT, []),
+        contact_leads=grouped.get(LeadCategory.CONTACT, []),
         network_leads=network_leads,
         endpoints=endpoints,
         endpoint_total=len(report.endpoints),

@@ -1,0 +1,14 @@
+    <table>
+      <thead><tr><th>线索值</th><th>类型 / 备注</th><th>调证建议</th><th>取证依据</th><th>置信度</th></tr></thead>
+      <tbody>
+        {% for lead in contact_visible_leads %}
+        <tr id="lead-{{ lead_position(lead) }}">
+          <td><span class="mono-strong">{{ lead.value }}</span></td>
+          <td>{{ lead.notes or lead.subject or "—" }}</td>
+          <td>{{ advice_badge(lead.advice) }}</td>
+          <td>{{ source_refs_cell(lead) }}</td>
+          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>

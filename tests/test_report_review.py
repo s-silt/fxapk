@@ -439,6 +439,7 @@ def test_large_review_batches_layout_without_changing_offline_content(count: int
     head, body = page.split("<body>", 1)
     assert ' id="' not in head
     assert head.count("<script>") == int(batch_layout)
+    assert ("#evidence-review ~ section { contain:layout style }" in head) is batch_layout
     assert ("data-review-loading" in head) is batch_layout
     assert "data-review-loading" not in head.split("<head>", 1)[0] + body
     if batch_layout:
@@ -461,3 +462,51 @@ def test_large_review_batches_layout_without_changing_offline_content(count: int
         assert item["value"] in target and item["where_to_request"] in target
         source = item["source_refs"][0]["location"]
         assert source in row and source in target
+
+
+def test_review_compiles_only_tables_with_visible_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jinja2 import FileSystemLoader
+
+    from fxapk.report import html
+    from tests.test_lead_changes import lead, report
+
+    tables = {
+        "CRYPTO_RECIPE": "crypto_recipe",
+        "CONFIG_KEY": "config_key",
+        "SDK_SERVICE": "sdk",
+        "PAYMENT": "payment",
+        "CONTACT": "contact",
+        "CHANNEL": "other",
+    }
+    loaded: list[str] = []
+    source = FileSystemLoader.get_source
+
+    def record(self, environment, template):
+        loaded.append(template)
+        return source(self, environment, template)
+
+    monkeypatch.setattr(FileSystemLoader, "get_source", record)
+    html._filesystem_environment.cache_clear()
+    network = lead("first", "待核")
+    empty = render_to_string(report_from_dict(report([network])))
+    assert loaded == ["report.html.j2", "lead_review.html.j2"]
+    loaded.clear()
+    rows = [network]
+    for category, name in tables.items():
+        item = {**lead(name, "待核"), "category": category, "value": f"<{name}>"}
+        skipped = {**item, "value": f"skip-{name}", "advice": " 无需调证 "}
+        hidden = render_to_string(report_from_dict(report([network, skipped])))
+        assert "另有 1 条判为“无需调证”" in hidden and "skip-" + name not in hidden
+        assert not loaded
+        rows.extend((skipped, item))
+        page = render_to_string(report_from_dict(report(rows)))
+        assert loaded == [f"{name}_leads.html.j2"]
+        loaded.clear()
+        assert page.count(f'id="lead-{len(rows)}"') == 1
+        assert f'href="#lead-{len(rows)}"' in page
+        assert f'&lt;{name}&gt;' in page and f'<{name}>' not in page
+        assert f'id="lead-{len(rows)-1}"' not in page
+    assert page.count("另有 1 条判为“无需调证”") == len(tables)
+    assert all(f"&lt;{name}&gt;" in page for name in tables.values())
+    assert render_to_string(report_from_dict(report([network]))) == empty
+    assert not loaded

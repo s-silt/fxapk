@@ -1,0 +1,15 @@
+    <table>
+      <thead><tr><th>线索值</th><th>归属主体</th><th>调证建议</th><th>向谁调取</th><th>可调取证据</th><th>置信度</th></tr></thead>
+      <tbody>
+        {% for lead in pay_visible_leads %}
+        <tr id="lead-{{ lead_position(lead) }}">
+          <td><span class="mono-strong">{{ lead.value }}</span></td>
+          <td>{{ lead.subject or "—" }}</td>
+          <td>{{ advice_badge(lead.advice) }}</td>
+          <td>{{ lead.where_to_request or "—" }}</td>
+          <td>{% if lead.evidence_to_obtain %}<ul class="tight">{% for ev in lead.evidence_to_obtain %}<li>{{ ev }}</li>{% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
