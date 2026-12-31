@@ -1,0 +1,77 @@
+    <h3>上传地址配置核查</h3>
+    {% if upload.get("status") == "unverified" %}
+    <div class="harden-warn">专项记录与样本身份或证据结构不一致，已隐藏候选地址及连接次数。</div>
+    {% elif upload.get("status") == "unsupported" %}
+    <div class="harden-warn">当前平台无法强制执行内存上限，未运行上传配置核查。</div>
+    {% else %}
+    {% set purposes = {"mnemonic":"助记词相关","private_key":"私钥相关","wallet_candidate":"钱包相关候选","upload":"一般上传"} %}
+    {% set sources = {"config":"配置文件","initializer":"离线模拟初始化","native_window":"原生库相邻字符串"} %}
+    {% set states = {"hit":"提取到候选","no_match":"在支持范围内未匹配","partial":"覆盖不完整","failed":"解析失败"} %}
+    <p>{{ states.get(upload.get("status"), "状态未知") }}。地址来自安装包，域名未做联网解析。以下结果不能证实发送过助记词或私钥，也不能证明服务器收到过数据。</p>
+    {% if upload.get("targets") %}
+    <table>
+      <thead><tr><th>用途线索</th><th>配置地址与端口</th><th>来源及位置</th><th>请求代码引用</th></tr></thead>
+      <tbody>
+      {% for row in upload.get("targets", []) if row is mapping %}
+        {% set ref = row.get("request_reference") %}
+        <tr><td>{{ purposes.get(row.get("role"), "待核查") }}</td>
+          <td class="mono" style="overflow-wrap:anywhere">{{ (row.get("url") or row.get("host"))|e }}{% if row.get("redacted") %}（已省略部分内容）{% endif %}<br>端口 {{ (row.get("port") or "未知")|e }}{% if row.get("scheme") and not row.get("explicit_port") %}（协议默认）{% elif not row.get("scheme") %}（协议未知）{% endif %}</td>
+          <td style="overflow-wrap:anywhere">{{ sources.get(row.get("source"), "未知") }}<br><code>{{ row.get("member")|e }}</code></td>
+          <td>{% if ref is mapping and ref.get("selectors") %}发现设置正文及发送调用{% if ref.get("channel") %}<br>附近标记 {{ ref.get("channel")|e }}{% endif %}{% else %}未确认{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% for lib in upload.get("libraries", []) if lib is mapping %}
+    {% if lib.get("reads") %}
+    <p>离线初始化读取了以下资源。{% for read in lib.get("reads") if read is mapping %}<code style="overflow-wrap:anywhere">{{ read.get("member")|e }}</code>{% if read.get("changed_from_peer") %}（与对照包内容不同）{% endif %}{% if not loop.last %}、{% endif %}{% endfor %}。文件读取顺序不能单独证明每个字段的来源。</p>
+    {% endif %}
+    {% if lib.get("entries") %}
+    <p>初始化入口共 {{ lib.initializer_count }} 个，离线模型中实际启动 {{ lib.started }} 个，正常返回 {{ lib.completed }} 个。未在真实 iOS 设备上运行应用。</p>
+    {% if lib.get("precommit_verified") %}<p>已核验 Windows 离线引擎的内存预提交。此项只反映分析环境。</p>{% endif %}
+    <table><thead><tr><th>入口</th><th>静态检查</th><th>离线观察</th><th>本地方法调用</th><th>资源读取</th><th>地址写入记录</th></tr></thead><tbody>
+    {% for run in lib.entries %}<tr><td>{{ run.number }}</td><td>{{ "已检查" if run.scanned else "未完整检查" }}</td><td>{{ run.label|e }}{% if run.get("site") %} <code>{{ run.get("site")|e }}</code>{% endif %}{% if run.fresh %}（独立重启）{% endif %}</td><td>{{ run.get("methods", "未记录") }}</td><td>{{ run.reads }}</td><td>{{ run.targets }}</td></tr>{% endfor %}
+    </tbody></table>
+    {% for run in lib.entries if run.get("boundary") %}
+    {% set boundary = run.boundary %}
+    {% if run.get("argument_check") %}
+    {% set arg_check = run.argument_check %}
+    <p>入口 {{ run.number }} 的中断现场。
+    {% if arg_check.verified and arg_check.get("service") == "shared_application" %}
+    已核对应用状态请求的类与选择子。{% if arg_check.get("condition_verified") %}已核对条件分支与寄存器。{% endif %}未获得真实应用对象。
+    {% elif arg_check.verified and arg_check.get("registration_verified") %}
+    已核对注册函数、入口及四个调用参数。未执行外部注册，未取得返回结果。
+    {% else %}未完成中断实参核对。{% endif %}</p>
+    {% endif %}
+    {% if loop.first %}<p><strong>以下为中断后的静态检查，不能计为已执行或已返回。</strong>检查范围限于包含中断点的函数，无法据此判断实际发送行为。</p>{% endif %}
+    <p><strong>入口 {{ run.number }}</strong>。{% if boundary.observed %}离线模型在 <code>{{ boundary["site"]|e }}</code> 中断。{% if boundary.get("branch") %}在此前的条件分支 <code>{{ boundary.branch|e }}</code>，模型{{ "跳转" if boundary.taken else "顺序执行" }}至 <code>{{ boundary.next_block|e }}</code>。{% endif %}{% else %}未核实中断前的指令路径。{% endif %}
+    {% if boundary.status == "analyzed" %}
+    静态核查中断后的 {{ boundary.after_stop_instructions }} 条指令，包含 {{ boundary.after_stop_calls }} 处直接调用。
+    {% if boundary.registrations %}该函数静态发现 {{ boundary.registrations }} 处方法注册引用，其中 {{ boundary.registrations_after_stop }} 处在中断后{% if boundary.registration_tail_calls %}，总数含 {{ boundary.registration_tail_calls }} 处尾跳转{% endif %}。未执行方法注册。{% endif %}
+    {% if boundary.timer_calls %}该函数有 {{ boundary.timer_calls }} 处计时器调用引用，未验证计时器是否启动。{% endif %}
+    {% if boundary.candidate_refs %}发现 {{ boundary.candidate_refs }} 处其他候选变量引用，不能据此增加上传地址数量。{% endif %}
+    {% if boundary.destination_refs or boundary.address_literals %}该函数引用已观察的目标变量 {{ boundary.destination_refs }} 处，引用地址文本 {{ boundary.address_literals }} 处。{% endif %}
+    {% elif boundary.status == "partial" %}该函数的静态证据不完整，未计入已核验的静态数量。{% else %}缺少足够证据，无法核查中断后的指令范围。{% endif %}</p>
+    {% endfor %}
+    {% elif lib.get("initializer_count", 0) > 1 %}<p>旧回执只观察了第一个初始化函数，库内共有 {{ lib.get("initializer_count")|e }} 个。</p>{% endif %}
+    {% endfor %}
+    {% if upload.get("large_images") %}
+    <p>大文件中识别出 {{ upload.large_images|length }} 个 Mach-O 映像。结构核验和地址文本筛查不等于执行程序，普通网址不计为上传地址。</p>
+    <details><summary>查看大文件筛查记录</summary><table><thead><tr><th>成员</th><th>已筛查字节</th><th>网址文本</th><th>结构与文本检查</th></tr></thead><tbody>
+    {% for img in upload.large_images %}<tr><td style="overflow-wrap:anywhere">{{ img.member|e }}</td><td>{{ img.bytes }}</td><td>{{ img.links }}</td><td>{{ "完成" if img.full else "部分" }}</td></tr>{% endfor %}
+    </tbody></table></details>
+    {% endif %}
+    {% if upload.get("text_resources") %}
+    <details><summary>查看属性文件与引用文本的解析记录</summary><table><thead><tr><th>成员</th><th>类型</th><th>字段</th><th>续行</th><th>网址文本</th></tr></thead><tbody>
+    {% for txt in upload.text_resources %}<tr><td style="overflow-wrap:anywhere">{{ txt.member|e }}</td><td>{{ "Java 属性" if txt.format=="java_properties" else "引用文本" }}</td><td>{{ txt.fields }}</td><td>{{ txt.continuations }}</td><td>{{ txt.links }}</td></tr>{% endfor %}
+    </tbody></table></details>
+    {% endif %}
+    {% set trace = upload.get("trace") %}
+    {% if trace is mapping %}<p>已有进程日志中匹配到 {{ trace.get("events", [])|length }} 次连接尝试。{% for ev in trace.get("events", []) if ev is mapping %}第 {{ ev.get("open_line")|e }} 到 {{ ev.get("connect_line")|e }} 行，请求方法 {{ (ev.get("method") or "未知")|e }}。{% endfor %}连接尝试无法说明正文内容。</p>{% endif %}
+    {% set vdex = upload.get("vdex") %}
+    {% if vdex is mapping %}<p>运行时 DEX 对照中，整段 SHA-256 相同 {{ vdex.get("matches", [])|selectattr("match", "equalto", "sha256")|list|length }} 项，仅头部匹配 {{ vdex.get("matches", [])|selectattr("match", "equalto", "header_only")|list|length }} 项。仅头部匹配不能证明文件内容完全一致。</p>{% endif %}
+    {% set comparison = upload.get("comparison") %}
+    {% if comparison is mapping %}<p>按解压后的文件内容比对，同名相同 {{ comparison.get("equal_members")|e }} 项，同名不同 {{ comparison.get("changed_count")|e }} 项，仅本包 {{ comparison.get("only_input")|e }} 项，仅对照包 {{ comparison.get("only_peer")|e }} 项。</p>{% endif %}
+    {% if upload.get("large_resources_excluded") %}<div class="harden-warn">有 {{ upload.get("large_resources_excluded") }} 个候选资源超过 512 KiB，未解析其内容。</div>{% endif %}
+    {% if upload.get("gap_count") %}<div class="harden-warn">有 {{ upload.get("gap_count") }} 项检查未完成。可在报告 JSON 的 <code>meta.upload_config</code> 核查覆盖范围。</div>{% endif %}
+    {% endif %}

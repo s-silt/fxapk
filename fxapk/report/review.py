@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fxapk.core.diff import diff_leads
-from fxapk.core.lead_changes import _ordered
 from fxapk.core.lead_review import review_leads
 from fxapk.core.method_links import mapping, rows
 
@@ -37,6 +35,8 @@ FACT_LABELS = {
 
 
 def _token(row: Row) -> str:
+    from fxapk.core.lead_changes import _ordered
+
     return json.dumps(_ordered(row), sort_keys=True, ensure_ascii=False)
 
 
@@ -48,6 +48,8 @@ def _review(report: Row, package_id: str, compare: bool) -> Row:
 
 
 def _compare(current: Row, previous: Row, view: Row) -> Row:
+    from fxapk.core.diff import diff_leads
+
     current_meta, old_meta = mapping(current.get("meta")), mapping(previous.get("meta"))
     sample = current_meta.get("sample_sha256")
     old_sample = old_meta.get("sample_sha256")

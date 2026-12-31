@@ -1,0 +1,99 @@
+  <section id="visibility">
+    <h2>看到了多少 <span class="muted" style="font-size:13px;font-weight:400">（本次分析的可见范围；「未发现」只在可见范围内成立）</span></h2>
+    {% if visibility_warning %}
+    <p class="muted">{{ visibility_warning }}</p>
+    {% endif %}
+    {% if vis and vis.blocked_claims %}
+    <h3>不能下的结论</h3>
+    <p class="muted">下列断言因输入不完整而<strong>不成立</strong>，报告中如出现类似措辞请以此处为准：</p>
+    <ul class="tight">{% for claim in vis.blocked_claims %}<li>{{ claim }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if vis and vis.sources %}
+    <h3>各来源可见性</h3>
+    <table>
+      <thead><tr><th>来源</th><th>可见性</th><th>依据</th></tr></thead>
+      <tbody>
+      {% for name, info in vis.sources.items() %}
+        <tr>
+          <td>{{ name }}</td>
+          <td>{{ info.visibility }}</td>
+          <td class="muted">{{ info.why | join("；") }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% if java_scan %}
+    <p id="jadx-java-scan" class="muted">JADX 已读取 Java 文件（已枚举）：{{ java_scan.files_scanned }}/{{ java_scan.files_total }}。</p>
+    {% endif %}
+    {% if java_recovery %}
+    <div id="jadx-instruction-review">
+      {% if java_recovery.status == "unverified" %}
+      <p>JADX 补充记录不一致，无法核验指令覆盖。</p>
+      {% else %}
+      <p>JADX 首次反编译退出码为 {{ java_recovery.first_returncode }}{% if java_recovery.producer_errors is not none %}，工具报告 {{ java_recovery.producer_errors }} 项错误{% endif %}。产出中的 {{ java_recovery.affected_files }} 个文件带有错误标记或未还原的方法。</p>
+      <p>补充指令检查{{ {"ok":"已执行","partial":"仅部分覆盖","skipped":"已跳过","failed":"失败","timeout":"超时","unavailable":"不可用"}.get(java_recovery.status) }}{% if java_recovery.returncode is not none %}，退出码为 {{ java_recovery.returncode }}{% endif %}。{{ java_recovery.target_methods }} 个未还原方法中，已核对 {{ java_recovery.matched_methods }} 个的低级指令，剩余 {{ java_recovery.unresolved_methods }} 个未核对{% if java_recovery.dex_review_status is defined %}，以上只统计 JADX 补充指令{% endif %}。已核对的指令仍不能视为完整 Java 源码。</p>
+      {% if java_recovery.dex_review_status is defined %}
+      <p>原包 DEX 复核（{{ {"ok":"已核对","partial":"部分核对","skipped":"未执行","failed":"失败","timeout":"超时"}.get(java_recovery.dex_review_status) }}）共核对 {{ java_recovery.dex_verified_methods }} 个方法、{{ java_recovery.dex_instruction_count }} 条指令，其中 {{ java_recovery.dex_overlap }} 个方法与前一步重合，新增核对 {{ java_recovery.dex_additional }} 个。合并两种指令证据后，仍有 {{ java_recovery.remaining_unverified_methods }} 个方法缺少指令核对。</p>
+      {% if java_recovery.control_flow is defined %}
+      {% set flow = java_recovery.control_flow %}
+      <div id="dex-control-flow">
+      <h4>原始 DEX 控制流</h4>
+      {% if flow.status == "unverified" %}
+      <p>指令、跳转或异常表记录不一致，无法核验控制流覆盖。</p>
+      {% else %}
+      <p>在 {{ flow.targets }} 个待复查方法中，已重建 {{ flow.methods }} 个方法的控制流。共 {{ flow.instructions }} 条指令、{{ flow.blocks }} 个基本块、{{ flow.try_ranges }} 段异常保护范围、{{ flow.handlers }} 条处理规则。按保护区间细分后共 {{ flow.scope_blocks }} 段。另有 {{ flow.failed }} 个失败、{{ flow.skipped }} 个跳过、{{ flow.unbound }} 个未定位。</p>
+      <p>基本块表示一段顺序运行的指令。正常跳转和异常时的去向分别核验。图中路径来自原始字节码，不能据此确认运行时走过这些路径或已恢复原版源码。</p>
+      {% if flow.methods_detail %}
+      <details><summary>查看逐方法的控制流统计</summary>
+      <table><thead><tr><th>方法索引</th><th>DEX 序号</th><th>代码偏移</th><th>指令</th><th>基本块</th><th>保护范围</th><th>处理规则</th></tr></thead><tbody>
+      {% for part in flow.methods_detail %}
+      <tr><td>{{ part.target_index }}</td><td>{{ part.dex_ordinal + 1 }}</td><td><code>{{ "0x%x"|format(part.code_offset) }}</code></td><td>{{ part.instructions }}</td><td>{{ part.blocks }}</td><td>{{ part.try_ranges }}</td><td>{{ part.handlers }}</td></tr>
+      {% endfor %}
+      </tbody></table></details>
+      <p>下表的数字按方法内的 16 位指令单元计。区间包含起点，不含终点。异常保护只覆盖标明的范围。</p>
+      {% for part in flow.methods_detail %}
+      {% if part.path_preview %}
+      <details><summary>方法 {{ part.target_index }} 的分支去向与异常路径</summary>
+      <table><thead><tr><th>基本块范围</th><th>正常后继的起点</th></tr></thead><tbody>
+      {% for block in part.path_preview %}
+      <tr><td>[{{ block.start }}, {{ block.end }})</td><td>{{ block["next"]|join("、") if block["next"] else "无正常后继" }}</td></tr>
+      {% endfor %}
+      </tbody></table>
+      {% for a, b, handler in part.exception_preview %}<p>异常保护 [{{ a }}, {{ b }}) → 处理入口 {{ handler }}</p>{% endfor %}
+      </details>
+      {% endif %}
+      {% if part.preview_limited and (part.path_preview or loop.first or not loop.previtem.preview_limited) %}<p>明细显示已达到上限。其余已核对的分支见主报告 JSON。</p>{% endif %}
+      {% endfor %}
+      {% endif %}
+      {% endif %}
+      </div>
+      {% endif %}
+      {% if java_recovery.focused_status is defined %}
+      <p>定点反编译{{ {"ok":"已执行","partial":"仅部分覆盖","skipped":"未执行","failed":"失败","timeout":"超时"}.get(java_recovery.focused_status) }}。简化代码可保留跳转。结构化尝试也可能包含警告或不完整的方法，不能作为原始源码。</p>
+      {% for key, label in [('simple', '简化控制流'), ('restructure', '结构化尝试')] %}
+      {% set review_pass = java_recovery.get(key) %}
+      {% if review_pass %}
+      <p>{{ label }}{% if review_pass.returncode is not none %}退出码为 {{ review_pass.returncode }}{% else %}无有效退出码{% endif %}，记录 {{ review_pass.rendered }} 个方法体，进入扫描 {{ review_pass.scanned }} 个。{% if review_pass.with_warnings is defined %}其中带警告 {{ review_pass.with_warnings }} 个，带跳转 {{ review_pass.with_jumps }} 个。{% endif %}</p>
+      {% endif %}
+      {% endfor %}
+      {% if java_recovery.derived is defined %}
+      {% set dr = java_recovery.derived %}
+      <div id="jadx-derived-review">
+      <p>派生 Java 复核{{ {"partial":"仅部分覆盖","skipped":"未执行","failed":"失败","timeout":"超时","unverified":"未通过凭证核验"}.get(dr.status) }}。{% if dr.convert_returncode is defined and dr.convert_returncode is not none %}转换退出码为 {{ dr.convert_returncode }}。{% endif %}{% if dr.returncode is defined and dr.returncode is not none %}派生类反编译退出码为 {{ dr.returncode }}。{% endif %}</p>
+      {% if dr.status == "partial" %}
+      <p>生成 {{ dr.rendered }} / {{ dr.targets }} 份方法体，其中原结构化尝试缺失 {{ dr.newly_rendered }} 份。通过语法解析 {{ dr.syntax_accepted }} 份，带警告 {{ dr.with_warnings }} 份，带跳转 {{ dr.with_jumps }} 份。符合扫描条件 {{ dr.structurally_eligible }} 份，实际扫描 {{ dr.scanned }} 份。语法通过不能证明可编译或逻辑等价。派生文本只用于查找静态线索，原始退出码与未还原计数保留。</p>
+      {% endif %}
+      </div>
+      {% endif %}
+      {% endif %}
+      {% endif %}
+      {% endif %}
+    </div>
+    {% endif %}
+    {% if cov %}
+    <h3>扫描缺口</h3>
+    <p class="muted">下列分析器<strong>未扫全</strong>其资源面——它们的「未发现」不代表样本没有：</p>
+    <ul class="tight">{% for key, value in cov.items() %}<li>{{ key }} = {{ value }}</li>{% endfor %}</ul>
+    {% endif %}
+  </section>

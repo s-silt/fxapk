@@ -1,0 +1,60 @@
+  <section id="case-closure">
+    <h2>案件闭环 <span class="muted" style="font-size:13px;font-weight:400">（PCAP-first / 多源富化 / 五层归因）</span></h2>
+    <div class="cards">
+      <div class="stat"><div class="k">闭环状态</div><div class="v" style="font-size:20px">{{ closure_status or "未记录或无法确认" }}</div></div>
+      <div class="stat"><div class="k">主目标</div><div class="v">{{ (closure.get("targets") or [])|length }}</div></div>
+      {% for source_status, count in (closure.get("source_summary") or {}).items() %}
+      <div class="stat"><div class="k">来源 {{ source_status }}</div><div class="v">{{ count }}</div></div>
+      {% endfor %}
+    </div>
+    {% if closure.get("targets") %}
+    <table class="lead-table">
+      <thead><tr><th>主目标</th><th>运行时</th><th>IP 登记</th><th>BGP</th><th>承载链</th><th>调证对象</th><th>Origin</th></tr></thead>
+      <tbody>
+      {% for target in closure.get("targets") %}
+        {% set layers = target.get("layers") or {} %}
+        {% set request_layer = layers.get("request_target") or {} %}
+        {% set request_evidence = request_layer.get("evidence") or {} %}
+        <tr>
+          <td><span class="mono-strong">{{ target.get("value") }}</span><div class="muted">{{ target.get("status") }}</div></td>
+          <td>{{ (layers.get("runtime_evidence") or {}).get("status") or "missing" }}</td>
+          <td>{{ (layers.get("resource_registration") or {}).get("status") or "missing" }}</td>
+          <td>{{ (layers.get("bgp_announcement") or {}).get("status") or "missing" }}</td>
+          <td>{{ (layers.get("hosting_delivery") or {}).get("status") or "missing" }}</td>
+          <td>{{ request_layer.get("status") or "missing" }}{% if request_evidence.get("provider") %}<div class="muted">{{ request_evidence.get("provider") }}</div>{% endif %}</td>
+          <td>{{ (target.get("origin") or {}).get("status") or "not_applicable" }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% set checks = closure.get("checks") or [] %}
+    {% set flagged = checks | selectattr("status", "in", ["warn", "fail"]) | list %}
+    {% if flagged %}
+    <h3>结论的保留意见</h3>
+    <ul class="tight">
+      {% for check in flagged %}
+      <li><strong>{{ check.get("id") or "check" }}</strong>（{{ check.get("status") }}）：{{ check.get("reason") or "未给出理由" }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% set selection = closure.get("target_selection") or {} %}
+    {% if selection %}
+    <h3>目标筛选</h3>
+    <p class="muted">下列端点未进入调证目标，原因如下——<strong>这不代表样本没有对应端点</strong>：</p>
+    <ul class="tight">
+      {% for key, count in selection.items() %}
+      <li>{{ {"truncated":"因数量上限截断","repack_excluded":"重打包件隔离（证据可能来自原版而非改包方）","inconsistent_excluded":"档位与账本不一致（fail-closed 排除）","manually_restored":"人工恢复放行","source_deferred":"来源待定","scope_excluded":"超出本次证据范围"}.get(key, key) }}：{{ count }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    {% if closure.get("gaps") %}
+    <h3>未闭环项</h3>
+    <ul class="tight">{% for gap in closure.get("gaps") %}<li>{{ gap }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if closure.get("next_actions") %}
+    <h3>下一步</h3>
+    <ul class="tight">{% for action in closure.get("next_actions") %}<li>{{ action }}</li>{% endfor %}</ul>
+    {% endif %}
+  </section>

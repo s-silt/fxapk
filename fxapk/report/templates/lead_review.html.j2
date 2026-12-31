@@ -58,8 +58,7 @@
     <button id="review-prev" type="button">上一页</button><button id="review-next" type="button">下一页</button>
   </div>
   {% for r in entries -%}
-    <details class="review-row" open id="review-{{ r['id'] }}-{{ loop.index }}" data-review-id="{{ r['id'] }}"
-      data-change="{{ r.change|join(' ') }}" data-advice="{{ r.advice or '' }}"
+    <details class="review-row" open id="review-{{ r['id'] }}-{{ loop.index }}" data-review-id="{{ r['id'] }}" data-change="{{ r.change|join(' ') }}" data-advice="{{ r.advice or '' }}"
       data-gap="{{ r.gaps|join(' ') }}{% if r.conflicts %} conflict{% endif %}"
       data-bidirectional="{{ 'yes' if r.claims.bidirectional else 'no' }}">
       <summary><span class="rev-line"><span class="rev-object"><small>{{ r.category }} · {{ r["id"][:12] }}</small>
@@ -79,21 +78,21 @@
           {% if r.gaps %}　待核 · {{ gap_labels.get(r.gaps[0],r.gaps[0]) }}{% if r.gaps|length > 1 %} 等 {{ r.gaps|length }} 项{% endif %}{% endif -%}
         </span></summary>
       <div class="rev-body">
-        {% if r.previous %}
+        {%- if r.previous %}
         <p><b>旧版</b>　{{ r.previous.advice or '建议未记录' }} · {{ r.previous.recipient or '对象未记录' }}　
           变化字段 {{ r.previous.fields|join('、') }}</p>
         {% endif %}
         {% if r.shape_uncertain %}<p class="rev-warn">标的形态存疑，先核实它是否确为地址。</p>{% endif %}
-        {% if r.sni_masquerade %}<p class="rev-warn">存在借用 SNI 的迹象。请核实实际地址与端口，勿向被借用域名持有方发函。</p>{% endif %}
+        {% if r.sni_masquerade %}<p class="rev-warn">存在借用 SNI 的迹象。请核实实际地址与端口，勿向被借用域名持有方发函。</p>{% endif -%}
         <p><b>受文依据</b>　{{ r.readiness }} · {{ r.requests|join("、") or "待核请求事项" }}
           {%- if not r.claims.operator_verified %}。接入、托管或共享基础设施均可能解释该关联，不能据此认定运营主体。{% endif %}</p>
         <div class="rev-sources">
-          {% for s in r.sources if not r.claims.advice or s.state in ("admitted", "exact") -%}
+          {%- for s in r.sources if not r.claims.advice or s.state in ("admitted", "exact") -%}
           <div><b>{{ s.source or "旧版来源" }}</b>　{{ s.state }} · {{ s.scope }} · {{ s.evidence_id }} <code>{{ s.location or "位置缺失" }}</code>
             {%- if s.locator %} · {{ s.locator }}{% endif %}
             {% if s.candidate_id %} · {{ s.candidate_id }}{% endif -%}
           </div>
-          {% else %}<p>未记录可定位的来源。</p>{% endfor %}
+          {%- else %}<p>未记录可定位的来源。</p>{% endfor %}
           {% if r.sources_omitted %}<p>还有 {{ r.sources_omitted }} 条引用未展开。</p>{% endif %}
           {% for m in r.methods %}
           <div><b>{{ "精确引用" if m.kind == "exact" else "方法上下文" }}</b>　<code>{{ m.method }} · {{ m.location }}</code>
@@ -109,8 +108,8 @@
           {% if e.field_path %} · {{ e.field_path }} · {{ e.events }}{% endif %}</div>
           {% endfor -%}
         </div>
-        {% if r.conflicts %}<p class="rev-warn"><b>冲突</b>　{% for code in r.conflicts %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif %}
-        {% if r.gaps %}<p><b>待补依据</b>　{% for code in r.gaps %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif %}
+        {%- if r.conflicts %}<p class="rev-warn"><b>冲突</b>　{% for code in r.conflicts %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif %}
+        {% if r.gaps %}<p><b>待补依据</b>　{% for code in r.gaps %}{{ gap_labels.get(code,code) }}　{% endfor %}</p>{% endif -%}
         <p><b>下一步</b>　{% if r.historical %}回查旧报告来源，勿沿用旧版建议。
           {% elif r.conflicts %}对照来源坐标，复核样本、端点和采集轮次。
           {% elif r.value.startswith("JSBridge:") %}核对桥接方法及调用事件。仅注册无法证明调用。

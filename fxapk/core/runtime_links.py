@@ -4,7 +4,6 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
-from fxapk.core.closure.gates import _capture_meta, evaluate_capture_quality
 from fxapk.core.integrity import sha256_canonical_json as digest
 from fxapk.core.method_links import mapping, rows
 from fxapk.core.models import Report
@@ -86,6 +85,8 @@ class RuntimeReview:
         records = rows(meta.get("capture_rounds"))
         if not records and not meta.get("capture_quality") and not meta.get("runtime_capture_quality"):
             return
+        from fxapk.core.closure.gates import _capture_meta, evaluate_capture_quality
+
         inputs = _capture_meta(Report(self.package, meta, [], [], [], []))
         for strict, key in ((False, "default"), (True, "strict")):
             quality = evaluate_capture_quality(inputs, strict_unmodified_closure=strict)

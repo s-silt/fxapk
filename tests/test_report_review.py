@@ -245,3 +245,57 @@ def test_large_offline_review_preserves_every_open_row_origin_and_source() -> No
         assert item["value"] in html and item["where_to_request"] in row
         assert item["source_refs"][0]["location"] in row
         assert all(text in row for text in ("受文依据", "不能据此认定运营主体", "待补依据", "下一步"))
+
+
+def test_optional_panels_load_on_demand_and_keep_their_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jinja2 import FileSystemLoader
+
+    from fxapk.core.models import Report
+    from fxapk.core.upload_config.model import unsupported_memory_limit
+    from fxapk.report import html
+
+    loaded: list[str] = []
+    source = FileSystemLoader.get_source
+
+    def record(self, environment, template):
+        loaded.append(template)
+        return source(self, environment, template)
+
+    monkeypatch.setattr(FileSystemLoader, "get_source", record)
+    html._filesystem_environment.cache_clear()
+    empty = render_to_string(Report("example.test", {}, [], [], [], []))
+    assert loaded == ["report.html.j2"]
+    panels = {
+        "upload_config.html.j2": ({"upload_config": unsupported_memory_limit()}, "未运行上传配置核查"),
+        "case_closure.html.j2": ({"closure": {
+            "status": "complete", "targets": [], "target_selection": {"repack_excluded": 2},
+            "checks": [{"id": "coverage", "status": "warn", "reason": "<partial>"}],
+        }}, "&lt;partial&gt;"),
+        "visibility.html.j2": ({"jadx_receipt": {"scan": {"files_scanned": 3, "files_total": 7}}}, "3/7"),
+    }
+    combined = {}
+    for filename, (meta, marker) in panels.items():
+        loaded.clear()
+        page = render_to_string(Report("example.test", meta, [], [], [], []))
+        assert loaded == [filename]
+        assert marker in page and marker not in empty
+        assert "<partial>" not in page
+        combined.update(meta)
+    loaded.clear()
+    page = render_to_string(Report("example.test", combined, [], [], [], []))
+    assert not loaded and all(marker in page for _, marker in panels.values())
+    assert "重打包件隔离" in page and "结论的保留意见" in page
+    assert render_to_string(Report("example.test", {}, [], [], [], [])) == empty
+
+
+def test_all_report_templates_keep_autoescaping_and_offline_literals() -> None:
+    from importlib import resources
+
+    templates = resources.files("fxapk.report") / "templates"
+    names = {entry.name for entry in templates.iterdir() if entry.name.endswith(".j2")}
+    assert {"report.html.j2", "lead_review.html.j2", "upload_config.html.j2",
+            "case_closure.html.j2", "visibility.html.j2"} <= names
+    for name in names:
+        text = (templates / name).read_text(encoding="utf-8")
+        assert "|safe" not in text and "| safe" not in text, name
+        assert "http://" not in text and "https://" not in text, name

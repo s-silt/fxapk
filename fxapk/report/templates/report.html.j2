@@ -821,6 +821,9 @@
   .rev-sources > div { margin:8px 0; padding:7px 10px; border-left:3px solid #a5b5e0; background:var(--paper) }
   .rev-sources code { white-space:normal }
   #evidence-review :focus-visible { outline:3px solid var(--brand); outline-offset:2px }
+  @media screen and (scripting: enabled) {
+    .wrap:not(:has(> .footer)) .review-row { content-visibility:auto; contain-intrinsic-block-size:auto 15em }
+  }
   @media screen and (max-width:650px) { .rev-line { grid-template-columns:1fr; gap:5px } }
   @media print {
     .review-nav, .review-controls, .review-title a { display:none }
@@ -948,83 +951,7 @@
 
     {% set upload = upload_view %}
     {% if upload is mapping and upload.get("schema") == "upload-config/1" %}
-    <h3>上传地址配置核查</h3>
-    {% if upload.get("status") == "unverified" %}
-    <div class="harden-warn">专项记录与样本身份或证据结构不一致，已隐藏候选地址及连接次数。</div>
-    {% elif upload.get("status") == "unsupported" %}
-    <div class="harden-warn">当前平台无法强制执行内存上限，未运行上传配置核查。</div>
-    {% else %}
-    {% set purposes = {"mnemonic":"助记词相关","private_key":"私钥相关","wallet_candidate":"钱包相关候选","upload":"一般上传"} %}
-    {% set sources = {"config":"配置文件","initializer":"离线模拟初始化","native_window":"原生库相邻字符串"} %}
-    {% set states = {"hit":"提取到候选","no_match":"在支持范围内未匹配","partial":"覆盖不完整","failed":"解析失败"} %}
-    <p>{{ states.get(upload.get("status"), "状态未知") }}。地址来自安装包，域名未做联网解析。以下结果不能证实发送过助记词或私钥，也不能证明服务器收到过数据。</p>
-    {% if upload.get("targets") %}
-    <table>
-      <thead><tr><th>用途线索</th><th>配置地址与端口</th><th>来源及位置</th><th>请求代码引用</th></tr></thead>
-      <tbody>
-      {% for row in upload.get("targets", []) if row is mapping %}
-        {% set ref = row.get("request_reference") %}
-        <tr><td>{{ purposes.get(row.get("role"), "待核查") }}</td>
-          <td class="mono" style="overflow-wrap:anywhere">{{ (row.get("url") or row.get("host"))|e }}{% if row.get("redacted") %}（已省略部分内容）{% endif %}<br>端口 {{ (row.get("port") or "未知")|e }}{% if row.get("scheme") and not row.get("explicit_port") %}（协议默认）{% elif not row.get("scheme") %}（协议未知）{% endif %}</td>
-          <td style="overflow-wrap:anywhere">{{ sources.get(row.get("source"), "未知") }}<br><code>{{ row.get("member")|e }}</code></td>
-          <td>{% if ref is mapping and ref.get("selectors") %}发现设置正文及发送调用{% if ref.get("channel") %}<br>附近标记 {{ ref.get("channel")|e }}{% endif %}{% else %}未确认{% endif %}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-    {% for lib in upload.get("libraries", []) if lib is mapping %}
-    {% if lib.get("reads") %}
-    <p>离线初始化读取了以下资源。{% for read in lib.get("reads") if read is mapping %}<code style="overflow-wrap:anywhere">{{ read.get("member")|e }}</code>{% if read.get("changed_from_peer") %}（与对照包内容不同）{% endif %}{% if not loop.last %}、{% endif %}{% endfor %}。文件读取顺序不能单独证明每个字段的来源。</p>
-    {% endif %}
-    {% if lib.get("entries") %}
-    <p>初始化入口共 {{ lib.initializer_count }} 个，离线模型中实际启动 {{ lib.started }} 个，正常返回 {{ lib.completed }} 个。未在真实 iOS 设备上运行应用。</p>
-    {% if lib.get("precommit_verified") %}<p>已核验 Windows 离线引擎的内存预提交。此项只反映分析环境。</p>{% endif %}
-    <table><thead><tr><th>入口</th><th>静态检查</th><th>离线观察</th><th>本地方法调用</th><th>资源读取</th><th>地址写入记录</th></tr></thead><tbody>
-    {% for run in lib.entries %}<tr><td>{{ run.number }}</td><td>{{ "已检查" if run.scanned else "未完整检查" }}</td><td>{{ run.label|e }}{% if run.get("site") %} <code>{{ run.get("site")|e }}</code>{% endif %}{% if run.fresh %}（独立重启）{% endif %}</td><td>{{ run.get("methods", "未记录") }}</td><td>{{ run.reads }}</td><td>{{ run.targets }}</td></tr>{% endfor %}
-    </tbody></table>
-    {% for run in lib.entries if run.get("boundary") %}
-    {% set boundary = run.boundary %}
-    {% if run.get("argument_check") %}
-    {% set arg_check = run.argument_check %}
-    <p>入口 {{ run.number }} 的中断现场。
-    {% if arg_check.verified and arg_check.get("service") == "shared_application" %}
-    已核对应用状态请求的类与选择子。{% if arg_check.get("condition_verified") %}已核对条件分支与寄存器。{% endif %}未获得真实应用对象。
-    {% elif arg_check.verified and arg_check.get("registration_verified") %}
-    已核对注册函数、入口及四个调用参数。未执行外部注册，未取得返回结果。
-    {% else %}未完成中断实参核对。{% endif %}</p>
-    {% endif %}
-    {% if loop.first %}<p><strong>以下为中断后的静态检查，不能计为已执行或已返回。</strong>检查范围限于包含中断点的函数，无法据此判断实际发送行为。</p>{% endif %}
-    <p><strong>入口 {{ run.number }}</strong>。{% if boundary.observed %}离线模型在 <code>{{ boundary["site"]|e }}</code> 中断。{% if boundary.get("branch") %}在此前的条件分支 <code>{{ boundary.branch|e }}</code>，模型{{ "跳转" if boundary.taken else "顺序执行" }}至 <code>{{ boundary.next_block|e }}</code>。{% endif %}{% else %}未核实中断前的指令路径。{% endif %}
-    {% if boundary.status == "analyzed" %}
-    静态核查中断后的 {{ boundary.after_stop_instructions }} 条指令，包含 {{ boundary.after_stop_calls }} 处直接调用。
-    {% if boundary.registrations %}该函数静态发现 {{ boundary.registrations }} 处方法注册引用，其中 {{ boundary.registrations_after_stop }} 处在中断后{% if boundary.registration_tail_calls %}，总数含 {{ boundary.registration_tail_calls }} 处尾跳转{% endif %}。未执行方法注册。{% endif %}
-    {% if boundary.timer_calls %}该函数有 {{ boundary.timer_calls }} 处计时器调用引用，未验证计时器是否启动。{% endif %}
-    {% if boundary.candidate_refs %}发现 {{ boundary.candidate_refs }} 处其他候选变量引用，不能据此增加上传地址数量。{% endif %}
-    {% if boundary.destination_refs or boundary.address_literals %}该函数引用已观察的目标变量 {{ boundary.destination_refs }} 处，引用地址文本 {{ boundary.address_literals }} 处。{% endif %}
-    {% elif boundary.status == "partial" %}该函数的静态证据不完整，未计入已核验的静态数量。{% else %}缺少足够证据，无法核查中断后的指令范围。{% endif %}</p>
-    {% endfor %}
-    {% elif lib.get("initializer_count", 0) > 1 %}<p>旧回执只观察了第一个初始化函数，库内共有 {{ lib.get("initializer_count")|e }} 个。</p>{% endif %}
-    {% endfor %}
-    {% if upload.get("large_images") %}
-    <p>大文件中识别出 {{ upload.large_images|length }} 个 Mach-O 映像。结构核验和地址文本筛查不等于执行程序，普通网址不计为上传地址。</p>
-    <details><summary>查看大文件筛查记录</summary><table><thead><tr><th>成员</th><th>已筛查字节</th><th>网址文本</th><th>结构与文本检查</th></tr></thead><tbody>
-    {% for img in upload.large_images %}<tr><td style="overflow-wrap:anywhere">{{ img.member|e }}</td><td>{{ img.bytes }}</td><td>{{ img.links }}</td><td>{{ "完成" if img.full else "部分" }}</td></tr>{% endfor %}
-    </tbody></table></details>
-    {% endif %}
-    {% if upload.get("text_resources") %}
-    <details><summary>查看属性文件与引用文本的解析记录</summary><table><thead><tr><th>成员</th><th>类型</th><th>字段</th><th>续行</th><th>网址文本</th></tr></thead><tbody>
-    {% for txt in upload.text_resources %}<tr><td style="overflow-wrap:anywhere">{{ txt.member|e }}</td><td>{{ "Java 属性" if txt.format=="java_properties" else "引用文本" }}</td><td>{{ txt.fields }}</td><td>{{ txt.continuations }}</td><td>{{ txt.links }}</td></tr>{% endfor %}
-    </tbody></table></details>
-    {% endif %}
-    {% set trace = upload.get("trace") %}
-    {% if trace is mapping %}<p>已有进程日志中匹配到 {{ trace.get("events", [])|length }} 次连接尝试。{% for ev in trace.get("events", []) if ev is mapping %}第 {{ ev.get("open_line")|e }} 到 {{ ev.get("connect_line")|e }} 行，请求方法 {{ (ev.get("method") or "未知")|e }}。{% endfor %}连接尝试无法说明正文内容。</p>{% endif %}
-    {% set vdex = upload.get("vdex") %}
-    {% if vdex is mapping %}<p>运行时 DEX 对照中，整段 SHA-256 相同 {{ vdex.get("matches", [])|selectattr("match", "equalto", "sha256")|list|length }} 项，仅头部匹配 {{ vdex.get("matches", [])|selectattr("match", "equalto", "header_only")|list|length }} 项。仅头部匹配不能证明文件内容完全一致。</p>{% endif %}
-    {% set comparison = upload.get("comparison") %}
-    {% if comparison is mapping %}<p>按解压后的文件内容比对，同名相同 {{ comparison.get("equal_members")|e }} 项，同名不同 {{ comparison.get("changed_count")|e }} 项，仅本包 {{ comparison.get("only_input")|e }} 项，仅对照包 {{ comparison.get("only_peer")|e }} 项。</p>{% endif %}
-    {% if upload.get("large_resources_excluded") %}<div class="harden-warn">有 {{ upload.get("large_resources_excluded") }} 个候选资源超过 512 KiB，未解析其内容。</div>{% endif %}
-    {% if upload.get("gap_count") %}<div class="harden-warn">有 {{ upload.get("gap_count") }} 项检查未完成。可在报告 JSON 的 <code>meta.upload_config</code> 核查覆盖范围。</div>{% endif %}
-    {% endif %}
+    {% include "upload_config.html.j2" %}
     {% endif %}
 
     {% set flutter = meta.get("flutter_analysis") %}
@@ -1081,70 +1008,7 @@
   {#- ============ 案件闭环（只呈现规范化摘要，不展开第三方 API 原始响应） ============ -#}
   {% set closure = meta.get("closure") %}
   {% if closure %}
-  <section id="case-closure">
-    <h2>案件闭环 <span class="muted" style="font-size:13px;font-weight:400">（PCAP-first / 多源富化 / 五层归因）</span></h2>
-    <div class="cards">
-      <div class="stat"><div class="k">闭环状态</div><div class="v" style="font-size:20px">{{ closure_status or "未记录或无法确认" }}</div></div>
-      <div class="stat"><div class="k">主目标</div><div class="v">{{ (closure.get("targets") or [])|length }}</div></div>
-      {% for source_status, count in (closure.get("source_summary") or {}).items() %}
-      <div class="stat"><div class="k">来源 {{ source_status }}</div><div class="v">{{ count }}</div></div>
-      {% endfor %}
-    </div>
-    {% if closure.get("targets") %}
-    <table class="lead-table">
-      <thead><tr><th>主目标</th><th>运行时</th><th>IP 登记</th><th>BGP</th><th>承载链</th><th>调证对象</th><th>Origin</th></tr></thead>
-      <tbody>
-      {% for target in closure.get("targets") %}
-        {% set layers = target.get("layers") or {} %}
-        {% set request_layer = layers.get("request_target") or {} %}
-        {% set request_evidence = request_layer.get("evidence") or {} %}
-        <tr>
-          <td><span class="mono-strong">{{ target.get("value") }}</span><div class="muted">{{ target.get("status") }}</div></td>
-          <td>{{ (layers.get("runtime_evidence") or {}).get("status") or "missing" }}</td>
-          <td>{{ (layers.get("resource_registration") or {}).get("status") or "missing" }}</td>
-          <td>{{ (layers.get("bgp_announcement") or {}).get("status") or "missing" }}</td>
-          <td>{{ (layers.get("hosting_delivery") or {}).get("status") or "missing" }}</td>
-          <td>{{ request_layer.get("status") or "missing" }}{% if request_evidence.get("provider") %}<div class="muted">{{ request_evidence.get("provider") }}</div>{% endif %}</td>
-          <td>{{ (target.get("origin") or {}).get("status") or "not_applicable" }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-    {#- 逐项检查的保留意见：warn 级结论此前只存在于 report.json，读 HTML 的人看不到
-        "目标集可能不全""静态输入未评估"这类限定，于是把 complete 读成"毫无保留"。 -#}
-    {% set checks = closure.get("checks") or [] %}
-    {% set flagged = checks | selectattr("status", "in", ["warn", "fail"]) | list %}
-    {% if flagged %}
-    <h3>结论的保留意见</h3>
-    <ul class="tight">
-      {% for check in flagged %}
-      <li><strong>{{ check.get("id") or "check" }}</strong>（{{ check.get("status") }}）：{{ check.get("reason") or "未给出理由" }}</li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-
-    {#- 目标为何被排除：只显示"没有调证目标"会被读成"样本真没有端点"。 -#}
-    {% set selection = closure.get("target_selection") or {} %}
-    {% if selection %}
-    <h3>目标筛选</h3>
-    <p class="muted">下列端点未进入调证目标，原因如下——<strong>这不代表样本没有对应端点</strong>：</p>
-    <ul class="tight">
-      {% for key, count in selection.items() %}
-      <li>{{ {"truncated":"因数量上限截断","repack_excluded":"重打包件隔离（证据可能来自原版而非改包方）","inconsistent_excluded":"档位与账本不一致（fail-closed 排除）","manually_restored":"人工恢复放行","source_deferred":"来源待定","scope_excluded":"超出本次证据范围"}.get(key, key) }}：{{ count }}</li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-
-    {% if closure.get("gaps") %}
-    <h3>未闭环项</h3>
-    <ul class="tight">{% for gap in closure.get("gaps") %}<li>{{ gap }}</li>{% endfor %}</ul>
-    {% endif %}
-    {% if closure.get("next_actions") %}
-    <h3>下一步</h3>
-    <ul class="tight">{% for action in closure.get("next_actions") %}<li>{{ action }}</li>{% endfor %}</ul>
-    {% endif %}
-  </section>
+  {% include "case_closure.html.j2" +%}
   {% endif %}
 
   {#- ============ 看到了多少：可见性与扫描缺口 ============
@@ -1154,105 +1018,7 @@
   {% set vis = visibility_view %}
   {% set cov = coverage_gaps %}
   {% if vis or visibility_warning or cov or java_scan or java_recovery %}
-  <section id="visibility">
-    <h2>看到了多少 <span class="muted" style="font-size:13px;font-weight:400">（本次分析的可见范围；「未发现」只在可见范围内成立）</span></h2>
-    {% if visibility_warning %}
-    <p class="muted">{{ visibility_warning }}</p>
-    {% endif %}
-    {% if vis and vis.blocked_claims %}
-    <h3>不能下的结论</h3>
-    <p class="muted">下列断言因输入不完整而<strong>不成立</strong>，报告中如出现类似措辞请以此处为准：</p>
-    <ul class="tight">{% for claim in vis.blocked_claims %}<li>{{ claim }}</li>{% endfor %}</ul>
-    {% endif %}
-    {% if vis and vis.sources %}
-    <h3>各来源可见性</h3>
-    <table>
-      <thead><tr><th>来源</th><th>可见性</th><th>依据</th></tr></thead>
-      <tbody>
-      {% for name, info in vis.sources.items() %}
-        <tr>
-          <td>{{ name }}</td>
-          <td>{{ info.visibility }}</td>
-          <td class="muted">{{ info.why | join("；") }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-    {% if java_scan %}
-    <p id="jadx-java-scan" class="muted">JADX 已读取 Java 文件（已枚举）：{{ java_scan.files_scanned }}/{{ java_scan.files_total }}。</p>
-    {% endif %}
-    {% if java_recovery %}
-    <div id="jadx-instruction-review">
-      {% if java_recovery.status == "unverified" %}
-      <p>JADX 补充记录不一致，无法核验指令覆盖。</p>
-      {% else %}
-      <p>JADX 首次反编译退出码为 {{ java_recovery.first_returncode }}{% if java_recovery.producer_errors is not none %}，工具报告 {{ java_recovery.producer_errors }} 项错误{% endif %}。产出中的 {{ java_recovery.affected_files }} 个文件带有错误标记或未还原的方法。</p>
-      <p>补充指令检查{{ {"ok":"已执行","partial":"仅部分覆盖","skipped":"已跳过","failed":"失败","timeout":"超时","unavailable":"不可用"}.get(java_recovery.status) }}{% if java_recovery.returncode is not none %}，退出码为 {{ java_recovery.returncode }}{% endif %}。{{ java_recovery.target_methods }} 个未还原方法中，已核对 {{ java_recovery.matched_methods }} 个的低级指令，剩余 {{ java_recovery.unresolved_methods }} 个未核对{% if java_recovery.dex_review_status is defined %}，以上只统计 JADX 补充指令{% endif %}。已核对的指令仍不能视为完整 Java 源码。</p>
-      {% if java_recovery.dex_review_status is defined %}
-      <p>原包 DEX 复核（{{ {"ok":"已核对","partial":"部分核对","skipped":"未执行","failed":"失败","timeout":"超时"}.get(java_recovery.dex_review_status) }}）共核对 {{ java_recovery.dex_verified_methods }} 个方法、{{ java_recovery.dex_instruction_count }} 条指令，其中 {{ java_recovery.dex_overlap }} 个方法与前一步重合，新增核对 {{ java_recovery.dex_additional }} 个。合并两种指令证据后，仍有 {{ java_recovery.remaining_unverified_methods }} 个方法缺少指令核对。</p>
-      {% if java_recovery.control_flow is defined %}
-      {% set flow = java_recovery.control_flow %}
-      <div id="dex-control-flow">
-      <h4>原始 DEX 控制流</h4>
-      {% if flow.status == "unverified" %}
-      <p>指令、跳转或异常表记录不一致，无法核验控制流覆盖。</p>
-      {% else %}
-      <p>在 {{ flow.targets }} 个待复查方法中，已重建 {{ flow.methods }} 个方法的控制流。共 {{ flow.instructions }} 条指令、{{ flow.blocks }} 个基本块、{{ flow.try_ranges }} 段异常保护范围、{{ flow.handlers }} 条处理规则。按保护区间细分后共 {{ flow.scope_blocks }} 段。另有 {{ flow.failed }} 个失败、{{ flow.skipped }} 个跳过、{{ flow.unbound }} 个未定位。</p>
-      <p>基本块表示一段顺序运行的指令。正常跳转和异常时的去向分别核验。图中路径来自原始字节码，不能据此确认运行时走过这些路径或已恢复原版源码。</p>
-      {% if flow.methods_detail %}
-      <details><summary>查看逐方法的控制流统计</summary>
-      <table><thead><tr><th>方法索引</th><th>DEX 序号</th><th>代码偏移</th><th>指令</th><th>基本块</th><th>保护范围</th><th>处理规则</th></tr></thead><tbody>
-      {% for part in flow.methods_detail %}
-      <tr><td>{{ part.target_index }}</td><td>{{ part.dex_ordinal + 1 }}</td><td><code>{{ "0x%x"|format(part.code_offset) }}</code></td><td>{{ part.instructions }}</td><td>{{ part.blocks }}</td><td>{{ part.try_ranges }}</td><td>{{ part.handlers }}</td></tr>
-      {% endfor %}
-      </tbody></table></details>
-      <p>下表的数字按方法内的 16 位指令单元计。区间包含起点，不含终点。异常保护只覆盖标明的范围。</p>
-      {% for part in flow.methods_detail %}
-      {% if part.path_preview %}
-      <details><summary>方法 {{ part.target_index }} 的分支去向与异常路径</summary>
-      <table><thead><tr><th>基本块范围</th><th>正常后继的起点</th></tr></thead><tbody>
-      {% for block in part.path_preview %}
-      <tr><td>[{{ block.start }}, {{ block.end }})</td><td>{{ block["next"]|join("、") if block["next"] else "无正常后继" }}</td></tr>
-      {% endfor %}
-      </tbody></table>
-      {% for a, b, handler in part.exception_preview %}<p>异常保护 [{{ a }}, {{ b }}) → 处理入口 {{ handler }}</p>{% endfor %}
-      </details>
-      {% endif %}
-      {% if part.preview_limited and (part.path_preview or loop.first or not loop.previtem.preview_limited) %}<p>明细显示已达到上限。其余已核对的分支见主报告 JSON。</p>{% endif %}
-      {% endfor %}
-      {% endif %}
-      {% endif %}
-      </div>
-      {% endif %}
-      {% if java_recovery.focused_status is defined %}
-      <p>定点反编译{{ {"ok":"已执行","partial":"仅部分覆盖","skipped":"未执行","failed":"失败","timeout":"超时"}.get(java_recovery.focused_status) }}。简化代码可保留跳转。结构化尝试也可能包含警告或不完整的方法，不能作为原始源码。</p>
-      {% for key, label in [('simple', '简化控制流'), ('restructure', '结构化尝试')] %}
-      {% set review_pass = java_recovery.get(key) %}
-      {% if review_pass %}
-      <p>{{ label }}{% if review_pass.returncode is not none %}退出码为 {{ review_pass.returncode }}{% else %}无有效退出码{% endif %}，记录 {{ review_pass.rendered }} 个方法体，进入扫描 {{ review_pass.scanned }} 个。{% if review_pass.with_warnings is defined %}其中带警告 {{ review_pass.with_warnings }} 个，带跳转 {{ review_pass.with_jumps }} 个。{% endif %}</p>
-      {% endif %}
-      {% endfor %}
-      {% if java_recovery.derived is defined %}
-      {% set dr = java_recovery.derived %}
-      <div id="jadx-derived-review">
-      <p>派生 Java 复核{{ {"partial":"仅部分覆盖","skipped":"未执行","failed":"失败","timeout":"超时","unverified":"未通过凭证核验"}.get(dr.status) }}。{% if dr.convert_returncode is defined and dr.convert_returncode is not none %}转换退出码为 {{ dr.convert_returncode }}。{% endif %}{% if dr.returncode is defined and dr.returncode is not none %}派生类反编译退出码为 {{ dr.returncode }}。{% endif %}</p>
-      {% if dr.status == "partial" %}
-      <p>生成 {{ dr.rendered }} / {{ dr.targets }} 份方法体，其中原结构化尝试缺失 {{ dr.newly_rendered }} 份。通过语法解析 {{ dr.syntax_accepted }} 份，带警告 {{ dr.with_warnings }} 份，带跳转 {{ dr.with_jumps }} 份。符合扫描条件 {{ dr.structurally_eligible }} 份，实际扫描 {{ dr.scanned }} 份。语法通过不能证明可编译或逻辑等价。派生文本只用于查找静态线索，原始退出码与未还原计数保留。</p>
-      {% endif %}
-      </div>
-      {% endif %}
-      {% endif %}
-      {% endif %}
-      {% endif %}
-    </div>
-    {% endif %}
-    {% if cov %}
-    <h3>扫描缺口</h3>
-    <p class="muted">下列分析器<strong>未扫全</strong>其资源面——它们的「未发现」不代表样本没有：</p>
-    <ul class="tight">{% for key, value in cov.items() %}<li>{{ key }} = {{ value }}</li>{% endfor %}</ul>
-    {% endif %}
-  </section>
+  {% include "visibility.html.j2" +%}
   {% endif %}
 
   {% if web_supplement_view %}
@@ -1365,15 +1131,15 @@
 
   {#- 复用：取证依据（source_refs）列表。 -#}
   {% macro source_refs_cell(lead) %}
-    {% if lead.source_refs %}
+    {% if lead.source_refs -%}
     <ul class="tight">
-      {% for ref in lead.source_refs %}
+      {%- for ref in lead.source_refs -%}
       <li><span class="muted">[{{ ref.source }}]</span> <span class="mono">{{ ref.location }}</span>
-        {% if ref.snippet %}<br><code class="snip">{{ ref.snippet }}</code>{% endif %}
+        {%- if ref.snippet %}<br><code class="snip">{{ ref.snippet }}</code>{% endif -%}
       </li>
-      {% endfor %}
+      {%- endfor -%}
     </ul>
-    {% else %}<span class="muted">—</span>{% endif %}
+    {%- else %}<span class="muted">—</span>{% endif %}
   {% endmacro %}
 
   {#- ============ ★ 应用层加密配方（凭此可离线解密全部加密流量） ============ -#}
@@ -1481,9 +1247,9 @@
     {% set dns = en.get("dns") or {} %}
     {% set icp = en.get("icp") or {} %}
     {% set asn = en.get("asn") or {} %}
-    {% if not (whois or rdap or dns or icp or asn) %}
+    {% if not (whois or rdap or dns or icp or asn) -%}
       <span class="muted">未富化</span>
-    {% else %}
+    {%- else %}
       {% if icp %}<div><b>ICP：</b>{{ icp.get("subject") or icp.get("site_name") or icp.get("error") or icp.get("note") or icp.get("hint") or "需人工核" }}{% if icp.get("license_no") %}（{{ icp.get("license_no") }}）{% endif %}{% set lookup = icp.get("lookup_url") | web_lookup_url %}{% if lookup %} <a href="{{ lookup }}" target="_blank" rel="noopener">去核验</a>{% endif %}</div>{% endif %}
       {% if rdap %}<div><b>注册：</b>{{ rdap.get("registrant") or rdap.get("org") or "—" }} / 注册商 {{ rdap.get("registrar") or "—" }}{% if rdap.get("created") %} · 注册 {{ rdap.get("created") }}{% endif %}{% if rdap.get("error") %} <span class="muted">({{ rdap.get("error") }})</span>{% endif %}
         {% if rdap.get("status") %}<div class="muted" style="font-size:12px">状态：{{ rdap.get("status")|join("、") }}</div>{% endif %}
@@ -1573,18 +1339,15 @@
   {% endmacro %}
 
   {#- 域名 / IP 线索行（含 C2 标注、advice 列、富化、取证依据） -#}
-  {% macro net_lead_row(lead) %}
+  {% macro net_lead_row(lead) -%}
     <tr{% if lead.is_c2 %} class="c2-row"{% endif %} id="lead-{{ lead_position(lead) }}">
       <td><span class="mono-strong">{{ lead.value }}</span> {{ c2_badge(lead) }}
         {% if lead.notes %}<div class="muted" style="font-size:12px">{{ lead.notes }}</div>{% endif %}
-        {{ lead_warnings(lead) }}
+        {{- lead_warnings(lead) -}}
       </td>
-      <td>{{ advice_badge(lead.advice) }}</td>
-      <td>{{ lead.subject or "—" }}</td>
-      <td>{{ lead.where_to_request or "—" }}</td>
+      <td>{{ advice_badge(lead.advice) }}</td><td>{{ lead.subject or "—" }}</td><td>{{ lead.where_to_request or "—" }}</td>
       <td>{% if lead.evidence_to_obtain %}<ul class="tight">{% for item in lead.evidence_to_obtain %}<li>{{ item }}</li>{% endfor %}</ul>{% else %}<span class="muted">—</span>{% endif %}</td>
-      <td>{{ enrich_cell(lead.value) }}{{ attribution_chain(lead) }}</td>
-      <td>{{ source_refs_cell(lead) }}</td>
+      <td>{{ enrich_cell(lead.value) }}{{ attribution_chain(lead) }}</td><td>{{ source_refs_cell(lead) }}</td>
       <td><span class="badge {{ lead.confidence|confidence_class }}">{{ lead.confidence|confidence_label }}</span></td>
     </tr>
   {% endmacro %}
