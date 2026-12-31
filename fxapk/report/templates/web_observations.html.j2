@@ -1,0 +1,25 @@
+  <section id="web-observations">
+    <h2>外部网页观察 <span class="muted" style="font-size:13px;font-weight:400">（已核对副本的计数与固定缺口；来源未认证，不能当作案件闭环）</span></h2>
+    <div class="kv">
+      <div class="k">状态</div><div>{{ web_observations_view.get("status") }}</div>
+      <div class="k">条数</div><div class="mono">{{ web_observations_view.get("count") }}</div>
+      <div class="k">请求 / 脚本</div><div class="mono">{{ web_observations_view.get("request_count") }} / {{ web_observations_view.get("script_count") }}</div>
+      <div class="k">来源认证</div><div>否</div>
+      <div class="k">闭环已评估</div><div>否</div>
+    </div>
+    {% for row in web_observations_view.get("observations") or [] %}
+    <h3>观察 {{ loop.index }} <span class="muted">{{ row.get("provider") }} · {{ row.get("status") }}</span></h3>
+    <div class="mono">{{ row.get("relative_path") or "—" }}</div>
+    <div class="mono">{{ row.get("source_sha256") or "—" }}</div>
+    <ul class="tight">
+      {% for gap in row.get("gaps") or [] %}
+      <li>{{ web_observation_labels.get(gap, "未分类缺口") }}</li>
+      {% endfor %}
+    </ul>
+    {% endfor %}
+    <ul class="tight">
+      {% for action in web_observations_view.get("actions") or [] %}
+      <li>{{ action }}</li>
+      {% endfor %}
+    </ul>
+  </section>

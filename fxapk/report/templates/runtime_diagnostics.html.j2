@@ -1,0 +1,8 @@
+  <section id="runtime-diagnostics">
+    <h2>覆盖诊断 <span class="muted" style="font-size:13px;font-weight:400">（frida_detection={{ runtime_diagnostics_view.get("frida_detection") }}；endpoints_added={{ runtime_diagnostics_view.get("endpoints_added") }}；closure_evaluated={{ runtime_diagnostics_view.get("closure_evaluated") }}）</span></h2>
+    <ul class="tight">
+      {% for item in runtime_diagnostics_view.get("items") or [] %}
+      <li>{{ item.get("class") }} · {{ item.get("event") }} · {{ item.get("window_id") }} · {{ item.get("runtime_variant") }}</li>
+      {% endfor %}
+    </ul>
+  </section>

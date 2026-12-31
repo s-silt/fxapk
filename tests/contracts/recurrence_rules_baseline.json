@@ -524,10 +524,10 @@
       "fxapk/enrichers/bgp_topology.py::attach_offline_snapshot_review::get('_source_status', 'hit')": {
         "count": 1
       },
-      "fxapk/report/templates/report.html.j2::<template>::get('authenticode_status') default 'unsigned'": {
+      "fxapk/report/templates/report.html.j2::<template>::get('origin_status') default 'not_confirmed'": {
         "count": 1
       },
-      "fxapk/report/templates/report.html.j2::<template>::get('origin_status') default 'not_confirmed'": {
+      "fxapk/report/templates/windows_pe.html.j2::<template>::get('authenticode_status') default 'unsigned'": {
         "count": 1
       },
       "plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py::verified_report_bytes::get('record_state', RECORD_ACTIVE)": {

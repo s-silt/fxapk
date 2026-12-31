@@ -1,0 +1,15 @@
+  <section id="dex-query">
+    <h2>DEX 定点查询 <span class="muted" style="font-size:13px;font-weight:400">（静态引用；不是运行时观测，也不评估闭环）</span></h2>
+    {% for receipt in dex_query_view.get("receipts") or [] %}
+    <ul class="tight">
+      {% for member in receipt.get("members") or [] %}
+      <li class="mono">{{ member.get("name") }} · {{ member.get("status") }} · hits {{ member.get("hit_count") }}</li>
+      {% endfor %}
+    </ul>
+    {% endfor %}
+    <ul class="tight">
+      {% for action in (dex_query_handoff or {}).get("actions") or [] %}
+      <li class="mono">{{ action.get("command") }}</li>
+      {% endfor %}
+    </ul>
+  </section>

@@ -1,0 +1,13 @@
+  <section id="web-supplement">
+    <h2>网页自动补采 <span class="muted" style="font-size:13px;font-weight:400">（候选，不是案件闭环）</span></h2>
+    <p>{{ web_supplement_view.get("summary_line") }}</p>
+    <div class="kv">
+      <div class="k">状态</div><div>{{ web_supplement_view.get("status") }}</div>
+      <div class="k">原因</div><div class="mono">{{ web_supplement_view.get("reason") }}</div>
+      <div class="k">最近状态</div><div>{{ web_supplement_view.get("latest_status") }}</div>
+      <div class="k">最近原因</div><div class="mono">{{ web_supplement_view.get("latest_reason") }}</div>
+      <div class="k">尝试 / 失败</div><div class="mono">{{ web_supplement_view.get("attempt_count", 0) }} / {{ web_supplement_view.get("failure_count", 0) }}</div>
+      <div class="k">候选</div><div class="mono">{{ (web_supplement_view.get("parse_counts") or {}).get("endpoints", 0) }}</div>
+      <div class="k">关系省略</div><div class="mono">{{ web_supplement_view.get("relation_omitted", 0) }}</div>
+    </div>
+  </section>

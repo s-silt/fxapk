@@ -299,3 +299,127 @@ def test_all_report_templates_keep_autoescaping_and_offline_literals() -> None:
         text = (templates / name).read_text(encoding="utf-8")
         assert "|safe" not in text and "| safe" not in text, name
         assert "http://" not in text and "https://" not in text, name
+
+
+def test_optional_evidence_sections_load_only_their_own_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jinja2 import FileSystemLoader
+
+    from fxapk.core.models import Report
+    from fxapk.report import html
+
+    loaded: list[str] = []
+    source = FileSystemLoader.get_source
+
+    def record(self, environment, template):
+        loaded.append(template)
+        return source(self, environment, template)
+
+    monkeypatch.setattr(FileSystemLoader, "get_source", record)
+    html._filesystem_environment.cache_clear()
+    empty = render_to_string(Report("example.test", {}, [], [], [], []))
+    assert loaded == ["report.html.j2"]
+    member = {"name": "classes2.dex", "status": "partial", "hit_count": 3}
+    sections = {
+        "ios_bundle": ({"app_name": "<mobile>", "is_encrypted": True}, ["&lt;mobile&gt;", "FairPlay"]),
+        "windows_pe": ({"primary_member": "<desktop>", "is_packed": True}, ["&lt;desktop&gt;", "高熵"]),
+        "web_supplement": (None, ['id="web-supplement"', "网页补采状态未记录"]),
+        "web_observations": ([], ['id="web-observations"', "来源未认证"]),
+        "dex_query": ({"receipts": [{"members": [member]}]}, ["classes2.dex · partial · hits 3"]),
+        "runtime_diagnostics": ({"items": [{"event": "<trace>"}]}, ["&lt;trace&gt;", "closure_evaluated=False"]),
+    }
+    for key, (value, expected) in sections.items():
+        loaded.clear()
+        page = render_to_string(Report("example.test", {key: value}, [], [], [], []))
+        assert loaded == [f"{key}.html.j2"]
+        assert all(s in page and s not in empty for s in expected)
+    loaded.clear()
+    meta = {key: value for key, (value, _) in sections.items()}
+    mixed = render_to_string(Report("example.test", meta, [], [], [], []))
+    assert not loaded and all(s in mixed for _, terms in sections.values() for s in terms)
+    assert render_to_string(Report("example.test", {}, [], [], [], [])) == empty
+
+
+def test_enrichment_keeps_provider_status_and_coverage_across_renders() -> None:
+    from fxapk.core.models import Endpoint, Evidence, Lead, LeadCategory, Report
+    from tests.test_overseas_targets import _routing_candidate
+
+    value = _routing_candidate("review")
+    endpoint = Endpoint(value=value, kind="domain", enrichment={
+        "source_status": {"asn": {"status": "hit"}, "icp": {"status": "failed"}},
+        "asn": {"country": "US", "org": "<network>"},
+        "icp": {"subject": "<registry>"},
+    })
+    lead = Lead(category=LeadCategory.DOMAIN, value=value, advice="建议调证",
+                source_refs=[Evidence(source="dex", location="classes.dex")])
+    report = Report("example.test", {"overseas_targets": []}, [lead], [endpoint], [], [])
+    first = render_to_string(report)
+    assert 'id="overseas-targets"' in first and "未画像 1 个" in first
+    assert "&lt;network&gt;" in first and "registry" not in first
+    endpoint.enrichment["source_status"] = {"asn": {"status": "failed"}, "icp": {"status": "hit"}}
+    second = render_to_string(report)
+    assert "&lt;registry&gt;" in second and "&lt;network&gt;" not in second
+    endpoint.enrichment.clear()
+    third = render_to_string(report)
+    assert "未富化" in third and "registry" not in third and "&lt;network&gt;" not in third
+
+
+def test_offline_apk_keeps_mined_sources_linked_to_report_and_draft(tmp_path: Path) -> None:
+    import hashlib
+    from html import unescape
+
+    from tests.test_phase_b_differential import CONFIG_VALUE, _synthetic_apk, _synthetic_review
+
+    apk = _synthetic_apk(tmp_path / "synthetic.apk")
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli.app, ["analyze", str(apk), "--offline", "--out", str(out)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    report = json.loads((out / "synthetic.json").read_bytes())
+    digest = json.loads((out / "digest.json").read_bytes())
+    page = (out / "synthetic.html").read_text(encoding="utf-8")
+    sample = hashlib.sha256(apk.read_bytes()).hexdigest()
+    assert report["meta"]["sample_sha256"] == digest["sha256"] == sample
+    assert report["meta"]["lead_review"] == digest["lead_review"] == _synthetic_review(sample)
+    leads = report["leads"]
+    assert len(leads) == len(digest["leads"]) == 12
+    config, = [x for x in leads if x["category"] == "REMOTE_CONFIG"]
+    assert config["value"] == CONFIG_VALUE and config["advice"] == "待核"
+    source, = config["source_refs"]
+    assert (source["source"], source["location"]) == ("dex", "dex-string[27]")
+    assert sum(len(item["source_refs"]) for item in leads) == 15
+    assert page.count('class="review-row" open') == 11 and "另有 1 条无需调证" in page
+    for pos, item in enumerate(leads, 1):
+        identity = [sample, item["category"], item["value"]]
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        marker = f'data-review-id="{key}"'
+        target = f'id="lead-{pos}"'
+        if item["advice"] == "无需调证":
+            assert item["category"] == "IP" and marker not in page and target not in page
+        else:
+            assert page.count(marker) == page.count(target) == 1
+            card = unescape(page.split(marker)[1].split("</details>")[0])
+            summary = card.split("</summary>")[0]
+            assert f'href="#lead-{pos}"' in summary
+            assert f'data-advice="{item["advice"]}"' in summary
+            assert f'<b>{item["advice"]}</b>' in summary
+            if item["where_to_request"]:
+                assert item["where_to_request"] in card
+            assert all(request in card for request in item["evidence_to_obtain"])
+            assert item["value"] in unescape(page.split(target)[1].split("</tr>")[0])
+            sources = card.split('class="rev-sources">')[1].split("</div></div>")[0].split("</div>")
+            for ref in item["source_refs"]:
+                assert any(f'<b>{ref["source"]}</b>' in source and ref["evidence_id"] in source
+                           and f'<code>{ref["location"]}</code>' in source for source in sources)
+        if item["category"] == "BACKEND_CREDENTIAL":
+            assert item["value"] not in json.dumps(digest, ensure_ascii=False)
+            entry, = [x for x in digest["leads"] if x["category"] == item["category"]]
+            assert "脱敏" in entry["value"]
+        else:
+            entry, = [x for x in digest["leads"] if [sample, x["category"], x["value"]] == identity]
+        assert entry["advice"] == item["advice"]
+    draft, = [x for x in leads if x["advice"] == "建议调证"]
+    assert draft["category"] == "BACKEND_CREDENTIAL"
+    path, = [p for p in (out / "letters").glob("*.md") if p.name != "index.md"]
+    letter = path.read_text(encoding="utf-8")
+    assert draft["value"] in letter and draft["where_to_request"] in letter
+    assert all(ref["evidence_id"] in letter for ref in draft["source_refs"])
+    assert all(request in letter for request in draft["evidence_to_obtain"])
