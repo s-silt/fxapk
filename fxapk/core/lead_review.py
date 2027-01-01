@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fxapk.core.admission import evaluate_evidence
 from fxapk.core.evidence_scope import _network_key, lead_evidence_context, project_serialized_lead
@@ -11,6 +11,9 @@ from fxapk.core.method_links import mapping, method_context, receipt_status, row
 from fxapk.core.models import ADVICE_INVESTIGATE, ADVICE_SKIP
 from fxapk.core.observations import instance_anchors, instance_ref
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
+
+if TYPE_CHECKING:
+    from fxapk.core.runtime_links import BusinessWindow
 
 Row = dict[str, Any]
 MAX_REFS = 128
@@ -93,7 +96,7 @@ def _project(report: Row, raw: Row, related: list[Row]) -> Row:
 
 
 def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str, context: Any,
-          match_evidence_id: str | None) -> Row | None:
+          match_evidence_id: str | None, windows: list[BusinessWindow] | None) -> Row | None:
     from fxapk.report.letters import _is_actionable
 
     meta = mapping(report.get("meta"))
@@ -160,7 +163,7 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
                  for r in effective)
     subject_verified, readiness = _identity(projected, endpoint) if effective else (False, "insufficient_evidence")
     draft = _is_actionable(projected)
-    facts, events, conflicts = context.resolve(value, endpoint, effective, gaps)
+    facts, events, conflicts = context.resolve(value, endpoint, effective, gaps, windows=windows)
     claims = {
         "declaration": bool(static), "reference": "exact" if exact else "method_context" if methods else "missing",
         **facts, "advice": projected.get("advice") == ADVICE_INVESTIGATE,
@@ -228,10 +231,11 @@ class ReviewIndex:
         advice = projected.get("advice")
         return _is_actionable(projected), advice == ADVICE_INVESTIGATE, advice == ADVICE_SKIP
 
-    def item(self, raw: Row, package_id: str = "", match_evidence_id: str | None = None) -> Row | None:
+    def item(self, raw: Row, package_id: str = "", match_evidence_id: str | None = None,
+             *, windows: list[BusinessWindow] | None = None) -> Row | None:
         matches = self._matches(raw)
         endpoint = matches[0] if len(matches) == 1 else {}
-        item = _item(self.view, raw, endpoint, self._related(raw), package_id, self.context, match_evidence_id)
+        item = _item(self.view, raw, endpoint, self._related(raw), package_id, self.context, match_evidence_id, windows)
         if item is not None and id(raw) in self.anchors:
             item["object_id"] = item["id"]
             if ref := self.instance(raw):

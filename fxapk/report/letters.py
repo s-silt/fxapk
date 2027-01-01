@@ -40,6 +40,7 @@ from fxapk.core.provider_review import (
     match_catalog_providers,
 )
 from fxapk.core.restore import restore_index, restored_sources_for
+from fxapk.core.runtime_links import BusinessWindow
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 
 logger = logging.getLogger(__name__)
@@ -1147,23 +1148,49 @@ _UTC8 = timezone(timedelta(hours=8))
 OBSERVATION_WINDOW_HEADING = "## 观测时间窗与时钟校准"
 
 
-def _observation_window_lines(lead: dict[str, Any], clock_skew_ms: object) -> list[str]:
+def _utc8_stamp(value: int | float) -> str | None:
+    try:
+        return datetime.fromtimestamp(int(value), tz=_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        logger.debug("观测时间无法换算 UTC+8，已跳过：%r", value)
+        return None
+
+
+def _observation_window_lines(
+    lead: dict[str, Any], clock_skew_ms: object, windows: list[BusinessWindow] | None = None,
+) -> list[str]:
     """线索证据观测时刻的起止（UTC+8，整数秒）与采集设备时钟偏移。只渲染进本地文书。"""
     stamps: dict[int, str] = {}
     for ref in lead.get("source_refs") or []:
         value = ref.get("observed_at") if isinstance(ref, dict) else None
-        # NaN 比较恒假被这里滤掉；inf 与越界值在下面换算时逐条丢弃。
         if not (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
             continue
-        try:
-            stamps[int(value)] = datetime.fromtimestamp(int(value), tz=_UTC8).strftime("%Y-%m-%d %H:%M:%S")
-        except (OverflowError, OSError, ValueError):
-            # 超出平台可表示范围的时间戳（含 UTC+8 换算后越界）：逐条丢弃，不影响其余时间与整封文书。
-            logger.debug("观测时间无法换算 UTC+8，已跳过：%r", value)
+        if stamp := _utc8_stamp(value):
+            stamps[int(value)] = stamp
 
     window = f"{stamps[min(stamps)]} 至 {stamps[max(stamps)]}（UTC+8）" if stamps else "未记录观测时间"
     skew = f"{clock_skew_ms} ms" if type(clock_skew_ms) is int else "未测量"
-    return [OBSERVATION_WINDOW_HEADING, "", f"- 观测时间窗：{window}", f"- 采集设备时钟偏移: {skew}"]
+    if windows is not None:
+        window += "，仅统计本线索来源引用的观测时刻。"
+        skew += "（设备减宿主机，报告级记录，未据此校正各轮时间）"
+    lines = [OBSERVATION_WINDOW_HEADING, "", f"- 观测时间窗：{window}", f"- 采集设备时钟偏移: {skew}"]
+    if windows is None:
+        return lines
+    from fxapk.core.lead_review import MAX_REFS
+
+    rendered: list[str] = []
+    for event in sorted(set(windows)):
+        start, end = _utc8_stamp(event.start), _utc8_stamp(event.end)
+        if start and end:
+            label = f" · {event.source}" if event.source in ("floor", "ecapture") else ""
+            rendered.append(f"- 已核同连接双向业务窗口（{event.round_name} · {event.variant}{label}）："
+                            f"{start} 至 {end}（UTC+8）")
+    lines.extend(rendered[:MAX_REFS])
+    if not rendered:
+        lines.append("- 同连接业务窗口：来源未绑定或时间无法换算，请回查运行记录。")
+    if len(rendered) > MAX_REFS:
+        lines.append(f"- 另有 {len(rendered) - MAX_REFS} 个窗口，可按本条复核编号回查 report-review JSON 的 observations。")
+    return lines
 
 
 def _lead_to_letter(
@@ -1174,6 +1201,7 @@ def _lead_to_letter(
     *,
     _verified_subpoena_hop: dict[str, Any] | None = None,
     clock_skew_ms: object = None,
+    business_windows: list[BusinessWindow] | None = None,
 ) -> dict[str, Any]:
     """把单条可办案化 Lead 套打成文书 dict（字段见模块 docstring）。
 
@@ -1265,7 +1293,8 @@ def _lead_to_letter(
     if review_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(review_lines).rstrip() + "\n"
     # 时间窗与时钟校准放在全部附录之后（文书末尾）。
-    body_md = body_md.rstrip() + "\n\n" + "\n".join(_observation_window_lines(lead, clock_skew_ms)) + "\n"
+    time_lines = _observation_window_lines(lead, clock_skew_ms, business_windows)
+    body_md = body_md.rstrip() + "\n\n" + "\n".join(time_lines) + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,
@@ -1359,6 +1388,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 norm_val,
                 _norm_party(_str_or_empty(lead.get("where_to_request"))),
             )
+            windows: list[BusinessWindow] = []
+            item = reviews.item(raw, windows=windows) if reviews.selected(raw) else None
             letter = _lead_to_letter(
                 lead,
                 templates,
@@ -1366,8 +1397,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 restored_index,
                 _verified_subpoena_hop=pending_by_key.get(dedup_key),
                 clock_skew_ms=clock_skew_ms,
+                business_windows=windows if item and item["claims"]["bidirectional"] else None,
             )
-            item = reviews.item(raw) if reviews.selected(raw) else None
             if item is not None:
                 letter["lead_review"] = compact(item)
                 claims = item["claims"]

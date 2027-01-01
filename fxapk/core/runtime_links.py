@@ -2,13 +2,21 @@ from __future__ import annotations
 
 from datetime import datetime
 from math import isfinite
-from typing import Any
+from typing import Any, NamedTuple
 
 from fxapk.core.integrity import sha256_canonical_json as digest
 from fxapk.core.method_links import mapping, rows
 from fxapk.core.models import Report
 
 Row = dict[str, Any]
+
+
+class BusinessWindow(NamedTuple):
+    round_name: str
+    variant: str
+    source: str
+    start: float
+    end: float
 
 
 def _timestamp(value: object) -> float | None:
@@ -140,6 +148,7 @@ class RuntimeReview:
         return found
 
     def resolve(self, value: str, endpoint: Row, refs: list[Row], gaps: set[str],
+                *, windows: list[BusinessWindow] | None = None,
                 ) -> tuple[Row, list[Row], set[str]]:
         facts = dict(consumed=False, contacted=False, bidirectional=False, bridge_registered=False, bridge_called=False)
         events: list[Row] = []
@@ -178,8 +187,19 @@ class RuntimeReview:
             events.append({"kind": "consumed", "round": self.rounds[link["capture_ref"]]["round"],
                            "variant": link["runtime_variant"], "capture_ref": link["capture_ref"],
                            "field_path": link["field_path"], "events": link.get("evidence_event_ids")})
-        admitted = {r.get("location") for r in refs if isinstance(r.get("location"), str)
-                    and r.get("source") in ("runtime", "runtime-pcap", "runtime-modified", "runtime-ebpf")}
+        admitted: dict[str, set[str]] = {}
+        unlabelled_pcap: set[str] = set()
+        for ref in refs:
+            location = ref.get("location")
+            if isinstance(location, str) and ref.get("source") in (
+                "runtime", "runtime-pcap", "runtime-modified", "runtime-ebpf",
+            ):
+                label = mapping(ref.get("provenance")).get("capture_source", "")
+                labels = admitted.setdefault(location, set())
+                if isinstance(label, str):
+                    labels.add(label)
+                    if not label and ref.get("source") in ("runtime-pcap", "runtime-modified"):
+                        unlabelled_pcap.add(location)
         observations = self.network.get(value, [])
         enrichment = mapping(endpoint.get("enrichment"))
         rejected = enrichment.get("runtime_observation_conflicts")
@@ -207,11 +227,23 @@ class RuntimeReview:
             evidence = rows(rt.get("review_flows"))
             if len(evidence) > 128 or rt.get("review_flows_omitted"):
                 gaps.add("flow_limit")
+            sources = set()
+            if windows is not None:
+                for pointer in pointers:
+                    if isinstance(pointer, str) and pointer.startswith(cap + "::"):
+                        sources.update(admitted.get(pointer, ()))
+                pcap = cap + "::pcap"
+                quality = mapping(rec.get("quality_after_merge"))
+                if (pcap in pointers and pcap in unlabelled_pcap and sources == {""}
+                        and quality.get("floor_parse_status") == "ok"
+                        and quality.get("ecapture_parse_status", "absent") == "absent"
+                        and all(f.get("source") == "floor" for f in evidence)):
+                    sources.add("floor")
             for flow in evidence[:128]:
+                start, end = _timestamp(flow.get("first_ts")), _timestamp(flow.get("last_ts"))
                 if not (type(flow.get("uid")) is int and flow["uid"] == rec.get("target_uid")
                         and flow.get("attributed") is True and _flow_matches(flow, endpoint, {})
-                        and _timestamp(flow.get("first_ts")) and _timestamp(flow.get("last_ts"))
-                        and (_timestamp(flow["first_ts"]) or 0) <= (_timestamp(flow["last_ts"]) or 0)):
+                        and start and end and start <= end):
                     conflicts.add("flow_mismatch")
                     continue
                 if links and not any(link["capture_ref"] == cap and _flow_matches(flow, endpoint, link) for link in links):
@@ -221,6 +253,10 @@ class RuntimeReview:
                 both = (flow.get("same_connection") is True and flow.get("out_payload") is True
                         and flow.get("in_payload") is True and rec["round"] in self.quality["default_rounds"])
                 facts["bidirectional"] |= both
+                if both and windows is not None:
+                    source = flow.get("source", "")
+                    if isinstance(source, str) and source in sources:
+                        windows.append(BusinessWindow(rec["round"], rec["runtime_variant"], source, start, end))
                 events.append({"kind": "bidirectional" if both else "contact", "round": rec["round"],
                                "variant": rec["runtime_variant"], "capture_ref": cap, "flow": flow})
         if mapping(endpoint.get("enrichment")).get("config_runtime_bindings") and not facts["consumed"]:
