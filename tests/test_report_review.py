@@ -135,6 +135,189 @@ def test_compare_cli_is_explicit_replayable_and_preserves_baseline(tmp_path: Pat
     assert json.loads(a.read_bytes()) == before and json.loads(b.read_bytes()) == after
 
 
+def test_changed_skip_keeps_its_own_comparison_without_a_dangling_origin(tmp_path: Path) -> None:
+    from html import unescape
+
+    from tests.test_lead_changes import lead, report
+
+    a = dict(lead("changed", "建议调证", "旧服务商"), evidence_to_obtain=["开户记录"])
+    b = lead("ordinary", "无需调证", "未变服务商")
+    c = lead("visible", "待核")
+    new = {**a, "advice": "无需调证", "where_to_request": "新服务商<测试>"}
+    data = report([new, b, c])
+    before, after = tmp_path / "old.json", tmp_path / "current.json"
+    before.write_text(json.dumps(report([a, b, c])), encoding="utf-8")
+    after.write_text(json.dumps(data), encoding="utf-8")
+    original = before.read_bytes(), after.read_bytes()
+    for fmt in ("json", "html"):
+        out = tmp_path / f"comparison.{fmt}"
+        result = CliRunner().invoke(cli.app, [
+            "report-review", str(after), "--compare", str(before), "--format", fmt, "--out", str(out),
+        ])
+        assert result.exit_code == 0, result.output
+    view = json.loads((tmp_path / "comparison.json").read_bytes())
+    counts = view["comparison"]["counts"]
+    assert counts["demoted"] == counts["recipient_changed"] == counts["changed"] == 1
+    changed, = [r for r in view["items"] if "demoted" in r["change"]]
+    assert not changed["claims"]["draft_eligible"] and "recipient_changed" in changed["change"]
+    page = (tmp_path / "comparison.html").read_text(encoding="utf-8")
+    assert page.count('class="review-row"') == 2
+    card = page.split(f'data-review-id="{changed["id"]}"', 1)[1].split("</details>", 1)[0]
+    assert all(word in unescape(card) for word in (
+        "旧服务商", "新服务商<测试>", "建议调证 → 无需调证", a["value"], "未达到起草条件", "classes.dex",
+    ))
+    assert "新服务商<测试>" not in page and "新服务商&lt;测试&gt;" in card
+    assert 'href="#lead-1"' not in card and 'id="lead-1"' not in page
+    assert 'href="#lead-3"' in page and 'id="lead-3"' in page
+    ordinary, = [r for r in view["items"] if r["value"] == c["value"]]
+    assert f'id="review-{ordinary["id"]}-1"' in page
+    assert f'id="review-{changed["id"]}-change-1"' in page
+    assert "未变服务商" not in page and "另有 1 条无需调证" in page
+    single = render_to_string(report_from_dict(data))
+    assert "新服务商" not in single and new["value"] not in single and not build_letters(data)
+    assert original == (before.read_bytes(), after.read_bytes())
+
+
+@pytest.mark.parametrize("positive_first", [False, True])
+def test_review_budget_prioritizes_real_drafts_and_keeps_original_position(positive_first: bool) -> None:
+    from fxapk.core.lead_review import MAX_LEADS
+    from fxapk.report.review import build_review
+    from tests.test_lead_changes import lead, report
+
+    assert MAX_LEADS == 4096
+    rows = [lead(f"low{i}", "待核") for i in range(MAX_LEADS)]
+    rows[0].update(advice="建议调证", evidence_to_obtain=["未准入"])
+    rows[0]["source_refs"][0]["scope"] = "batch_reference"
+    pos = 1 if positive_first else 4097
+    rows.insert(pos - 1, dict(lead("only", "建议调证", "唯一服务商"), evidence_to_obtain=["注册记录"]))
+    data = report(rows)
+    view = build_review(data)
+    assert len(view["items"]) == 4096 and view["omitted"] == 1
+    eligible, = [r for r in view["items"] if r["claims"]["draft_eligible"]]
+    assert eligible["recipient"] == "唯一服务商" and eligible["position"] == pos
+    assert view["coverage"]["draft_eligible"] == 1 and view["coverage"]["total"] == 4097
+    assert view["coverage"]["batches"] == 2 and view["coverage"]["batch"] == 1
+    draft, = build_letters(data)
+    assert draft["recipient"] == "唯一服务商"
+    assert [r["value"] for r in build_digest(data)["leads"] if r["advice"] == "建议调证"] == [eligible["value"]]
+
+
+def test_review_batches_cover_current_and_removed_without_rebinding(tmp_path: Path, monkeypatch) -> None:
+    from fxapk.core import lead_review
+    from tests.test_lead_changes import lead, report
+
+    monkeypatch.setattr(lead_review, "MAX_LEADS", 2)
+    keep = [lead(f"steady{i}", "待核") for i in range(3)]
+    lost = [lead(f"old{i}", "无需调证") for i in range(5)]
+    older = [dict(lead(f"changed{i}", "建议调证"), evidence_to_obtain=["日志"]) for i in range(3)]
+    current = [{**r, "where_to_request": f"新受文方{i}"} for i, r in enumerate(older)]
+    before = tmp_path / "old.json"
+    after = tmp_path / "current.json"
+    before.write_text(json.dumps(report(keep + older + lost)), encoding="utf-8")
+    after.write_text(json.dumps(report(keep + current)), encoding="utf-8")
+    args = ["report-review", str(after), "--compare", str(before)]
+    seen = []
+    for batch in (1, 2, 3):
+        out = tmp_path / f"{batch}.json"
+        result = CliRunner().invoke(cli.app, [*args, "--batch", str(batch), "--format", "json", "--out", str(out)])
+        assert result.exit_code == 0, result.output
+        view = json.loads(out.read_bytes())
+        coverage = view["coverage"]
+        assert coverage["batch"] == batch and coverage["batches"] == 3 and coverage["total"] == 6
+        assert coverage["draft_eligible"] == 3 and view["omitted"] == 4
+        present = [r for r in view["items"] if not r.get("historical")]
+        history = [r for r in view["items"] if r.get("historical")]
+        assert len(present) == 2 and len(history) == (2 if batch < 3 else 1)
+        assert view["comparison"]["counts"]["recipient_changed"] == 3
+        assert view["comparison"]["removed_omitted"] == 5 - len(history)
+        for item in present:
+            assert item["value"] == (keep + current)[item["position"] - 1]["value"]
+        if batch == 1:
+            assert all("recipient_changed" in r["change"] for r in present)
+        assert all(r["change"] == ["removed"] for r in history)
+        assert all(r["value"] == (keep + older + lost)[r["previous_position"] - 1]["value"] for r in history)
+        seen.extend(r["value"] for r in view["items"])
+        html = tmp_path / f"{batch}.html"
+        result = CliRunner().invoke(cli.app, [*args, "--batch", str(batch), "--out", str(html)])
+        assert result.exit_code == 0, result.output
+        page = html.read_text(encoding="utf-8")
+        assert f"第 {batch} / 3 批" in page and "--batch" in page and "3 条可起草" in page
+        assert f"本批未展开当前 4 条、仅旧版 {5 - len(history)} 条" in page
+        assert page.count('class="review-row"') == len(view["items"])
+        assert all(r["value"] in page for r in history)
+        assert all(f'href="#lead-{r["position"]}"' in page for r in present)
+    assert sorted(seen) == sorted(r["value"] for r in keep + current + lost)
+    for invalid in ("0", "4"):
+        out = tmp_path / f"invalid-{invalid}.json"
+        result = CliRunner().invoke(cli.app, [*args, "--batch", invalid, "--format", "json", "--out", str(out)])
+        assert result.exit_code != 0 and not out.exists()
+
+
+def test_added_queue_does_not_displace_the_only_eligible_lead_or_a_changed_skip(monkeypatch) -> None:
+    from fxapk.core import lead_review
+    from fxapk.report.review import build_review
+    from tests.test_lead_changes import lead, report
+
+    monkeypatch.setattr(lead_review, "MAX_LEADS", 2)
+    saved = dict(lead("keep", "建议调证"), evidence_to_obtain=["开户资料"])
+    demoted = dict(lead("drop", "建议调证", "甲"), evidence_to_obtain=["日志"])
+    old = report([saved, demoted])
+    queued = [lead("new1", "待核"), lead("new2", "待核")]
+    queued.extend([saved, {**demoted, "advice": "无需调证", "where_to_request": "乙"}])
+    data = report(queued)
+    first, second = [build_review(data, old, batch=n) for n in (1, 2)]
+    assert first["coverage"]["draft_eligible"] == first["coverage"]["draft_eligible_in_batch"] == 1
+    assert first["comparison"]["in_batch"]["demoted"] == first["comparison"]["in_batch"]["recipient_changed"] == 1
+    assert {item["position"] for item in first["items"]} == {3, 4}
+    assert {item["position"] for item in second["items"]} == {1, 2}
+    assert second["coverage"]["draft_eligible"] == 1 and second["coverage"]["draft_eligible_in_batch"] == 0
+    assert all(item["change"] == ["added"] for item in second["items"])
+
+
+def test_withdrawn_change_points_to_offline_diff_without_reviving_the_lead(tmp_path: Path) -> None:
+    from fxapk.report.ioc import leads_to_ioc_rows
+    from fxapk.report.review import build_review
+    from tests.test_upload_projection import _saved_upload_report
+
+    before = _saved_upload_report("valid", None)
+    after = deepcopy(before)
+    after["meta"].pop("upload_config")
+    review = build_review(after, before)
+    compare = review["comparison"]
+    assert compare["counts"]["changed"] == compare["counts"]["eligibility_lost"] == 1
+    assert compare["withdrawn"] == {"total": 1, "locations": ["leads.changed[0]"]}
+    assert not review["items"] and review["coverage"]["draft_eligible"] == 0
+    assert len(build_letters(before)) == 1 and not build_letters(after)
+    assert not leads_to_ioc_rows(after, only_investigate=True)
+    page = render_to_string(report_from_dict(after), review=review)
+    assert "leads.changed[0]" in page and "fxapk diff 旧版.json 当前.json --offline" in page
+    assert 'class="review-row"' not in page and "已撤回" in page
+    a, b = tmp_path / "旧版.json", tmp_path / "当前.json"
+    for path, data in ((a, before), (b, after)):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    result = CliRunner().invoke(cli.app, ["diff", str(a), str(b), "--offline"])
+    assert result.exit_code == 0, result.output
+    event, = json.loads(result.stdout)["leads"]["changed"]
+    assert event["new_effective"]["state"] == "withdrawn" and event["signals"] == ["eligibility_lost"]
+    assert event["value"] == before["leads"][0]["value"]
+
+
+def test_ambiguous_bookmarks_keep_both_cards_for_source_review() -> None:
+    from fxapk.report.review import build_review
+    from tests.test_lead_changes import lead, report
+
+    a = lead("same", "待核", "甲")
+    data = report([a, {**a, "where_to_request": "乙"}, lead("other", "待核", "丙")])
+    view = build_review(data)
+    page = render_to_string(report_from_dict(data), review=view)
+    cards = page.split('<details class="review-row" open ')[1:]
+    assert len(cards) == 3 and page.count(" data-ambiguous") == 2
+    for card in cards:
+        header, body = card.split("><summary>", 1)
+        assert (" data-ambiguous" in header) == ("<bdi>丙</bdi>" not in body.split("</summary>", 1)[0])
+    assert "书签无法唯一定位" in page
+
+
 def test_duplicate_source_and_overflow_visible(tmp_path: Path) -> None:
     data = captured(tmp_path)
     before = review_leads(data, package_id="p")["items"][0]

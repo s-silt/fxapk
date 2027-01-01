@@ -76,14 +76,30 @@ def _token(row: Row) -> str:
     return json.dumps(_ordered(row), sort_keys=True, ensure_ascii=False)
 
 
-def _review(report: Row, package_id: str, compare: bool) -> Row:
-    if not compare:
-        return review_leads(report, package_id=package_id, all_leads=True)
+def _review(report: Row, package_id: str, batch: int, priorities: dict[int, int]) -> Row:
     tagged = [{**r, "_review_order": i} for i, r in enumerate(rows(report.get("leads")))]
-    return review_leads({**report, "leads": tagged}, package_id=package_id, all_leads=True)
+    return review_leads({**report, "leads": tagged}, package_id=package_id, all_leads=True,
+                        batch=batch, priorities=priorities)
 
 
-def _compare(current: Row, previous: Row, view: Row) -> Row:
+def _withdrawn(delta: Row, coverage: Row) -> Row:
+    limit = coverage["limit"]
+    offset = (coverage["batch"] - 1) * limit
+    total = 0
+    locations = []
+    for key in ("changed", "added", "removed"):
+        records = delta[key] if key == "changed" else delta[key + "_effective"]
+        for i, record in enumerate(records):
+            effective = record["new_effective"] if key == "changed" else record
+            if effective["state"] != "withdrawn":
+                continue
+            if offset <= total < offset + limit:
+                locations.append(f"leads.{key}[{i}]")
+            total += 1
+    return {"total": total, "locations": locations}
+
+
+def _compare(current: Row, previous: Row, package_id: str, batch: int) -> Row:
     from fxapk.core.diff import diff_leads
 
     current_meta, old_meta = mapping(current.get("meta")), mapping(previous.get("meta"))
@@ -97,9 +113,12 @@ def _compare(current: Row, previous: Row, view: Row) -> Row:
     added = {_token(r) for r in delta["added"]}
     removed = {_token(r) for r in delta["removed"]}
     incomparable = {_token(r) for c in delta["incomparable"] for r in rows(c.get("new"))}
-    raw = rows(current.get("leads"))
+    tokens = [_token(r) for r in rows(current.get("leads"))]
+    priorities = {i: 0 if token in changed else 1 if token in added or token in incomparable else 2
+                  for i, token in enumerate(tokens)}
+    view = _review(current, package_id, batch, priorities)
     for item in view["items"]:
-        token = _token(raw[item.pop("_review_order")])
+        token = tokens[item.pop("_review_order")]
         if token in incomparable or details["status"] == "not_compared":
             item["change"] = ["incomparable"]
         elif token in changed:
@@ -118,26 +137,36 @@ def _compare(current: Row, previous: Row, view: Row) -> Row:
         if not same:
             item["conflicts"].append("sample_not_aligned")
     if removed:
-        prior = _review(previous, "", True)
-        old_rows = rows(previous["leads"])
-        historical = []
+        old_positions = {i: 0 for i, r in enumerate(rows(previous["leads"])) if _token(r) in removed}
+        prior = _review(previous, "", batch, old_positions)
         for item in prior["items"]:
-            if _token(old_rows[item.pop("_review_order")]) in removed:
-                historical.append({**item, "change": ["removed"], "historical": True})
-        view["items"].extend(historical)
-        details["removed_omitted"] = len(delta["removed"]) - len(historical)
-    return details
+            item.pop("_review_order")
+            item["previous_position"] = item.pop("position")
+            view["items"].append({**item, "change": ["removed"], "historical": True})
+        details["removed_omitted"] = len(delta["removed"]) - len(prior["items"])
+        view["coverage"]["batches"] = max(view["coverage"]["batches"], prior["coverage"]["batches"])
+    details["in_batch"] = {
+        key: sum(key in r["change"] for r in view["items"])
+        for key in details["counts"] if key != "incomparable"
+    }
+    coverage = view["coverage"]
+    withdrawn = _withdrawn(delta, coverage)
+    if withdrawn["total"]:
+        details["withdrawn"] = withdrawn
+        coverage["batches"] = max(coverage["batches"], 1 + (withdrawn["total"] - 1) // coverage["limit"])
+    view["comparison"] = details
+    return view
 
 
-def build_review(report: Row, previous: Row | None = None, *, package_id: str = "") -> Row:
-    result = _review(report, package_id, previous is not None)
-    for number, row in enumerate(result["items"], 1):
-        row["position"] = number
+def build_review(report: Row, previous: Row | None = None, *, package_id: str = "", batch: int = 1) -> Row:
     if previous is not None:
-        result["comparison"] = _compare(report, previous, result)
+        result = _compare(report, previous, package_id, batch)
     else:
+        result = review_leads(report, package_id=package_id, all_leads=True, batch=batch)
         for row in result["items"]:
             row["change"] = ["single"]
+    if batch > result["coverage"]["batches"]:
+        raise ValueError("invalid_review_batch")
     result["items"].sort(key=lambda r: (
         bool(r.get("historical")), r["change"] == ["unchanged"], not r["claims"]["draft_eligible"],
         not r["claims"]["advice"], not r["conflicts"],

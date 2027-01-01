@@ -1,19 +1,22 @@
 <section id="evidence-review" aria-labelledby="review-heading">
   {% set entries = review['items'] %}
   {% set current = entries|rejectattr("historical")|list %}
+  {% set coverage = review.coverage %}
   <div class="review-title">
     <h2 id="review-heading">线索复核</h2>
     <a href="#overview">跳至原报告 ↓</a>
   </div>
   <div class="review-stats">
-    <strong>{{ current|selectattr("claims.draft_eligible")|list|length }} 条可起草</strong>
-    <span>{{ current|selectattr("conflicts")|list|length }} 条有冲突</span>
+    <strong>当前共 {{ coverage.total }} 条，其中 {{ coverage.draft_eligible }} 条可起草</strong>
+    <span>本批展示当前 {{ current|length }} 条 · 可起草 {{ current|selectattr("claims.draft_eligible")|list|length }} 条 · 有冲突 {{ current|selectattr("conflicts")|list|length }} 条</span>
     {% if review.collapsed %}<span>另有 {{ review.collapsed }} 条无需调证，完整条目见 JSON</span>{% endif %}
     {% if review.comparison %}
       {% set counts = review.comparison.counts %}
-      <span>升档 {{ counts.promoted }} · 降档 {{ counts.demoted }} · 受文对象变化 {{ counts.recipient_changed }}</span>
+      <span>全部对照 · 升档 {{ counts.promoted }} · 降档 {{ counts.demoted }} · 受文对象变化 {{ counts.recipient_changed }}</span>
       <span>复核事实变化 {{ counts.review_changed }} · 复核依据减弱 {{ counts.review_weakened }}</span>
-      <span>新增 {{ counts.added }} · 仅旧版 {{ counts.removed }} · 无变化 {{ counts.unchanged }} · 不可比 {{ counts.incomparable }}</span>
+      <span>有变化 {{ counts.changed }} · 依据减少 {{ counts.eligibility_lost }} · 新增 {{ counts.added }} · 仅旧版 {{ counts.removed }} · 无变化 {{ counts.unchanged }} · 不可比 {{ counts.incomparable }} 组</span>
+      {% set shown = review.comparison.in_batch %}
+      <span>本批对照 · 有变化 {{ shown.changed }} · 新增 {{ shown.added }} · 仅旧版 {{ shown.removed }}</span>
     {% else %}<span>单份报告 · 未指定对照</span>{% endif %}
   </div>
   {% if review.comparison and not review.comparison.same_sample %}
@@ -23,7 +26,19 @@
     <p class="rev-warn">缺少可比较的线索集合，请核对两份原报告。</p>
   {% endif %}
   {% if review.omitted or (review.comparison and review.comparison.removed_omitted) %}
-    <p class="rev-warn">复核列表未展开当前 {{ review.omitted }} 条、旧版 {{ review.comparison.removed_omitted if review.comparison else 0 }} 条。请查原报告。</p>
+    <p>本批未展开当前 {{ review.omitted }} 条、仅旧版 {{ review.comparison.removed_omitted if review.comparison else 0 }} 条。</p>
+  {% endif %}
+  {% if coverage.batches > 1 %}
+    <p class="rev-warn">第 {{ coverage.batch }} / {{ coverage.batches }} 批，筛选和打印限本批复核卡。其余明细请使用相同原件运行
+      <code>fxapk report-review 当前.json{% if review.comparison %} --compare 旧版.json{% endif %} --batch {{ coverage.batch + 1 if coverage.batch < coverage.batches else 1 }} --out 另一批.html</code>，请指定新文件。</p>
+  {% endif %}
+  {% if review.comparison and (counts.incomparable or counts.changed != shown.changed or counts.added != shown.added or counts.removed != shown.removed) %}
+    {% if review.comparison.withdrawn %}
+      <p class="rev-warn">共 {{ review.comparison.withdrawn.total }} 条记录的依据已撤回，本批差异位置
+        <code>{{ review.comparison.withdrawn.locations|join('、') or '无' }}</code>。仅供回查，不作为当前调证依据。</p>
+    {% endif %}
+    <p>回查全部变化、撤回依据和不可比组，请在本机运行
+      <code>fxapk diff 旧版.json 当前.json --offline</code>，查看 <code>leads</code>。输出含未脱敏原值。</p>
   {% endif %}
   {% if review.quality %}
     <p>动态质量　默认 <b>{{ review.quality.default }}</b> · 仅原始运行 <b>{{ review.quality.strict }}</b>
@@ -59,16 +74,16 @@
     <button id="review-prev" type="button">上一页</button><button id="review-next" type="button">下一页</button>
   </div>
   {% for r in entries -%}
-    <details class="review-row" open id="review-{{ r['id'] }}-{{ loop.index }}" data-review-id="{{ r['id'] }}" data-change="{{ r['change']|join(' ') }}" data-advice="{{ r['advice'] or '' }}"
-      data-gap="{{ r['gaps']|join(' ') }}{% if r['conflicts'] %} conflict{% endif %}"
+    <details class="review-row" open id="review-{{ r['id'] }}-{{ r['anchor'] }}" data-review-id="{{ r['id'] }}" data-change="{{ r['change']|join(' ') }}" data-advice="{{ r['advice'] or '' }}"
+      data-gap="{{ r['gaps']|join(' ') }}{% if r['conflicts'] %} conflict{% endif %}"{% if r.get('ambiguous_identity') %} data-ambiguous{% endif %}
       data-bidirectional="{{ 'yes' if r['claims']['bidirectional'] else 'incomplete' if r['claims'].get('bidirectional_incomplete') else 'no' }}"><summary><span class="rev-line"><span class="rev-object"><small>
           {{- r['category'] }} · {{ r['id'][:12] }}
           {% if r.get('object_id') %} · 对象 {{ r['object_id'][:12] }}{% endif %}</small>
           {% if r['linked'] %}<a class="review-origin" href="#lead-{{ r['position'] }}">查看原值 #{{ r['position'] }}</a>
-          {% elif r['historical'] %}<bdi>{{ r['value'] }}</bdi>{% else %}请回查原始 JSON{% endif %}</span>
+          {% elif r['historical'] or r['comparison_only'] %}<bdi>{{ r['value'] }}</bdi>{% else %}请回查原始 JSON{% endif %}</span>
         <span><small>{{ r['role'] or "候选受文对象" }}{% if r['subject'] %} · {{ r['subject'] }}{% endif %}</small>
           <bdi>{{ r['recipient'] or "待核实" }}</bdi></span>
-        <span><small>{% if r['historical'] %}仅供核对旧版{% elif r['claims']['draft_eligible'] %}可起草 · 待审核{% else %}未达到起草条件{% endif %}</small>
+        <span><small>{% if r['historical'] %}仅供核对旧版 #{{ r['previous_position'] }}{% elif r['claims']['draft_eligible'] %}可起草 · 待审核{% else %}未达到起草条件{% endif %}</small>
           <b>{{ r['advice'] or "建议缺失" }}</b>
           {%- for code in r['change'] if code != 'single' and (code != 'changed' or r['change']|length == 1) %}
             <span class="rev-change">{{ change_labels.get(code,code) }}</span>
@@ -80,7 +95,7 @@
           {% if r['gaps'] %}　待核 · {{ gap_labels.get(r['gaps'][0],r['gaps'][0]) }}{% if r['gaps']|length > 1 %} 等 {{ r['gaps']|length }} 项{% endif %}{% endif -%}
         </span></summary><div class="rev-body">
         {%- if r['previous'] %}
-        <p><b>旧版</b>　{{ r['previous'].advice or '建议未记录' }} · {{ r['previous'].recipient or '对象未记录' }}　
+        <p><b>旧版</b>　{{ r['previous'].advice or '建议未记录' }} · <bdi class="rev-previous">{{ r['previous'].recipient or '对象未记录' }}</bdi>
           变化字段 {{ r['previous'].fields|join('、') }}</p>
         <p>原始建议　{{ r['previous'].raw_advice or '未记录' }} → {{ r['previous'].current_raw_advice or '未记录' }}
           · 有效建议　{{ r['previous'].advice or '未记录' }} → {{ r['previous'].current_advice or '未记录' }}</p>

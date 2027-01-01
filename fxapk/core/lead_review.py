@@ -8,7 +8,7 @@ from fxapk.core.admission import evaluate_evidence
 from fxapk.core.evidence_scope import _network_key, lead_evidence_context, project_serialized_lead
 from fxapk.core.integrity import evidence_id, sha256_canonical_json as digest
 from fxapk.core.method_links import mapping, method_context, receipt_status, rows
-from fxapk.core.models import ADVICE_INVESTIGATE
+from fxapk.core.models import ADVICE_INVESTIGATE, ADVICE_SKIP
 from fxapk.core.observations import instance_anchors, instance_ref
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 
@@ -88,6 +88,10 @@ def _references(raw: Row, effective: list[Row], related: list[Row], package: str
             yield ref, True, "endpoints", owners.get(token, "")
 
 
+def _project(report: Row, raw: Row, related: list[Row]) -> Row:
+    return project_serialized_lead({"meta": mapping(report.get("meta")), "endpoints": related}, raw)
+
+
 def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str, context: Any,
           match_evidence_id: str | None) -> Row | None:
     from fxapk.report.letters import _is_actionable
@@ -96,8 +100,7 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
     value = str(raw.get("value") or "")
     category = str(raw.get("category") or "")
     sample = meta.get("sample_sha256")
-    relevant = {"meta": meta, "endpoints": related}
-    projected = project_serialized_lead(relevant, raw)
+    projected = _project(report, raw, related)
     effective = rows(projected.get("source_refs"))
     sources: list[Row] = []
     source_count = 0
@@ -214,12 +217,21 @@ class ReviewIndex:
             return None
         return instance_ref(self.context.sample, raw["category"], raw["value"], anchors)
 
+    def _related(self, raw: Row) -> list[Row]:
+        normalized = _network_key(raw["category"], raw["value"])
+        return self.related.get(normalized, []) if normalized else []
+
+    def priority(self, raw: Row) -> tuple[bool, bool, bool]:
+        from fxapk.report.letters import _is_actionable
+
+        projected = _project(self.view, raw, self._related(raw))
+        advice = projected.get("advice")
+        return _is_actionable(projected), advice == ADVICE_INVESTIGATE, advice == ADVICE_SKIP
+
     def item(self, raw: Row, package_id: str = "", match_evidence_id: str | None = None) -> Row | None:
         matches = self._matches(raw)
         endpoint = matches[0] if len(matches) == 1 else {}
-        normalized = _network_key(raw["category"], raw["value"])
-        related = self.related.get(normalized, []) if normalized else []
-        item = _item(self.view, raw, endpoint, related, package_id, self.context, match_evidence_id)
+        item = _item(self.view, raw, endpoint, self._related(raw), package_id, self.context, match_evidence_id)
         if item is not None and id(raw) in self.anchors:
             item["object_id"] = item["id"]
             if ref := self.instance(raw):
@@ -233,29 +245,58 @@ class ReviewIndex:
 
 
 def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False,
-                 match_evidence_id: str | None = None) -> Row:
+                 match_evidence_id: str | None = None, batch: int = 1,
+                 priorities: dict[int, int] | None = None) -> Row:
+    if batch < 1:
+        raise ValueError("invalid_review_batch")
     meta = mapping(report.get("meta"))
     view = filter_serialized_upload_report(report, project_upload(meta))
     index = ReviewIndex(view)
     result: list[Row] = []
-    selected = 0
-    for raw in rows(view.get("leads")):
+    candidates: list[tuple[int, Row]] = []
+    for position, raw in enumerate(rows(view.get("leads")), 1):
         category, value = raw.get("category"), raw.get("value")
         if not isinstance(category, str) or not isinstance(value, str):
             continue
         if not all_leads and not index.selected(raw):
             continue
-        selected += 1
-        if selected > MAX_LEADS:
+        if priorities is not None and raw["_review_order"] not in priorities:
             continue
+        candidates.append((position, raw))
+    total = len(candidates)
+    eligible = None
+    if all_leads and total > MAX_LEADS:
+        ranks = {pos: index.priority(raw) for pos, raw in candidates}
+        eligible = sum(rank[0] for rank in ranks.values())
+
+        def order(pair: tuple[int, Row]) -> tuple[bool, int, bool, bool, str, str, int]:
+            pos, raw = pair
+            group = priorities[raw["_review_order"]] if priorities is not None else 0
+            draft, investigate, skipped = ranks[pos]
+            return not draft, group, not investigate, skipped, raw["category"], raw["value"], pos
+
+        candidates.sort(key=order)
+    start = (batch - 1) * MAX_LEADS
+    selected = candidates[start:start + MAX_LEADS]
+    for position, raw in selected:
         item = index.item(raw, package_id, match_evidence_id)
         if item is None:
             continue
-        if all_leads and type(raw.get("_review_order")) is int:
+        if all_leads:
+            item["position"] = position
+        if priorities is not None:
             item["_review_order"] = raw["_review_order"]
         result.append(item)
-    return {"schema": "lead-review/1", "items": result, "omitted": max(0, selected - MAX_LEADS),
-            "quality": index.context.quality, "counts": dict(Counter(r["claims"]["reference"] for r in result))}
+    review: Row = {"schema": "lead-review/1", "items": result, "omitted": total - len(selected),
+                   "quality": index.context.quality, "counts": dict(Counter(r["claims"]["reference"] for r in result))}
+    if all_leads:
+        in_batch = sum(r["claims"]["draft_eligible"] for r in result)
+        review["coverage"] = {
+            "batch": batch, "batches": max(1, (total + MAX_LEADS - 1) // MAX_LEADS), "limit": MAX_LEADS,
+            "total": total, "in_batch": len(result),
+            "draft_eligible": in_batch if eligible is None else eligible, "draft_eligible_in_batch": in_batch,
+        }
+    return review
 
 
 def compact(item: Row) -> Row:

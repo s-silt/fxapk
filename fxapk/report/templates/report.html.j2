@@ -879,7 +879,7 @@
     <div class="sub">fxapk · 调证线索清单 · 共 {{ lead_total }} 条线索 / {{ endpoint_total }} 个端点 / {{ findings|length }} 项技术发现</div>
   </header>
 
-  {% if review["items"] or review.comparison %}
+  {% if review["items"] or review.comparison or review.coverage.batches > 1 %}
     {% include "lead_review.html.j2" %}
   {% endif %}
   {#- ============ ① 概览 ============ -#}
@@ -1599,7 +1599,8 @@
         if (query) {
           prepare(row);
           if (!objects.get(row).includes(query)) {
-            const label = row.dataset.reviewId + " " + row.querySelector(".rev-line").textContent;
+            const label = row.dataset.reviewId + " " + row.querySelector(".rev-line").textContent
+              + " " + (row.querySelector(".rev-previous")?.textContent || "");
             if (!label.toLowerCase().includes(query)) return false;
           }
         }
@@ -1648,8 +1649,38 @@
       visible = rows;
       show();
     });
-    show();
+    const revealBookmark = () => {
+      const anchor = location.hash.slice(1);
+      let row = document.getElementById(anchor);
+      if (!row || row.hasAttribute("data-ambiguous")) {
+        const key = /^review-([a-f0-9]{64})-(?:change-)?\d+$/.exec(anchor);
+        if (!key) return false;
+        const matches = rows.filter(item => item.dataset.reviewId === key[1]);
+        if (matches.length !== 1 || matches[0].hasAttribute("data-ambiguous")) {
+          fields.forEach(field => field.value = "");
+          get("object").value = key[1];
+          page = 0;
+          show();
+          nav.firstElementChild.textContent = matches.length
+            ? "书签无法唯一定位，请按来源核对。"
+            : "本批没有对应复核卡，请按编号回查其他批次或原件。";
+          controls.scrollIntoView();
+          return true;
+        }
+        row = matches[0];
+      }
+      const index = rows.indexOf(row);
+      if (index < 0) return false;
+      fields.forEach(field => field.value = "");
+      page = Math.floor(index / size);
+      show();
+      row.open = true;
+      row.scrollIntoView();
+      return true;
+    };
+    window.addEventListener("hashchange", revealBookmark);
     controls.hidden = nav.hidden = false;
+    if (!revealBookmark()) show();
   })();
 </script>
 </body>

@@ -261,12 +261,14 @@ def report_review(
     compare: Path | None = typer.Option(None, "--compare", help="显式指定旧版 report.json。"),
     output_format: str = typer.Option("html", "--format", help="html 或 json，均保留原值。"),
     package_id: str = typer.Option("", "--package-id", help="当前证据包编号，用于复算候选编号。"),
+    batch: int = typer.Option(1, "--batch", min=1, help="复核明细批次，从 1 开始。每批当前与仅旧版记录各至多 4096 条。"),
 ) -> None:
     """离线复核已保存的线索、来源、受文对象及变化。"""
-    report_review_impl(report_json, out, compare, output_format, package_id)
+    report_review_impl(report_json, out, compare, output_format, package_id, batch)
 
 
-def report_review_impl(report_json: Path, out: Path, compare: Path | None, output_format: str, package_id: str) -> None:
+def report_review_impl(report_json: Path, out: Path, compare: Path | None, output_format: str,
+                       package_id: str, batch: int = 1) -> None:
     import json
 
     from fxapk.core.atomic import atomic_create_bytes
@@ -280,7 +282,7 @@ def report_review_impl(report_json: Path, out: Path, compare: Path | None, outpu
     report = _read_report_object(report_json)
     previous = _read_report_object(compare) if compare is not None else None
     try:
-        review = build_review(report, previous, package_id=package_id)
+        review = build_review(report, previous, package_id=package_id, batch=batch)
         if output_format == "json":
             body = json.dumps(review, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         else:
@@ -289,6 +291,9 @@ def report_review_impl(report_json: Path, out: Path, compare: Path | None, outpu
             typer.echo("复核输出文件已存在，请另选新路径。", err=True)
             raise typer.Exit(code=1)
     except (OSError, ValueError, TypeError, OverflowError) as exc:
+        if isinstance(exc, ValueError) and str(exc) == "invalid_review_batch":
+            typer.echo("复核批次超出范围，请按第 1 批的总批数指定 --batch。", err=True)
+            raise typer.Exit(code=1) from exc
         typer.echo(f"复核失败（{type(exc).__name__}），请核对报告结构与输出目录。", err=True)
         raise typer.Exit(code=1) from exc
 

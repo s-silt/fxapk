@@ -747,17 +747,26 @@ def _render_template(template: Any, report: Report, review: dict[str, Any] | Non
     positions = {id(lead): i for i, lead in enumerate(report.leads, 1)}
     visible = []
     collapsed = 0
+    linked_order = 0
+    compared = review.get("comparison", {}).get("status") == "compared_report_values"
     for item in review["items"]:
         pos = item.get("position", 0)
         current = report.leads[pos - 1] if 0 < pos <= len(report.leads) else None
         if current and (current.value != item["value"] or
                         (current.raw_category or current.category.value) != item["category"]):
             current = None
-        if ((current and _advice_of(current) == ADVICE_SKIP)
-                or str(item.get("advice") or "").strip() == ADVICE_SKIP):
+        skipped = bool(current and _advice_of(current) == ADVICE_SKIP) or (
+            str(item.get("advice") or "").strip() == ADVICE_SKIP
+        )
+        if skipped and (not compared or item["change"] == ["unchanged"]):
             collapsed += 1
             continue
-        visible.append({**item, "linked": current is not None})
+        if not skipped:
+            linked_order += 1
+        visible.append({
+            **item, "linked": current is not None and not skipped, "comparison_only": skipped,
+            "anchor": f"change-{len(visible) + 1}" if skipped else str(linked_order),
+        })
     review = {**review, "items": visible, "collapsed": collapsed}
     return template.render(
         lead_position=lambda lead: positions[id(lead)],
