@@ -8,7 +8,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -276,6 +276,36 @@ def revoke_superseded_evidence(existing: list, incoming: list) -> int:
     return dropped
 
 
+@dataclass(frozen=True)
+class LeadAnnotations:
+    """报告原行显式给出的角色和预测。未提供的字段保持缺失。"""
+
+    KEYS = ("role", "subject_role", "recipient_role", "predicted_verdict", "predicted_ownership")
+
+    category: str
+    value: str
+    subject: object
+    recipient: object
+    values: dict[str, object]
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, object]) -> LeadAnnotations | None:
+        values = {key: row[key] for key in cls.KEYS if key in row}
+        if not values:
+            return None
+        return cls(str(row.get("category", "")), str(row.get("value", "")),
+                   row.get("subject"), row.get("where_to_request"), values)
+
+    def matches(self, lead: Lead, key: str) -> bool:
+        if (self.category, self.value) != (lead.raw_category or lead.category.value, lead.value):
+            return False
+        if key == "subject_role":
+            return self.subject == lead.subject
+        if key == "recipient_role":
+            return self.recipient == lead.where_to_request
+        return True
+
+
 @dataclass
 class Lead:
     """★ 报告的核心产出单元：一条可落地的调证线索。"""
@@ -359,6 +389,12 @@ class Lead:
     #:   字面在载入时完整重建，落盘会给每条 Lead 添机器可见新键、打破 schema 1.2 键集合冻结。
     raw_category: str | None = None
 
+    def with_report_annotations(self, annotations: LeadAnnotations | None) -> Lead:
+        if annotations is None:
+            return self
+        data = {f.name: getattr(self, f.name) for f in fields(Lead)}
+        return AnnotatedLead(**data, report_annotations=annotations)
+
     @property
     def is_c2(self) -> bool:
         """是否进入网络端点的**高价值复核候选集**（字段名为兼容旧 schema 保留）。
@@ -410,6 +446,13 @@ class Lead:
             and str(getattr(ev, "source", "")) in OBSERVED_CONTACT_SOURCES
             for ev in admitted_refs(self.source_refs, "lead_priority")
         )
+
+
+@dataclass
+class AnnotatedLead(Lead):
+    """只有从报告读到显式标注的线索才携带原行信息。"""
+
+    report_annotations: LeadAnnotations = field(kw_only=True, repr=False)
 
 
 #: 抑制来源 id。**写进 report.json，是对外契约的一部分——发布后不要改名**。

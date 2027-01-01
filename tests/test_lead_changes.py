@@ -368,6 +368,26 @@ def test_review_pairs_same_key_by_observation_and_separates_roles(tmp_path: Path
     assert "原始建议" in page and "有效建议" in page
 
 
+def test_role_only_change_survives_typed_round_trip_and_html() -> None:
+    from fxapk.core.diff import diff_leads
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.html import render_to_string
+    from fxapk.report.json import to_dict
+    from fxapk.report.review import build_review
+
+    row = dict(lead("same", ADVICE_INVESTIGATE), role="service", recipient_role="<registrar>")
+    old, new = report([row]), report([{**row, "recipient_role": "hosting"}])
+    left, right = [to_dict(report_from_dict(r)) for r in (old, new)]
+    delta = diff_leads(left, right)
+    assert delta["counts"]["recipient_changed"] == delta["counts"]["changed"] == 1
+    assert delta["changed"][0]["fields"] == diff_leads(old, new)["changed"][0]["fields"]
+    review = build_review(right, left)
+    assert review["items"][0]["role"] == "hosting"
+    assert right["leads"][0]["role"] == "service" and "subject_role" not in right["leads"][0]
+    page = render_to_string(report_from_dict(right), review=review)
+    assert "&lt;registrar&gt; → hosting" in page and "<registrar>" not in page
+
+
 def test_unfinished_review_is_distinct_from_missing_or_supported(tmp_path: Path) -> None:
     from fxapk.report.review import build_review
     from tests.test_runtime_links import captured

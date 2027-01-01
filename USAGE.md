@@ -253,6 +253,10 @@ fxapk recognize evaluate --task clue-v2 --manifest split.json --labels labels.js
 
 导出按 digest 的有效证据投影和优先级顺序进行，取完整列表，保留原件中从 0 起算的位置、引用摘要和版本。只对准入来源读取显式 `predicted_verdict` 和 `predicted_ownership`。前者缺失时以准入线索作为有效性正预测，后者缺失时保持 unknown。建议、归属、主体与受文方分别计分。未自动将无需调证解释为无效。未准入时有效性与归属都弃判。重复身份需人工消歧。
 
+报告读入再写回时，按原线索保留已提供的 `role`、`subject_role`、`recipient_role`、`predicted_verdict` 和 `predicted_ownership`。没有这些标注的旧报告保持原有字段集合。类别或线索值改变时，原标注记为 `unknown`。只更换主体或受文方时，仅对应的角色记为 `unknown`。预测本身不授予出函资格，也不能证明服务商运营了应用。
+
+外部评测导出的报告摘要、证据引用、排名和绑定信息不作为线索标注写回。报告内容改变后，须用当前原件重新运行 `clue-export`。旧版完整导出与新原件不匹配时拒绝重放，未核实的手工预测不计作已有证据。
+
 同一对象的多条记录有各自独有的来源时，`clue-export` 逐条导出，保留 `bindings[].object_ref` 和来源摘要 `anchors`。缺少可区分来源时仍报 `ambiguous_clue_ref`。如果独立标签只标了对象，`clue-pair` 会在相应侧列出 `unbound_object_labels`，工程验收进入复核。计数按样本和运行模式分别统计，同一对象在两侧只计一次。
 
 原人工 `{"candidates":[...]}` 可直接用于 v2 观察。只有对原报告逐项回查、独立证据已核验、切分与标签摘要相符且符合外部评测条件的结果可通过门禁。引用验证只证明能定位报告中准入的来源，不能证明线索真实。详见 [标签、封存与配对说明](DEVELOPMENT.md#线索评测协议)。

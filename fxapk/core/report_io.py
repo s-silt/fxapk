@@ -21,6 +21,7 @@ from fxapk.core.models import (
     EvidenceScope,
     Finding,
     Lead,
+    LeadAnnotations,
     LeadCategory,
     Report,
     Severity,
@@ -222,7 +223,7 @@ def report_from_dict(payload: Mapping[str, object]) -> Report:
                 downgrades=_str_mapping(item.get("downgrades")),
                 legacy_effective_advice=legacy_advice,
                 raw_category=raw_category,
-            )
+            ).with_report_annotations(LeadAnnotations.from_row(item))
         )
 
     endpoints: list[Endpoint] = []

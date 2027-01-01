@@ -14,7 +14,7 @@ from typing import Any
 
 from fxapk.core.atomic import atomic_write_text
 from fxapk.core.integrity import evidence_id
-from fxapk.core.models import Evidence, Lead, Report
+from fxapk.core.models import AnnotatedLead, Evidence, Lead, Report
 from fxapk.core.observations import occurrence_id
 from fxapk.core.source_status import canonicalize_source_status_tree
 
@@ -50,6 +50,12 @@ def _to_jsonable(obj: Any) -> Any:
             # 落盘反而给每条 Lead 添一个机器可见新键、打破 schema 1.2 的键集合冻结契约
             # （test_report_schema_contract）。要让它入盘须 bump schema 1.3。
             d.pop("raw_category", None)
+            if isinstance(obj, AnnotatedLead):
+                saved = d.pop("report_annotations")
+                annotations = obj.report_annotations
+                for key in annotations.KEYS:
+                    if key in saved["values"]:
+                        d[key] = saved["values"][key] if annotations.matches(obj, key) else "unknown"
         # Evidence 注入确定性 evidence_id（仅 source|location，不含 snippet），让每条证据带
         # 可回溯锚点 —— 同条证据跨报告 / 跨文件 id 稳定（取证完整性背书层）。
         if isinstance(obj, Evidence):

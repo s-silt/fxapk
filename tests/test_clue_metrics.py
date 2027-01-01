@@ -134,6 +134,85 @@ def test_export_uses_production_order_and_no_labels(tmp_path: Path) -> None:
     assert (tmp_path/"again").read_bytes() == encoded
 
 
+def test_saved_roles_and_predictions_survive_rewrite_but_bindings_do_not(tmp_path: Path) -> None:
+    from fxapk.core.clue_metrics import actor_ref
+    from fxapk.core.report_io import load_report, write_report
+    from fxapk.report.clue_predictions import export_predictions, replay_predictions
+    from tests.test_lead_changes import lead, report
+
+    row = dict(lead("shared", ADVICE_INVESTIGATE), recipient_role="registrar", subject_role="operator",
+               predicted_verdict="invalid", predicted_ownership=C, evidence_ref="stale", gold="external")
+    other = dict(lead("shared", ADVICE_INVESTIGATE, "provider B", slot=2), recipient_role="hosting",
+                 predicted_verdict=U, predicted_ownership=B)
+    old = _json(tmp_path / "old.json", report([row, other]))
+    before = export_predictions(old)
+    restored = load_report(old)
+    restored.leads.reverse()
+    new = tmp_path / "new.json"
+    write_report(restored, new)
+    out = tmp_path / "predictions.json"
+    _run("clue-export", "--report", new, "--out", out)
+    after = json.loads(out.read_bytes())
+    saved = json.loads(new.read_bytes())["leads"]
+    assert [r["where_to_request"] for r in saved] == ["provider B", "provider A"]
+    assert all("gold" not in r and "evidence_ref" not in r for r in saved)
+    assert after["report_sha256"] != before["report_sha256"]
+    prior = {r["clue_ref"]: r for r in before["candidates"]}
+    assert len(prior) == len(after["candidates"]) == 2
+    for current in after["candidates"]:
+        original = prior[current["clue_ref"]]
+        assert current["evidence_ref"] and current["evidence_ref"] != original["evidence_ref"]
+        assert current == {**original, "evidence_ref": current["evidence_ref"]}
+    by_actor = {r["recipient_ref"]: r for r in after["candidates"]}
+    first = by_actor[actor_ref("DOMAIN", "registrar", "provider A")]
+    assert first["subject_ref"] == actor_ref("DOMAIN", "operator", "holder")
+    assert (first["predicted_verdict"], first["predicted_ownership"]) == ("invalid", C)
+    second = by_actor[actor_ref("DOMAIN", "hosting", "provider B")]
+    assert (second["predicted_verdict"], second["predicted_ownership"]) == (U, B)
+    with pytest.raises(ValueError, match="report_binding_mismatch"):
+        replay_predictions(before, new)
+    assert not replay_predictions({"candidates": before["candidates"]}, new)[1]
+    assert len(replay_predictions(after, new)[1]) == 2
+
+
+def test_closure_replacement_does_not_relabel_the_new_recipient(tmp_path: Path) -> None:
+    from fxapk.core.clue_metrics import actor_ref
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.clue_predictions import export_predictions
+    from fxapk.report.json import to_dict
+    from tests.test_closure import _complete_endpoint, _report
+
+    data = to_dict(_report(_complete_endpoint()))
+    data["meta"].update(sample_sha256=SHA_A, tool_version="1", ruleset_digest="abcd")
+    data["leads"][0].update(subject="holder", subject_role="registrar", where_to_request="prior provider",
+                            recipient_role="payment", predicted_verdict="invalid", predicted_ownership=C)
+    current = report_from_dict(data)
+    close_report(current, ClosureConfig(online=False, require_dynamic=False), enrichers=[])
+    saved = to_dict(current)
+    row, = saved["leads"]
+    assert row["where_to_request"] == "Example Hosting Ltd" and "tenant identity" in row["evidence_to_obtain"]
+    assert row["recipient_role"] == U and row["subject_role"] == "registrar"
+    candidate, = export_predictions(_json(tmp_path / "closed.json", saved))["candidates"]
+    assert candidate["recipient_ref"] == actor_ref("IP", U, "Example Hosting Ltd")
+    assert candidate["subject_ref"] == actor_ref("IP", "registrar", "holder")
+    assert (candidate["predicted_verdict"], candidate["predicted_ownership"]) == ("invalid", C)
+
+
+def test_malformed_inline_predictions_cannot_turn_into_default_success(tmp_path: Path) -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.clue_predictions import export_predictions
+    from fxapk.report.json import to_dict
+    from tests.test_lead_changes import lead, report
+
+    for key, value in (("recipient_role", None), ("subject_role", ""), ("predicted_verdict", []),
+                       ("predicted_ownership", "unrecognized")):
+        data = report([{**lead("one", ADVICE_INVESTIGATE), key: value}])
+        for payload in (data, to_dict(report_from_dict(data))):
+            with pytest.raises(ValueError, match="report_field_invalid|prediction_invalid"):
+                export_predictions(_json(tmp_path / "input.json", payload))
+
+
 def test_v2_cli_replays_bindings_and_gates(tmp_path: Path) -> None:
     import hashlib
 

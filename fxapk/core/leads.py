@@ -30,6 +30,7 @@ from fxapk.core.models import (
     DOWNGRADE_SOURCE_TIER,
     OBSERVED_CONTACT_SOURCES,
     SNI_MASQUERADE_KEY,
+    AnnotatedLead,
     Confidence,
     Endpoint,
     Evidence,
@@ -471,6 +472,11 @@ def rebuild_after_evidence_removal(
         leads.extend(row for row in individual.values() if row is not None and (
             not only_affected or affected is None or _evidence_removal_key(row) in affected
         ))
+    previous = {_evidence_removal_key(lead): lead for lead in existing}
+    for i, lead in enumerate(rebuilt):
+        prior = previous.get(_evidence_removal_key(lead))
+        if isinstance(prior, AnnotatedLead):
+            rebuilt[i] = lead.with_report_annotations(prior.report_annotations)
     leads.extend(rebuilt)
     _apply_default_advice(leads)
     clamp_web_only_leads(leads)
@@ -478,7 +484,6 @@ def rebuild_after_evidence_removal(
     apply_repack_quarantine(leads, meta, endpoints=endpoints)
     if affected is None:
         return leads
-    previous = {_evidence_removal_key(lead): lead for lead in existing}
     restored = restore_index(meta)
     recalculated = {DOWNGRADE_EVIDENCE_SCOPE, DOWNGRADE_ADMISSION, DOWNGRADE_SOURCE_TIER}
     if "repack_identity" in meta:

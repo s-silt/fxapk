@@ -341,6 +341,41 @@ def _saved_upload_report(mode: str, resource: str | None) -> Row:
     return saved
 
 
+@pytest.mark.parametrize("resource,advice", [("assets/own.json", "建议调证"), ("assets/node_modules/pkg/index.js", "待核")])
+def test_regrade_keeps_inline_prediction_on_the_surviving_instance(
+    tmp_path: Path, resource: str, advice: str,
+) -> None:
+    from fxapk.core.pipeline import invalidate_upload_config
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+    from fxapk.report.clue_predictions import export_predictions
+    from fxapk.report.ioc import leads_to_ioc_rows
+    from fxapk.report.json import to_dict
+    from fxapk.report.letters import build_letters
+
+    data = _saved_upload_report("valid", resource)
+    data["meta"].update(tool_version="1", ruleset_digest="abcd")
+    data["leads"][0].update(recipient_role="registrar", predicted_verdict="invalid",
+                            predicted_ownership="shared_infrastructure")
+    stored = report_from_dict(data)
+    invalidate_upload_config(stored)
+    data["meta"].pop("upload_config")
+    raw = filter_serialized_upload_report(data, None)
+    filtered = filter_upload_report(report_from_dict(data), None)
+    for result in (raw, to_dict(filtered), to_dict(stored)):
+        row, = result["leads"]
+        assert row["advice"] == advice and row["recipient_role"] == "registrar"
+        path = tmp_path / "report.json"
+        path.write_text(json.dumps(result), encoding="utf-8")
+        candidate, = export_predictions(path)["candidates"]
+        assert (candidate["predicted_verdict"], candidate["predicted_ownership"]) == (
+            "invalid", "shared_infrastructure",
+        )
+        assert bool(build_letters(result)) == bool(leads_to_ioc_rows(result, only_investigate=True)) == (
+            advice == "建议调证"
+        )
+
+
 @pytest.mark.parametrize("mode", ["valid", "mismatch", "withdrawn", "absent"])
 @pytest.mark.parametrize("resource,remaining", [
     (None, None),
