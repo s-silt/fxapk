@@ -40,6 +40,7 @@ from fxapk.core.provider_review import (
     match_catalog_providers,
 )
 from fxapk.core.restore import restore_index, restored_sources_for
+from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 
 logger = logging.getLogger(__name__)
 
@@ -1305,7 +1306,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     # ``advice=建议调证`` bypass Evidence.scope and become a real letter.
     # Projection is non-mutating and carries matching direct Endpoint refs
     # into network Leads for the valid case+batch scenario.
-    leads = project_serialized_leads(report) if isinstance(raw_leads, list) else []
+    report = filter_serialized_upload_report(report, project_upload(report.get("meta")))
+    leads = project_serialized_leads(report)
 
     from fxapk.core.lead_review import compact, review_leads
     from fxapk.core.subpoena_return import confirmed_pending_hops

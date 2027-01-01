@@ -34,6 +34,7 @@ from typing import Any
 from fxapk.core.evidence_scope import project_serialized_leads
 from fxapk.core.models import display_lead_category
 from fxapk.core.restore import restore_index, restored_sources_for
+from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ def leads_to_ioc_rows(report: dict[str, Any], only_investigate: bool = False) ->
     # Keep reference-only values visible in the normal all-rows export, but
     # project them to 待核/non-C2 before filtering or rendering.  Thus
     # ``--only-investigate`` cannot turn batch/legacy material into a case IOC.
+    report = filter_serialized_upload_report(report, project_upload(report.get("meta")))
     leads = project_serialized_leads(report)
 
     # sample_sha256 容错：meta 缺失 / 非 dict / 无该键 → 空串（取证完整性功能将来才写 meta）。

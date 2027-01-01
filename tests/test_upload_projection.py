@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import csv
 import json
+from pathlib import Path
 
 import pytest
 
@@ -298,3 +300,138 @@ def test_stale_and_duplicate_finding_do_not_override_receipt(bound):
     assert [f["id"] for f in digest["findings"]["items"]] == ["OTHER"]
     assert (FINDING_ID in digest["findings"]["omitted_ids"]) is bound
     assert _to_jsonable(report) == data and candidate.title == "report-injected finding"
+
+
+def _saved_upload_report(mode: str, resource: str | None) -> Row:
+    from fxapk.core.infra import recompute_endpoint_tier
+    from fxapk.core.leads import build_endpoint_leads
+    from fxapk.core.models import Endpoint, Evidence
+    from fxapk.core.pipeline import invalidate_upload_config
+    from fxapk.core.upload_config.integration import endpoints
+    from fxapk.report.json import to_dict
+
+    host = "upload.example.com"
+    meta: Row = {"platform": "android", "sample_sha256": _SAMPLE, "online": False}
+    if mode == "absent":
+        endpoint = Endpoint(kind="domain", value=host)
+    else:
+        receipt = _receipt("android")
+        receipt["unique_ips"] = []
+        add(
+            receipt, f"https://{host}/collect", "upload", "config", "assets/profile",
+            _MEMBER, field_index=1,
+        )
+        meta["upload_config"] = receipt
+        endpoint, = [ep for ep in endpoints(receipt) if ep.kind == "domain"]
+    if resource:
+        endpoint.evidences.append(Evidence("resource", resource))
+    endpoint.enrichment.update(
+        tier=recompute_endpoint_tier(endpoint.evidences), rdap={"registrar": "测试注册商"},
+    )
+    targets = [endpoint] if endpoint.evidences else []
+    leads = build_endpoint_leads(targets, online=False)
+    report = Report(
+        "org.example.demo", meta, leads=leads, endpoints=targets, findings=[], analyzer_status=[],
+    )
+    if mode == "withdrawn":
+        invalidate_upload_config(report)
+    saved = to_dict(report)
+    if mode == "mismatch":
+        saved["meta"]["sample_sha256"] = "b" * 64
+    return saved
+
+
+@pytest.mark.parametrize("mode", ["valid", "mismatch", "withdrawn", "absent"])
+@pytest.mark.parametrize("resource,remaining", [
+    (None, None),
+    ("assets/node_modules/pkg/index.js", "待核"),
+    ("assets/own.json", "建议调证"),
+])
+def test_upload_exports_follow_surviving_evidence(
+    tmp_path: Path, mode: str, resource: str | None, remaining: str | None,
+) -> None:
+    from typer.testing import CliRunner
+
+    from fxapk import cli
+    from fxapk.report.letters import build_letters
+    from fxapk.report.review import build_review
+
+    saved = _saved_upload_report(mode, resource)
+    original = deepcopy(saved)
+    expected = "建议调证" if mode == "valid" else remaining
+    eligible = expected == "建议调证"
+    advice = [expected] if expected else []
+    assert [r["advice"] for r in build_digest(saved)["leads"]] == advice
+    review = build_review(saved)["items"]
+    assert [r["advice"] for r in review] == advice
+    assert [r["claims"]["draft_eligible"] for r in review] == [eligible] * len(advice)
+    drafts = build_letters(saved)
+    assert saved == original
+
+    path = tmp_path / "report.json"
+    raw = json.dumps(saved, ensure_ascii=False).encode()
+    path.write_bytes(raw)
+    runner = CliRunner()
+
+    def export(name: str, *flags: str) -> list[dict[str, str]]:
+        dest = tmp_path / name
+        result = runner.invoke(cli.app, ["export", str(path), "--out", str(dest), *flags])
+        assert result.exit_code == 0, result.output
+        with dest.open(encoding="utf-8-sig", newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    rows = export("all.csv")
+    selected = export("selected.csv", "--only-investigate")
+    result = runner.invoke(cli.app, ["letters", str(path), "--out", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert path.read_bytes() == raw
+    files = [p for p in (tmp_path / "letters").glob("*.md") if p.name != "index.md"]
+    assert len(files) == len(drafts) == int(eligible)
+    assert [r["advice"] for r in rows] == advice
+    assert selected == (rows if eligible else [])
+    if expected:
+        row, = rows
+        assert row["value"] == "upload.example.com"
+        source = "upload-config:assets/profile" if mode == "valid" else f"resource:{resource}"
+        assert row["source"] == source
+        assert row["is_c2"] == str(eligible)
+        assert row["confidence"] == ("MEDIUM" if eligible else "LOW")
+    if eligible:
+        draft, = drafts
+        body = files[0].read_text(encoding="utf-8")
+        assert draft["recipient"] == selected[0]["where_to_request"] == "域名注册商：测试注册商"
+        assert draft["recipient"] in body and "RDAP/WHOIS" in body
+        refs = saved["leads"][0]["source_refs"]
+        assert len(draft["evidence_refs"]) == int(mode == "valid") + int(resource is not None)
+        assert draft["evidence_refs"] == [
+            ref["evidence_id"] for ref in refs if mode == "valid" or ref["source"] == "resource"
+        ]
+        for ref in refs:
+            assert (ref["evidence_id"] in body) == (mode == "valid" or ref["source"] == "resource")
+
+
+def test_upload_exports_keep_independent_endpoint_and_request_without_promoting_references() -> None:
+    from fxapk.report.ioc import leads_to_ioc_rows
+    from fxapk.report.letters import build_letters
+
+    saved = _saved_upload_report("mismatch", "assets/own.json")
+    lead, = saved["leads"]
+    upload, independent = lead["source_refs"]
+    lead.update(
+        source_refs=[upload], where_to_request="独立受文方", evidence_to_obtain=["独立登记记录"],
+    )
+    saved["leads"].append({
+        **lead, "value": "reference.example.com",
+        "source_refs": [{**independent, "scope": "batch_reference"}],
+    })
+    original = deepcopy(saved)
+    draft, = build_letters(saved)
+    assert draft["target"] == "upload.example.com"
+    assert draft["recipient"] == "独立受文方" and "独立登记记录" in draft["body_md"]
+    assert draft["evidence_refs"] == [independent["evidence_id"]]
+    current, reference = leads_to_ioc_rows(saved)
+    assert current["where_to_request"] == "独立受文方"
+    assert current["source"] == "resource:assets/own.json"
+    assert reference["value"] == "reference.example.com" and reference["advice"] == "待核"
+    assert leads_to_ioc_rows(saved, only_investigate=True) == [current]
+    assert saved == original
