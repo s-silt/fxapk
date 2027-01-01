@@ -10,6 +10,7 @@ Row = dict[str, Any]
 CHANGE_LABELS = {
     "promoted": "升档", "demoted": "降档", "recipient_changed": "受文对象变化", "eligibility_lost": "依据减少",
     "changed": "有变化", "added": "新增", "removed": "仅旧版", "unchanged": "无变化",
+    "review_weakened": "复核依据减弱", "review_changed": "复核事实变化",
     "incomparable": "不可比", "single": "当前报告",
 }
 GAP_LABELS = {
@@ -21,6 +22,11 @@ GAP_LABELS = {
     "outside_method": "仅方法外常量", "bridge_call_missing": "缺桥接调用", "query_limit": "查询预算已用尽",
     "consumption_missing": "缺配置消费依据", "bidirectional_missing": "缺同连接双向依据",
     "bidirectional_incomplete": "双向业务复核未完成",
+    "observation_unconfirmed": "观测记录不完整，目标归因待核",
+    "observation_conflict": "同一采集来源的观测冲突", "unbound_upload": "上传配置依据已撤回",
+    "consumed_missing": "缺配置消费绑定", "contacted_missing": "缺匹配的实连观测",
+    "bridge_registered_missing": "缺桥接注册依据", "context_only": "仅有方法上下文",
+    "declaration_missing": "缺可用的静态来源", "draft_eligible_missing": "未满足起草条件",
     "recipient_or_request_missing": "受文对象或事项待核", "flow_mismatch": "流量归属或时间不符",
     "field_scope_mismatch": "字段与运行范围不符", "bridge_scope_mismatch": "桥接与运行范围不符",
     "origin_missing": "字段来源待核", "unrelated_contact": "端点或时段不符", "field_unbound": "字段未绑定",
@@ -33,6 +39,34 @@ FACT_LABELS = {
     "bidirectional": "同连接双向业务", "bridge_registered": "已注册桥接", "bridge_called": "已调用桥接",
     "operator_verified": "主体已核实",
 }
+_COMPARISON_LABELS = {
+    **FACT_LABELS, "reference": "方法引用", "draft_eligible": "起草资格",
+    "recipient_role": "受文角色", "subject_role": "主体角色", "role": "角色",
+}
+
+
+def _fact_text(key: str, change: Row, side: str) -> str:
+    state = str(change[side + "_state"])
+    if state != "recorded":
+        return {"incomplete": "复核未完成", "withdrawn": "依据已撤回", "missing": "未记录",
+                "null": "未赋值", "empty": "空值", "malformed": "格式异常"}.get(state, state)
+    value = change[side]
+    if isinstance(value, bool):
+        return "已核实" if value else "未获支持"
+    if key == "reference":
+        return {"exact": "精确引用", "method_context": "方法上下文", "missing": "未定位方法"}[value]
+    return str(value)
+
+
+def _facts(fields: Row) -> Row:
+    facts = {}
+    for field, change in fields.items():
+        if not field.startswith("review_") and field not in ("role", "recipient_role", "subject_role"):
+            continue
+        key = field.removeprefix("review_")
+        facts[key] = {**change, "label": _COMPARISON_LABELS[key],
+                      "old_text": _fact_text(key, change, "old"), "new_text": _fact_text(key, change, "new")}
+    return facts
 
 
 def _token(row: Row) -> str:
@@ -69,10 +103,13 @@ def _compare(current: Row, previous: Row, view: Row) -> Row:
             item["change"] = ["incomparable"]
         elif token in changed:
             event = changed[token]
-            item["change"] = event["signals"] + ["changed"]
+            item["change"] = event["signals"] + ["changed"] + event["review_signals"]
             item["previous"] = {
                 "advice": event["old_effective"].get("advice"),
+                "raw_advice": event["old"].get("advice"), "current_raw_advice": event["new"].get("advice"),
+                "current_advice": event["new_effective"].get("advice"),
                 "recipient": event["old_effective"].get("where_to_request"),
+                "facts": _facts(event["fields"]),
                 "fields": sorted(event["fields"]), "matched_by": event["matched_by"],
             }
         else:

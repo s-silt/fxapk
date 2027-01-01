@@ -181,45 +181,62 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
     }
 
 
+class ReviewIndex:
+    def __init__(self, view: Row) -> None:
+        from fxapk.core.runtime_links import RuntimeReview
+
+        self.view = view
+        self.context = RuntimeReview(view)
+        self.endpoints: dict[tuple[str, str], list[Row]] = {}
+        self.related: dict[tuple[str, str], list[Row]] = {}
+        for ep in rows(view.get("endpoints")):
+            key = str(ep.get("kind", "")).upper(), str(ep.get("value", ""))
+            self.endpoints.setdefault(key, []).append(ep)
+            if normalized := _network_key(*key):
+                self.related.setdefault(normalized, []).append(ep)
+
+    def _matches(self, raw: Row) -> list[Row]:
+        return self.endpoints.get((raw["category"].upper(), raw["value"]), [])
+
+    def selected(self, raw: Row) -> bool:
+        matches = self._matches(raw)
+        return _target(raw, matches[0] if len(matches) == 1 else {}) or self.context.contains(raw["value"])
+
+    def item(self, raw: Row, package_id: str = "", match_evidence_id: str | None = None) -> Row | None:
+        matches = self._matches(raw)
+        endpoint = matches[0] if len(matches) == 1 else {}
+        normalized = _network_key(raw["category"], raw["value"])
+        related = self.related.get(normalized, []) if normalized else []
+        item = _item(self.view, raw, endpoint, related, package_id, self.context, match_evidence_id)
+        if item is not None and len(matches) > 1:
+            item["conflicts"].append("ambiguous_endpoint")
+        return item
+
+
 def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False,
                  match_evidence_id: str | None = None) -> Row:
-    from fxapk.core.runtime_links import RuntimeReview
-
     meta = mapping(report.get("meta"))
     view = filter_serialized_upload_report(report, project_upload(meta))
-    endpoints: dict[tuple[str, str], list[Row]] = {}
-    related: dict[tuple[str, str], list[Row]] = {}
-    for ep in rows(view.get("endpoints")):
-        key = str(ep.get("kind", "")).upper(), str(ep.get("value", ""))
-        endpoints.setdefault(key, []).append(ep)
-        if normalized := _network_key(*key):
-            related.setdefault(normalized, []).append(ep)
-    context = RuntimeReview(view)
+    index = ReviewIndex(view)
     result: list[Row] = []
     selected = 0
     for raw in rows(view.get("leads")):
         category, value = raw.get("category"), raw.get("value")
         if not isinstance(category, str) or not isinstance(value, str):
             continue
-        matches = endpoints.get((category.upper(), value), [])
-        endpoint = matches[0] if len(matches) == 1 else {}
-        if not (all_leads or _target(raw, endpoint) or context.contains(value)):
+        if not all_leads and not index.selected(raw):
             continue
         selected += 1
         if selected > MAX_LEADS:
             continue
-        normalized = _network_key(category, value)
-        item = _item(view, raw, endpoint, related.get(normalized, []) if normalized else [],
-                     package_id, context, match_evidence_id)
+        item = index.item(raw, package_id, match_evidence_id)
         if item is None:
             continue
         if all_leads and type(raw.get("_review_order")) is int:
             item["_review_order"] = raw["_review_order"]
-        if len(matches) > 1:
-            item["conflicts"].append("ambiguous_endpoint")
         result.append(item)
     return {"schema": "lead-review/1", "items": result, "omitted": max(0, selected - MAX_LEADS),
-            "quality": context.quality, "counts": dict(Counter(r["claims"]["reference"] for r in result))}
+            "quality": index.context.quality, "counts": dict(Counter(r["claims"]["reference"] for r in result))}
 
 
 def compact(item: Row) -> Row:

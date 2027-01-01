@@ -96,8 +96,11 @@
 线索按 `(category, value)` 配对。普通模式和 `--report-details` 都会输出 `leads.changed`。例如，同一域名从甲服务商改向乙服务商调证时，增删均为 0，`summary.leads_changed` 为 1。该行 `fields.where_to_request` 给出两侧的值和字段状态。主体、接收方与运营者应分别核实。
 
 - `old`、`new` 保存报告记录，`old_effective`、`new_effective` 分别按各自的证据范围、准入和上传回执重算。查看 `fields.effective_advice`、`evidence_admission` 和 `signals` 了解升降原因。对比不会改写报告。新增和移除的投影按下标对应 `added_effective` 和 `removed_effective`。
+- 两侧按各自原件重算静态发现、方法引用、配置消费、实连、同连接双向业务、桥接注册与调用、主体核实和起草资格。原建议与有效建议都没变时，复核事实仍可能变化。`review_signals` 中的 `review_changed` 和 `review_weakened` 分别表示事实变化和依据减弱，每条匹配线索各计一次。角色分列在 `role`、`subject_role`、`recipient_role`。
+- 在 `report-review --compare` 或本地 `diff` 的 `fields.review_bidirectional` 等字段核对两侧值、状态、原因和来源。双向变成单向时，仍可保留实连及有独立依据的草稿。`incomplete` 表示复核未完成，`withdrawn` 表示上传依据已撤回。遇到同一采集记录冲突、旧台账截断或同目标冲突观测未能入账时，历史记录不能单独证明这次连接。请回查两侧原件。
 - 同键多条时仅用双方唯一对应的观测坐标配对。其余冲突保留两侧记录，列入 `leads.incomparable`。`summary.leads_incomparable` 按组计数，`leads.accounting` 按原始行数核对每侧的已配对、单侧和不可比项。`context` 分别保留报告中可用的样本、版本、受限主张和观测窗口。
 - `corpus regress --json` 的每个样本用 `lead_changes` 列出增删、升降档、接收方变化、证据资格丢失和不可比数，`items` 用编号及字段名定位变化。等量升降也进入默认列表。报告校验失败或版本出处冲突时该项为 `null`。未变化的样本用 `--all` 查看。查看原值时在本地对两份报告运行 `diff`，其输出未经脱敏。
+- 复核事实变化也计入上述默认列表。`items[].facts` 仅含布尔值、方法引用等级或空值与相应状态，来源、受文方原值和采集标识留在本地报告。
 
 加上 `--report-details` 才输出下面这些字段，默认保留既有顶层字段。
 

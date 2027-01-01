@@ -94,6 +94,7 @@ def _reasons(row: dict) -> list[str]:
     prior, current = row["old_effective"], row["new_effective"]
     weaker = (
         "eligibility_lost" in signals
+        or "review_weakened" in row["review_signals"]
         or (current["state"] == "withdrawn" and prior["state"] == "projected")
     )
     if weaker and not (ranked and _RANK.index(before) > _RANK.index(after)):

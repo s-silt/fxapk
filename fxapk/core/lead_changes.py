@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from fxapk.core.evidence_scope import project_serialized_lead
+from fxapk.core.lead_review import ReviewIndex
 from fxapk.core.models import ADVICE_INVESTIGATE, ADVICE_REVIEW, ADVICE_SKIP, EvidenceScope
 from fxapk.core.observations import occurrence_id
 from fxapk.core.restore import MANUAL_RESTORES_KEY, restore_index, restored_sources_for, strip_restored_downgrades
@@ -30,6 +32,27 @@ _PROJECTED = (
     "shape_uncertain", "sni_masquerade",
 )
 _MISSING = object()
+_REVIEW_FACTS = (
+    "declaration", "reference", "consumed", "contacted", "bidirectional",
+    "bridge_called", "bridge_registered", "draft_eligible", "operator_verified",
+)
+_METHOD_RANK = ("missing", "method_context", "exact")
+_CONTACT_ISSUES = (
+    "ambiguous_endpoint", "observation_conflict", "observation_unconfirmed", "capture_scope_mismatch",
+    "flow_mismatch", "unrelated_contact", "observation_limit", "flow_limit", "binding_limit", "runtime_limit",
+)
+_ISSUES = {
+    "declaration": ("reference_only",),
+    "reference": ("receipt_mismatch", "unverified_receipt", "no_index_link", "partial_index", "index_mismatch",
+                  "outside_method", "method_limit", "query_limit", "method_missing"),
+    "consumed": ("ambiguous_endpoint", "origin_missing", "field_unbound", "field_scope_mismatch", "binding_limit"),
+    "contacted": _CONTACT_ISSUES,
+    "bidirectional": (*_CONTACT_ISSUES, "bidirectional_missing", "bidirectional_incomplete"),
+    "bridge_called": ("bridge_scope_mismatch", "bridge_call_missing"),
+    "bridge_registered": ("bridge_scope_mismatch",),
+    "draft_eligible": ("recipient_or_request_missing",),
+    "operator_verified": ("ambiguous_endpoint", "operator_unverified"),
+}
 
 
 def _canonical(item: object) -> str:
@@ -79,6 +102,7 @@ class _Entry:
     raw: dict
     effective: dict
     anchors: tuple[str, ...]
+    review: Callable[[], dict | None] | None = None
 
 
 def _anchors(row: dict) -> tuple[str, ...]:
@@ -124,18 +148,20 @@ def _project(report: dict, raw: dict, row: dict | None, restored: set[tuple[str,
     return _ordered(result)
 
 
-def _entries(report: dict) -> list[_Entry]:
+def _entries(report: dict, *, with_review: bool = False) -> list[_Entry]:
     meta = report.get("meta")
     restored = restore_index(meta)
     rows = [row for row in report["leads"] if isinstance(row, dict)]
     tagged = [{**row, "_diff_index": i} for i, row in enumerate(rows)]
     try:
         view = filter_serialized_upload_report({**report, "leads": tagged}, project_upload(meta))
+        index = ReviewIndex(view) if with_review else None
     except (TypeError, ValueError, OverflowError):
         return [_Entry(_ordered(row), {"state": "unavailable", "reason": "malformed_evidence"}, ()) for row in rows]
     surviving = {row["_diff_index"]: row for row in view["leads"]}
     return [
-        _Entry(_ordered(row), _project(view, row, surviving.get(i), restored), _anchors(row))
+        _Entry(_ordered(row), _project(view, row, surviving.get(i), restored), _anchors(row),
+               partial(index.item, surviving[i]) if index and i in surviving else None)
         for i, row in enumerate(rows)
     ]
 
@@ -159,6 +185,80 @@ def effective_counts(report: dict) -> dict[str, int] | None:
     return _advice_counts(_entries(report))
 
 
+def _basis(item: dict, key: str) -> str:
+    parts = [item["id"][:12]]
+    if key == "reference":
+        methods = [m for m in item["methods"] if m["kind"] == item["claims"][key]]
+        if methods:
+            method = min(methods, key=_canonical)
+            parts.extend(str(method.get(k) or "") for k in ("method", "location", "receipt", "index_key"))
+        else:
+            parts.append("meta.dex_query.receipts / meta.jadx_judgment_ledger")
+    elif key == "draft_eligible":
+        parts.append("leads.advice / leads.where_to_request / leads.evidence_to_obtain")
+    elif key in ("declaration", "operator_verified"):
+        parts.append("leads.source_refs / endpoints.evidences")
+    else:
+        kinds = {
+            "consumed": ("consumed",), "contacted": ("contact", "bidirectional"),
+            "bidirectional": ("bidirectional", "contact"), "bridge_called": ("call",), "bridge_registered": ("register",),
+        }
+        events = (e for e in item["observations"] if e["kind"] in kinds[key])
+        event = min(events, key=lambda e: (kinds[key].index(e["kind"]), _canonical(e)), default={})
+        if key == "consumed":
+            parts.append("endpoints.enrichment.config_runtime_bindings")
+        elif key.startswith("bridge_"):
+            parts.append("leads.source_refs / meta.capture_rounds")
+        else:
+            parts.append("meta.runtime_observations")
+        parts.extend(str(event.get(k) or "") for k in ("capture_ref", "round", "variant", "field_path", "pointer"))
+        if flow := event.get("flow"):
+            parts.extend(f"{k}={flow[k]}" for k in ("uid", "same_connection", "out_payload", "in_payload")
+                         if type(flow.get(k)) in (bool, int))
+    return " · ".join(filter(None, parts))
+
+
+def _fact_value(item: dict | None, key: str) -> tuple[Any, str, int]:
+    if item is None:
+        return None, "withdrawn", 0
+    claims = item["claims"]
+    value = claims[key]
+    rank = _METHOD_RANK.index(value) if key == "reference" else int(value)
+    return value, "incomplete" if claims.get(key + "_incomplete") else "recorded", rank
+
+
+def _reasons(item: dict | None, key: str) -> list[str]:
+    if item is None:
+        return ["unbound_upload"]
+    if item["claims"][key] == "exact" or item["claims"][key] is True:
+        return []
+    issues = set(item["conflicts"] + item["gaps"])
+    reasons = [code for code in ("no_admitted_source", *_ISSUES[key]) if code in issues]
+    if key == "reference" and item["claims"][key] == "method_context":
+        return reasons or ["context_only"]
+    return reasons or [key + "_missing"]
+
+
+def _review_fields(old: _Entry, new: _Entry) -> dict:
+    before = old.review() if old.review else None
+    after = new.review() if new.review else None
+    changes = {}
+    for key in _REVIEW_FACTS:
+        a, left, old_rank = _fact_value(before, key)
+        b, right, new_rank = _fact_value(after, key)
+        if (a, left) == (b, right):
+            continue
+        if not (before and after) and not (old_rank or new_rank):
+            continue
+        changes["review_" + key] = {
+            "old": a, "new": b, "old_state": left, "new_state": right, "weakened": old_rank > new_rank,
+            "old_basis": _basis(before, key) if before else "unbound_upload",
+            "new_basis": _basis(after, key) if after else "unbound_upload",
+            "old_reasons": _reasons(before, key), "new_reasons": _reasons(after, key),
+        }
+    return changes
+
+
 def _fields(old: _Entry, new: _Entry) -> dict:
     changes = {}
     for prefix, left, right, keys in (
@@ -174,6 +274,7 @@ def _fields(old: _Entry, new: _Entry) -> dict:
                 "old_state": _state(key, a), "new_state": _state(key, b),
                 "old": None if a is _MISSING else a, "new": None if b is _MISSING else b,
             }
+    changes.update(_review_fields(old, new))
     return changes
 
 
@@ -197,7 +298,7 @@ def _signals(old: dict, new: dict, fields: dict) -> list[str]:
 
 def _groups(report: dict) -> dict[tuple[str, str], list[_Entry]]:
     by_key: dict[tuple[str, str], list[_Entry]] = defaultdict(list)
-    for entry in _entries(report):
+    for entry in _entries(report, with_review=True):
         by_key[entry.raw["category"], entry.raw["value"]].append(entry)
     for group in by_key.values():
         group.sort(key=lambda e: _canonical(e.raw))
@@ -277,16 +378,27 @@ def compare_leads(old: dict, new: dict, comparison: Mapping[str, Any]) -> dict:
                     **identity, "reason": "malformed_evidence", "old": [before.raw], "new": [after.raw],
                 })
                 continue
-            fields = _fields(before, after)
+            try:
+                fields = _fields(before, after)
+            except (TypeError, ValueError, OverflowError) as exc:
+                logger.debug("线索复核材料无法比较（%s）", type(exc).__name__)
+                result["incomparable"].append({
+                    **identity, "reason": "malformed_evidence", "old": [before.raw], "new": [after.raw],
+                })
+                continue
             if not fields:
                 unchanged += 1
                 continue
+            review_signals = ["review_changed"] if any(k.startswith("review_") for k in fields) else []
+            if any(f.get("weakened") for f in fields.values()):
+                review_signals.append("review_weakened")
             result["changed"].append({
                 **identity, "matched_by": "identity" if unique else "occurrence",
                 "matched_occurrences": [] if unique else sorted(set(before.anchors) & set(after.anchors)),
                 "old": before.raw, "new": after.raw, "fields": fields,
                 "old_effective": before.effective, "new_effective": after.effective,
                 "signals": _signals(before.effective, after.effective, fields),
+                "review_signals": review_signals,
             })
         used_a, used_b = {i for i, _ in pairs}, {j for _, j in pairs}
         remaining_a = [e for i, e in enumerate(a) if i not in used_a]
@@ -302,6 +414,8 @@ def compare_leads(old: dict, new: dict, comparison: Mapping[str, Any]) -> dict:
                 result[label + "_effective"].extend(e.effective for e in remaining)
     result["counts"] = {
         "unchanged": unchanged,
+        **{name: sum(name in row["review_signals"] for row in result["changed"])
+           for name in ("review_changed", "review_weakened")},
         **{name: len(result[name]) for name in ("added", "removed", "changed", "incomparable")},
         **{name: sum(name in row["signals"] for row in result["changed"])
            for name in ("promoted", "demoted", "recipient_changed", "eligibility_lost")},

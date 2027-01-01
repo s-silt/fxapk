@@ -69,7 +69,6 @@ class RuntimeReview:
         self.network: dict[str, list[Row]] = {}
         self.rounds: dict[str, Row] = {}
         self.quality: Row = {}
-        self.overflow = False
         for artifact in rows(meta.get("remote_config_artifacts")):
             if not artifact.get("decoded"):
                 continue
@@ -78,7 +77,14 @@ class RuntimeReview:
                 if all(isinstance(k, str) and k for k in key):
                     self.artifacts.setdefault(key, []).append(artifact)
         entries = rows(meta.get("runtime_observations"))
-        self.overflow = len(entries) > 12000 or bool(meta.get("runtime_observation_overflow"))
+        overflow = meta.get("runtime_observation_overflow")
+        self.truncated = bool(meta.get("runtime_observations_truncated"))
+        affected = mapping(overflow).get("affected_targets")
+        self.overflow = len(entries) > 12000 or self.truncated or (bool(overflow) and not isinstance(affected, list))
+        self.affected = {
+            (str(key[0]), str(key[1])) for key in (affected if isinstance(affected, list) else [])
+            if isinstance(key, (list, tuple)) and len(key) == 2
+        }
         for entry in entries[:12000]:
             if isinstance(entry.get("value"), str):
                 self.network.setdefault(entry["value"], []).append(entry)
@@ -138,7 +144,8 @@ class RuntimeReview:
         facts = dict(consumed=False, contacted=False, bidirectional=False, bridge_registered=False, bridge_called=False)
         events: list[Row] = []
         conflicts: set[str] = set()
-        if self.overflow:
+        affected = (endpoint.get("kind"), value) in self.affected
+        if self.overflow or affected:
             gaps.add("runtime_limit")
         if not refs:
             return facts, events, conflicts
@@ -174,10 +181,19 @@ class RuntimeReview:
         admitted = {r.get("location") for r in refs if isinstance(r.get("location"), str)
                     and r.get("source") in ("runtime", "runtime-pcap", "runtime-modified", "runtime-ebpf")}
         observations = self.network.get(value, [])
+        enrichment = mapping(endpoint.get("enrichment"))
+        rejected = enrichment.get("runtime_observation_conflicts")
+        blocked = {ref for ref in rejected if isinstance(ref, str)} if isinstance(rejected, list) else set()
+        if observations and (self.truncated or affected):
+            observations = []
+            conflicts.add("observation_unconfirmed")
         if len(observations) > 128:
             gaps.add("observation_limit")
         for obs in observations[:128]:
             cap = str(obs.get("capture_ref") or "")
+            if cap in blocked:
+                conflicts.add("observation_conflict")
+                continue
             rec = self.rounds.get(cap)
             rt = mapping(obs.get("runtime"))
             pointers = obs.get("contact_evidence_refs")

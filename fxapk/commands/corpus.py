@@ -1655,6 +1655,7 @@ def corpus_regress_cmd(
                         f"    线索新增 {changes['added']}，删除 {changes['removed']}，变化 {changes['changed']}，"
                         f"升档 {changes['promoted']}，降档 {changes['demoted']}，"
                         f"接收方变化 {changes['recipient_changed']}，证据资格丢失 {changes['eligibility_lost']}，"
+                        f"复核事实变化 {changes['review_changed']}，复核依据减弱 {changes['review_weakened']}，"
                         f"不可比 {changes['incomparable']}"
                     )
             if d.hardened_from != d.hardened_to:

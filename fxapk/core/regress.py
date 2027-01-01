@@ -163,6 +163,13 @@ def _lead_summary(section: dict) -> dict:
                 item["id"] = sha256_canonical_json(key)[:16]
             if kind == "changed":
                 item.update(fields=sorted(row["fields"]), signals=row["signals"])
+                facts = {
+                    key.removeprefix("review_"): {k: change[k] for k in ("old", "new", "old_state", "new_state")}
+                    for key, change in row["fields"].items() if key.startswith("review_")
+                }
+                if facts:
+                    item["facts"] = facts
+                    item["review_signals"] = row["review_signals"]
             elif kind == "incomparable":
                 item["reason"] = row["reason"]
             items.append(item)
@@ -548,7 +555,7 @@ def _summarize(
         "lead_changes": {
             key: sum(d.lead_changes[key] for d in qualified if d.lead_changes is not None)
             for key in ("added", "removed", "changed", "unchanged", "promoted", "demoted",
-                        "recipient_changed", "eligibility_lost", "incomparable")
+                        "recipient_changed", "eligibility_lost", "incomparable", "review_changed", "review_weakened")
         },
         "became_analyzable": sum(1 for d in qualified if any("由分析失败转为可分析" in n for n in d.notes)),
         "became_unanalyzable": sum(1 for d in qualified if any("由可分析转为分析失败" in n for n in d.notes)),

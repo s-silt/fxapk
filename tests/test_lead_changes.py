@@ -174,6 +174,222 @@ def test_reordered_facts_are_stable_but_changed_observation_is_visible() -> None
     assert diff_reports(report([a]), report([b]))["summary"]["leads_changed"] == 1
 
 
+@pytest.mark.parametrize("fault,lost", [
+    ("one_way", {"bidirectional"}),
+    ("uid", {"contacted", "bidirectional"}),
+    ("round", {"contacted", "bidirectional"}),
+    ("withdrawn", {"contacted", "bidirectional"}),
+    ("time", {"contacted", "bidirectional"}),
+    ("binding", {"consumed"}),
+    ("unbound", {"consumed"}),
+    ("request", {"draft_eligible"}),
+])
+def test_report_facts_are_compared_even_with_unchanged_advice(tmp_path: Path, fault: str, lost: set[str]) -> None:
+    from fxapk.report.letters import build_letters
+    from tests.test_runtime_links import captured
+    from tools.release_lead_review import compare
+
+    before = captured(tmp_path)
+    after = deepcopy(before)
+    obs, = after["meta"]["runtime_observations"]
+    flow, = obs["runtime"]["review_flows"]
+    enrichment = after["endpoints"][0]["enrichment"]
+    if fault == "one_way":
+        flow["in_payload"] = False
+    elif fault == "uid":
+        flow["uid"] += 1
+    elif fault == "round":
+        obs["capture_ref"] = "capture:" + "f" * 64
+    elif fault == "withdrawn":
+        after["meta"]["runtime_observations"] = []
+    elif fault == "time":
+        flow["last_ts"] = flow["first_ts"] + 1
+    elif fault == "binding":
+        enrichment.pop("config_runtime_bindings")
+    elif fault == "unbound":
+        enrichment["config_runtime_bindings"][0]["correlations"][0]["binding"] = "0" * 64
+    else:
+        after["leads"][0]["evidence_to_obtain"] = []
+    after["meta"]["lead_review"] = {"items": [{"claims": {"bidirectional": True}}]}
+    frozen = deepcopy((before, after))
+    delta = diff_reports(before, after)["leads"]
+    assert delta["counts"]["changed"] == delta["counts"]["review_weakened"] == 1
+    assert delta["counts"]["demoted"] == delta["counts"]["promoted"] == 0
+    row, = delta["changed"]
+    assert row["old"]["advice"] == row["new"]["advice"] == ADVICE_INVESTIGATE
+    assert row["old_effective"]["advice"] == row["new_effective"]["advice"] == ADVICE_INVESTIGATE
+    assert {key for key in row["fields"] if key.startswith("review_")} == {"review_" + key for key in lost}
+    for key in lost:
+        change = row["fields"]["review_" + key]
+        assert change["old"] is True and change["new"] is False and change["weakened"]
+        assert change["old_basis"] and change["new_basis"]
+        assert not change["old_reasons"] and change["new_reasons"]
+        assert "operator_unverified" not in change["new_reasons"] and "method_missing" not in change["new_reasons"]
+        if fault == "one_way":
+            assert "in_payload=True" in change["old_basis"] and "in_payload=False" in change["new_basis"]
+            assert change["new_reasons"] == ["bidirectional_missing"]
+    reverse = diff_reports(after, before)["leads"]
+    assert reverse["counts"]["review_changed"] == 1 and reverse["counts"]["review_weakened"] == 0
+    assert all(reverse["changed"][0]["fields"]["review_" + key]["new"] is True for key in lost)
+    pending, = compare({"report": before}, {"report": after})["lead_review"]
+    assert pending["reasons"] == ["weaker_evidence"]
+    assert not compare({"report": after}, {"report": before})["lead_review"]
+    assert len(build_letters(before)) == 1 and len(build_letters(after)) == (0 if fault == "request" else 1)
+    assert (before, after) == frozen
+
+
+@pytest.mark.parametrize("kind,claim", [("call", "bridge_called"), ("register", "bridge_registered")])
+def test_bridge_review_compares_the_bound_event_only(kind: str, claim: str) -> None:
+    from tests.test_runtime_links import bridge
+    from tools.release_lead_review import compare
+
+    before = bridge(kind)
+    after = deepcopy(before)
+    after["meta"]["capture_rounds"][0]["target_uid"] += 1
+    row, = compare({"report": before}, {"report": after})["lead_review"]
+    assert row["reasons"] == ["weaker_evidence"] and set(row["fields"]) == {"review_" + claim}
+    change = row["fields"]["review_" + claim]
+    assert change["old"] is True and change["new"] is False
+    assert "capture:" in change["old_basis"] and "leads.source_refs" in change["new_basis"]
+    assert "bridge_scope_mismatch" in change["new_reasons"]
+
+
+def test_method_review_tracks_receipt_loss_independently_of_advice(tmp_path: Path) -> None:
+    from tests.test_lead_review import imported
+    from tools.release_lead_review import compare
+
+    before = imported(tmp_path)
+    after = deepcopy(before)
+    after["meta"]["dex_query"]["receipts"] = []
+    row, = compare({"report": before}, {"report": after})["lead_review"]
+    fact = row["fields"]["review_reference"]
+    assert fact["old"] == "exact" and fact["new"] == "missing"
+    assert "hasValue" in fact["old_basis"] and "meta.dex_query.receipts" in fact["new_basis"]
+    assert "receipt_mismatch" in fact["new_reasons"]
+    assert row["reasons"] == ["weaker_evidence"]
+
+
+def test_comparison_ignores_stale_summaries_and_display_order_without_losing_late_changes(tmp_path: Path) -> None:
+    from tests.test_runtime_links import captured
+
+    old = captured(tmp_path)
+    static, runtime = old["leads"][0]["source_refs"]
+    old["leads"][0]["source_refs"] = [static] * 131 + [runtime]
+    new = deepcopy(old)
+    new["leads"][0]["source_refs"].reverse()
+    new["meta"]["lead_review"] = {"items": [{"claims": {"bidirectional": False}}]}
+    assert diff_reports(old, new)["leads"]["counts"]["unchanged"] == 1
+    extra = [lead(f"other{i}", ADVICE_REVIEW) for i in range(4096)]
+    old["leads"][:0] = extra
+    new["leads"][:0] = deepcopy(extra)
+    new["meta"]["runtime_observations"][0]["runtime"]["review_flows"][0]["out_payload"] = False
+    result = diff_reports(old, new)["leads"]
+    assert result["counts"]["unchanged"] == 4096 and result["counts"]["review_weakened"] == 1
+    row, = result["changed"]
+    assert row["value"] == "api.example.test" and set(row["fields"]) == {"review_bidirectional"}
+
+
+def test_one_way_diff_reaches_cli_report_and_private_corpus_summary(tmp_path: Path) -> None:
+    from tests.test_runtime_links import captured
+
+    old = captured(tmp_path)
+    old["meta"].update(tool_version="1", ruleset_digest="abcd")
+    new = deepcopy(old)
+    new["meta"]["tool_version"] = "2"
+    new["meta"]["runtime_observations"][0]["runtime"]["review_flows"][0]["in_payload"] = False
+    paths = [tmp_path / name for name in ("before.json", "after.json")]
+    root = tmp_path / "corpus"
+    for data, path in zip([old, new], paths, strict=True):
+        raw = json.dumps(data)
+        path.write_text(raw, encoding="utf-8")
+        corpus.add_report(root, data, raw, case_id="synthetic")
+
+    def run(*args: str | Path) -> str:
+        result = CliRunner().invoke(cli.app, list(map(str, args)))
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.stdout
+
+    for flags in ([], ["--report-details"]):
+        delta = json.loads(run("diff", *paths, "--offline", *flags))
+        assert delta["summary"]["leads_changed"] == 1
+        item, = delta["leads"]["changed"]
+        assert set(item["fields"]) == {"review_bidirectional"}
+    for fmt in ("json", "html"):
+        dest = tmp_path / ("review." + fmt)
+        run("report-review", paths[1], "--compare", paths[0], "--format", fmt, "--out", dest)
+        if fmt == "json":
+            row, = json.loads(dest.read_bytes())["items"]
+            assert row["claims"]["contacted"] and row["claims"]["draft_eligible"]
+            assert row["previous"]["facts"]["bidirectional"]["old"] is True
+            assert row["previous"]["facts"]["bidirectional"]["new"] is False
+        else:
+            page = dest.read_text(encoding="utf-8")
+            assert "复核依据减弱" in page and "同连接双向业务" in page
+            assert "已核实 → 未获支持" in page and "缺同连接双向依据" in page
+            assert old["meta"]["runtime_observations"][0]["capture_ref"] in page
+    args = ["corpus", "regress", "--corpus", root, "--from", "1@abcd", "--to", "2@abcd"]
+    text = run(*args)
+    report_json = run(*args, "--json")
+    assert all(v not in text + report_json for v in ("example.test", "测试网络服务商", "capture:", "::pcap"))
+    assert "复核依据减弱 1" in text
+    payload = json.loads(report_json)
+    assert payload["summary"]["lead_changes"]["review_weakened"] == 1
+    sample, = payload["diffs"]
+    assert sample["lead_changes"]["items"][0]["fields"] == ["review_bidirectional"]
+    assert sample["lead_changes"]["items"][0]["facts"]["bidirectional"] == {
+        "old": True, "new": False, "old_state": "recorded", "new_state": "recorded",
+    }
+    assert [json.loads(p.read_bytes()) for p in paths] == [old, new]
+
+
+def test_review_pairs_same_key_by_observation_and_separates_roles(tmp_path: Path) -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.html import render_to_string
+    from fxapk.report.review import build_review
+    from tests.test_runtime_links import captured
+
+    before = captured(tmp_path)
+    first, = before["leads"]
+    first.update(recipient_role="<provider>", subject_role="operator")
+    before["leads"].append(lead("api", ADVICE_REVIEW, slot=2))
+    after = deepcopy(before)
+    after["leads"].reverse()
+    after["leads"][1]["recipient_role"] = "host"
+    after["meta"]["runtime_observations"][0]["runtime"]["review_flows"][0]["in_payload"] = False
+    review = build_review(after, before)
+    changed, same = review["items"]
+    assert same["change"] == ["unchanged"] and changed["previous"]["matched_by"] == "occurrence"
+    facts = changed["previous"]["facts"]
+    assert set(facts) == {"bidirectional", "recipient_role"}
+    assert facts["recipient_role"]["old"] == "<provider>" and facts["recipient_role"]["new"] == "host"
+    assert "recipient_changed" in changed["change"] and "review_weakened" in changed["change"]
+    page = render_to_string(report_from_dict(after), review=review)
+    assert "&lt;provider&gt; → host" in page and "<provider>" not in page
+    assert "原始建议" in page and "有效建议" in page
+
+
+def test_unfinished_review_is_distinct_from_missing_or_supported(tmp_path: Path) -> None:
+    from fxapk.report.review import build_review
+    from tests.test_runtime_links import captured
+    from tools.release_lead_review import compare
+
+    proof = captured(tmp_path)
+    one_way = deepcopy(proof)
+    one_way["meta"]["runtime_observations"][0]["runtime"]["review_flows"][0]["in_payload"] = False
+    incomplete = deepcopy(one_way)
+    incomplete["meta"]["runtime_observations"][0]["runtime"]["review_flows_omitted"] = 1
+    for old, supported in [(proof, True), (one_way, False)]:
+        row, = build_review(incomplete, old)["items"]
+        fact = row["previous"]["facts"]["bidirectional"]
+        assert fact["old"] is supported and fact["new"] is False
+        assert fact["new_state"] == "incomplete" and fact["new_text"] == "复核未完成"
+        assert "flow_limit" in fact["new_reasons"] and "bidirectional_missing" not in fact["new_reasons"]
+        assert bool(compare({"report": old}, {"report": incomplete})["lead_review"]) is supported
+    unrelated = deepcopy(one_way)
+    unrelated["meta"]["runtime_observation_overflow"] = {"affected_targets": [["domain", "other.example.test"]]}
+    assert diff_reports(one_way, unrelated)["leads"]["counts"]["unchanged"] == 1
+
+
 def test_corpus_regress_object_changes_are_visible_without_disclosing_leads(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     labels = {}

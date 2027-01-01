@@ -12,6 +12,7 @@
     {% if review.comparison %}
       {% set counts = review.comparison.counts %}
       <span>升档 {{ counts.promoted }} · 降档 {{ counts.demoted }} · 受文对象变化 {{ counts.recipient_changed }}</span>
+      <span>复核事实变化 {{ counts.review_changed }} · 复核依据减弱 {{ counts.review_weakened }}</span>
       <span>新增 {{ counts.added }} · 仅旧版 {{ counts.removed }} · 无变化 {{ counts.unchanged }} · 不可比 {{ counts.incomparable }}</span>
     {% else %}<span>单份报告 · 未指定对照</span>{% endif %}
   </div>
@@ -80,6 +81,17 @@
         {%- if r['previous'] %}
         <p><b>旧版</b>　{{ r['previous'].advice or '建议未记录' }} · {{ r['previous'].recipient or '对象未记录' }}　
           变化字段 {{ r['previous'].fields|join('、') }}</p>
+        <p>原始建议　{{ r['previous'].raw_advice or '未记录' }} → {{ r['previous'].current_raw_advice or '未记录' }}
+          · 有效建议　{{ r['previous'].advice or '未记录' }} → {{ r['previous'].current_advice or '未记录' }}</p>
+        {% for key, fact in r['previous'].get('facts', {}).items() %}
+        <div data-review-fact="{{ key }}"><b>{{ fact.label }}</b>　{{ fact.old_text }} → {{ fact.new_text }}
+          {% for side, label in (("old", "旧版"), ("new", "当前")) if fact.get(side + "_basis") %}
+          <div>{{ label }}　<code>{{ fact[side + "_basis"] }}</code>
+            {% for reason in fact[side + "_reasons"] %} · {{ gap_labels.get(reason, reason) }}{% endfor %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endfor %}
         {% endif %}
         {% if r['shape_uncertain'] %}<p class="rev-warn">标的形态存疑，先核实它是否确为地址。</p>{% endif %}
         {% if r['sni_masquerade'] %}<p class="rev-warn">存在借用 SNI 的迹象。请核实实际地址与端口，勿向被借用域名持有方发函。</p>{% endif -%}

@@ -40,6 +40,44 @@ def _assert_exits(data: dict, expected: bool) -> None:
     assert "example.test" not in str(result) and "测试网络服务商" not in str(result)
 
 
+@pytest.mark.parametrize("case,valid", [
+    ("conflict", False), ("legacy", False), ("overflow", False), ("unrelated", True), ("independent", True),
+])
+def test_rejected_observations_do_not_resurface_in_review_or_letters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, valid: bool,
+) -> None:
+    from fxapk.core.diff import diff_reports
+
+    monkeypatch.syspath_prepend(str(Path("plugins/fxapk-mcp/src").resolve()))
+    before = captured(tmp_path)
+    after = deepcopy(before)
+    meta = after["meta"]
+    obs, = meta["runtime_observations"]
+    ep, = after["endpoints"]
+    if case == "legacy":
+        meta["runtime_observations_truncated"] = True
+    elif case in ("overflow", "unrelated"):
+        target = ep["value"] if case == "overflow" else "other.example.test"
+        meta["runtime_observation_overflow"] = {"affected_targets": [[ep["kind"], target]]}
+    else:
+        cap = obs["capture_ref"]
+        if case == "independent":
+            cap = "capture:" + "d" * 64
+            meta["runtime_observations"].insert(0, {**obs, "capture_ref": cap})
+        ep["enrichment"]["runtime_observation_conflicts"] = [cap]
+    _assert_exits(after, valid)
+    row, = review_leads(after)["items"]
+    assert row["claims"]["consumed"] and row["claims"]["draft_eligible"]
+    assert row["claims"]["contacted"] is valid
+    delta = diff_reports(before, after)["leads"]
+    assert delta["counts"]["unchanged"] == int(valid)
+    if not valid:
+        change, = delta["changed"]
+        assert set(change["fields"]) == {"review_contacted", "review_bidirectional"}
+        reason = "observation_conflict" if case == "conflict" else "observation_unconfirmed"
+        assert reason in change["fields"]["review_contacted"]["new_reasons"]
+
+
 def test_every_exit_recomputes_facts_without_weakening_independent_letter(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(Path("plugins/fxapk-mcp/src").resolve()))
     data = captured(tmp_path)
