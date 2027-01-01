@@ -50,7 +50,7 @@ def report_base(apk_path: str, package_name: str = "") -> str:
     """报告文件名 base：APK 文件名去后缀并清理；空/异常 → 清理后的 package_name
     → 再回退 ``"report"``。**绝不抛**，永远返回非空合法 base。
 
-    - APK 去后缀用 ``Path(apk_path).stem``（``demo.apk`` → ``demo``，``a.b.apk`` → ``a.b``）。
+    - 只去掉最后一个后缀（``a.b.apk`` → ``a.b``），首尾的点不作为后缀分隔符。
     - 多重回退保证：哪怕 apk 名清理后全空、包名也空，仍返回 ``"report"``。
 
     Args:
@@ -61,9 +61,10 @@ def report_base(apk_path: str, package_name: str = "") -> str:
         非空、Windows 安全的文件名 base（不含扩展名）。
     """
     try:
-        stem = Path(apk_path).stem if apk_path else ""
+        name = Path(apk_path).name if apk_path else ""
+        dot = name.rfind(".")
+        stem = name[:dot] if 0 < dot < len(name) - 1 else name
     except Exception:
-        # Path 对极端非法路径（如含 NUL）可能抛 ValueError 等，吞掉走回退。
         stem = ""
     for candidate in (stem, package_name):
         base = sanitize_base(candidate or "")
