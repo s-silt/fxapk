@@ -159,8 +159,9 @@ class RuntimeReview:
                     conflicts.add("bridge_scope_mismatch")
                     continue
                 facts["bridge_called" if kind == "call" else "bridge_registered"] = True
-                events.append({"kind": kind, "round": rec["round"], "variant": rec["runtime_variant"],
-                               "capture_ref": cap, "pointer": mapping(ref.get("locator")).get("json_pointer")})
+                if len(events) < 128:
+                    events.append({"kind": kind, "round": rec["round"], "variant": rec["runtime_variant"],
+                                   "capture_ref": cap, "pointer": mapping(ref.get("locator")).get("json_pointer")})
             if not facts["bridge_called"]:
                 gaps.add("bridge_call_missing")
             return facts, events, conflicts
@@ -208,6 +209,10 @@ class RuntimeReview:
                                "variant": rec["runtime_variant"], "capture_ref": cap, "flow": flow})
         if mapping(endpoint.get("enrichment")).get("config_runtime_bindings") and not facts["consumed"]:
             gaps.add("consumption_missing")
-        if (observations or links) and not facts["bidirectional"]:
-            gaps.add("bidirectional_missing")
+        if not facts["bidirectional"]:
+            if admitted and gaps.intersection({"runtime_limit", "binding_limit", "observation_limit", "flow_limit"}):
+                facts["bidirectional_incomplete"] = True
+                gaps.add("bidirectional_incomplete")
+            elif observations or links:
+                gaps.add("bidirectional_missing")
         return facts, events, conflicts

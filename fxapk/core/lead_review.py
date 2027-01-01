@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from typing import Any
 
 from fxapk.core.admission import evaluate_evidence
@@ -58,7 +59,36 @@ def _identity(lead: Row, endpoint: Row) -> tuple[bool, str]:
     return decision.get("operator_identity_asserted") is True, str(decision["actionability"])
 
 
-def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str, context: Any) -> Row:
+def _references(raw: Row, effective: list[Row], related: list[Row], package: str) -> Iterator[tuple[Row, bool, str, str]]:
+    refs = rows(raw.get("source_refs"))
+    admitted = {digest(ref, allow_nan=True): ref for ref in effective}
+    known: set[str] = set()
+    parent = ""
+    if package:
+        from fxapk.core.phase2.inventory import _stable_parent_id
+
+        identity = _stable_parent_id("leads", raw)
+        parent = identity[0] if identity else ""
+    for ref in refs:
+        token = digest(ref, allow_nan=True)
+        known.add(token)
+        yield ref, token in admitted, "leads", parent
+    if admitted.keys() <= known:
+        return
+    owners = {}
+    if package and len(refs) < MAX_REFS:
+        for target in related:
+            owner = _stable_parent_id("endpoints", target)
+            if owner:
+                for ref in rows(target.get("evidences")):
+                    owners[digest(ref, allow_nan=True)] = owner[0]
+    for token, ref in admitted.items():
+        if token not in known:
+            yield ref, True, "endpoints", owners.get(token, "")
+
+
+def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str, context: Any,
+          match_evidence_id: str | None) -> Row | None:
     from fxapk.report.letters import _is_actionable
 
     meta = mapping(report.get("meta"))
@@ -68,82 +98,65 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
     relevant = {"meta": meta, "endpoints": related}
     projected = project_serialized_lead(relevant, raw)
     effective = rows(projected.get("source_refs"))
-    refs = rows(raw.get("source_refs"))
-    known: set[str] = set()
-    admitted: set[str] = set()
-    combined: list[tuple[str, Row]] = []
-    for ref in refs:
-        token = digest(ref, allow_nan=True)
-        known.add(token)
-        if len(combined) < MAX_REFS:
-            combined.append((token, ref))
-    source_count = len(refs)
-    for ref in effective:
-        token = digest(ref, allow_nan=True)
-        admitted.add(token)
-        if token not in known:
-            source_count += 1
-            if len(combined) < MAX_REFS:
-                combined.append((token, ref))
-    parent = ""
-    owners = {}
-    if package:
-        from fxapk.core.phase2.inventory import _stable_parent_id
-
-        identity = _stable_parent_id("leads", raw)
-        parent = identity[0] if identity else ""
-        if source_count > len(refs):
-            for target in related:
-                owner = _stable_parent_id("endpoints", target)
-                if owner:
-                    for ref in rows(target.get("evidences")):
-                        owners[digest(ref, allow_nan=True)] = owner[0]
     sources: list[Row] = []
-    methods: list[Row] = []
+    source_count = 0
+    groups: set[str] = set()
+    matched = match_evidence_id is None
+    methods_by_key: dict[str, Row] = {}
     gaps: set[str] = set()
-    eligible: list[Row] = []
     if not sample:
         gaps.add("sample_missing")
-    if source_count > MAX_REFS:
-        gaps.add("reference_limit")
-    for token, ref in combined:
-        active = token in admitted
+    for ref, active, owner_kind, owner_id in _references(raw, effective, related, package):
+        source_count += 1
         state = receipt_status(report, value, ref)
         if state in ("receipt_mismatch", "unverified_receipt"):
             gaps.add(state)
         if state == "exact" and evaluate_evidence(ref, "dex_query").state == "allowed":
             origin = mapping(ref.get("provenance"))
             detail = mapping(ref.get("locator"))
-            methods.append({
+            method = {
                 "kind": "exact", "method": detail.get("method_descriptor"), "location": ref.get("location"),
                 "dex": {k: origin.get(k) for k in ("member_path", "member_ordinal", "member_sha256")},
                 "receipt": origin.get("receipt_id"), "binding": origin.get("method_binding"),
                 "offset": detail.get("instruction_offset"), "unit": detail.get("offset_unit"),
-            })
+            }
+            key = digest(method)
+            if len(methods_by_key) < MAX_REFS:
+                methods_by_key[key] = method
+            elif key not in methods_by_key:
+                gaps.add("method_limit")
         elif state == "exact":
             state = "reference_only"
-        if active:
-            eligible.append(ref)
-        owner_kind, owner_id = ("leads", parent) if token in known else ("endpoints", owners.get(token, ""))
-        source = _source(ref, state or ("admitted" if active else "reference_only"), package, owner_kind, owner_id)
+        visible = source_count <= MAX_REFS
+        source = _source(ref, state or ("admitted" if active else "reference_only"),
+                         package if visible else "", owner_kind, owner_id)
+        if source["evidence_id"] == match_evidence_id:
+            matched = True
         if not source["identity_consistent"]:
             gaps.add("evidence_id_mismatch")
-        sources.append(source)
+        if source["scope"] != "case_evidence":
+            gaps.add("reference_only")
+        if source["state"] in ("admitted", "exact"):
+            groups.add(source["group"])
+        if visible:
+            sources.append(source)
+    if not matched:
+        return None
+    if source_count > MAX_REFS:
+        gaps.add("reference_limit")
     if not effective:
         gaps.add("no_admitted_source")
-    if any(s["scope"] != "case_evidence" for s in sources):
-        gaps.add("reference_only")
     indexed, issues = method_context(meta, value)
     if effective:
-        methods.extend(indexed)
+        methods_by_key.update((digest(r), r) for r in indexed)
+    methods = list(methods_by_key.values())
     gaps.update(g for g in issues if g != "no_index_link" or not methods)
-    methods = list({digest(r): r for r in methods}.values())
     exact = any(r["kind"] == "exact" for r in methods)
     static = any(not str(r.get("source", "")).startswith("runtime") and r.get("source") != "static-dex-xref"
-                 for r in eligible)
+                 for r in effective)
     subject_verified, readiness = _identity(projected, endpoint) if effective else (False, "insufficient_evidence")
     draft = _is_actionable(projected)
-    facts, events, conflicts = context.resolve(value, endpoint, eligible, gaps)
+    facts, events, conflicts = context.resolve(value, endpoint, effective, gaps)
     claims = {
         "declaration": bool(static), "reference": "exact" if exact else "method_context" if methods else "missing",
         **facts, "advice": projected.get("advice") == ADVICE_INVESTIGATE,
@@ -161,14 +174,15 @@ def _item(report: Row, raw: Row, endpoint: Row, related: list[Row], package: str
         "role": projected.get("recipient_role") or projected.get("role") or projected.get("subject_role"),
         "requests": projected.get("evidence_to_obtain") if isinstance(projected.get("evidence_to_obtain"), list) else [],
         "advice": projected.get("advice"), "readiness": readiness, "claims": claims,
-        "sources": sources, "source_groups": len({s["group"] for s in sources if s["state"] in ("admitted", "exact")}),
+        "sources": sources, "source_groups": len(groups),
         "methods": methods, "observations": events, "conflicts": sorted(conflicts), "gaps": sorted(gaps),
-        "source_count": source_count, "sources_omitted": source_count - len(combined),
+        "source_count": source_count, "sources_omitted": source_count - len(sources),
         "shape_uncertain": bool(raw.get("shape_uncertain")), "sni_masquerade": bool(raw.get("sni_masquerade")),
     }
 
 
-def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False) -> Row:
+def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False,
+                 match_evidence_id: str | None = None) -> Row:
     from fxapk.core.runtime_links import RuntimeReview
 
     meta = mapping(report.get("meta"))
@@ -182,7 +196,7 @@ def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False) 
             related.setdefault(normalized, []).append(ep)
     context = RuntimeReview(view)
     result: list[Row] = []
-    omitted = 0
+    selected = 0
     for raw in rows(view.get("leads")):
         category, value = raw.get("category"), raw.get("value")
         if not isinstance(category, str) or not isinstance(value, str):
@@ -191,17 +205,20 @@ def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False) 
         endpoint = matches[0] if len(matches) == 1 else {}
         if not (all_leads or _target(raw, endpoint) or context.contains(value)):
             continue
-        if len(result) >= MAX_LEADS:
-            omitted += 1
+        selected += 1
+        if selected > MAX_LEADS:
             continue
         normalized = _network_key(category, value)
-        item = _item(view, raw, endpoint, related.get(normalized, []) if normalized else [], package_id, context)
+        item = _item(view, raw, endpoint, related.get(normalized, []) if normalized else [],
+                     package_id, context, match_evidence_id)
+        if item is None:
+            continue
         if all_leads and type(raw.get("_review_order")) is int:
             item["_review_order"] = raw["_review_order"]
         if len(matches) > 1:
             item["conflicts"].append("ambiguous_endpoint")
         result.append(item)
-    return {"schema": "lead-review/1", "items": result, "omitted": omitted,
+    return {"schema": "lead-review/1", "items": result, "omitted": max(0, selected - MAX_LEADS),
             "quality": context.quality, "counts": dict(Counter(r["claims"]["reference"] for r in result))}
 
 

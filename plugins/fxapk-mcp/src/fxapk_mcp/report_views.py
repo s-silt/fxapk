@@ -382,11 +382,18 @@ def project_evidence_slice(report: Mapping[str, Any], *, evidence_id: object) ->
 
     reviewed: list[dict[str, Any]] = []
     if not scan_truncated:
+        from inspect import signature
+
         from fxapk.core.lead_review import compact, review_leads
 
-        for row in review_leads(dict(report))["items"]:
-            if not any(source["evidence_id"] == eid for source in row["sources"]):
-                continue
+        can_match = "match_evidence_id" in signature(review_leads).parameters
+        review = review_leads(dict(report), match_evidence_id=eid) if can_match else review_leads(dict(report))
+        truncated = truncated or bool(review["omitted"])
+        for row in review["items"]:
+            if not can_match:
+                truncated = truncated or bool(row["sources_omitted"])
+                if not any(source["evidence_id"] == eid for source in row["sources"]):
+                    continue
             if len(reviewed) >= MAX_EVIDENCE_MATCHES:
                 truncated = True
                 break

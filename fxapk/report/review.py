@@ -15,11 +15,12 @@ CHANGE_LABELS = {
 GAP_LABELS = {
     "evidence_id_mismatch": "来源编号与位置不符", "capture_scope_mismatch": "采集来源或范围不符",
     "sample_missing": "缺样本指纹", "method_missing": "未定位方法", "partial_index": "索引仅部分覆盖",
-    "reference_only": "含参考来源", "reference_limit": "引用已截断", "method_limit": "方法已截断",
+    "reference_only": "含参考来源", "reference_limit": "部分引用未展开", "method_limit": "方法已截断",
     "no_index_link": "无索引定位", "no_admitted_source": "缺可用的本案来源", "operator_unverified": "运营主体待核",
     "receipt_mismatch": "回执与位置不符", "unverified_receipt": "回执未核实", "index_mismatch": "索引不匹配",
     "outside_method": "仅方法外常量", "bridge_call_missing": "缺桥接调用", "query_limit": "查询预算已用尽",
     "consumption_missing": "缺配置消费依据", "bidirectional_missing": "缺同连接双向依据",
+    "bidirectional_incomplete": "双向业务复核未完成",
     "recipient_or_request_missing": "受文对象或事项待核", "flow_mismatch": "流量归属或时间不符",
     "field_scope_mismatch": "字段与运行范围不符", "bridge_scope_mismatch": "桥接与运行范围不符",
     "origin_missing": "字段来源待核", "unrelated_contact": "端点或时段不符", "field_unbound": "字段未绑定",

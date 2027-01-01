@@ -60,7 +60,7 @@
   {% for r in entries -%}
     <details class="review-row" open id="review-{{ r['id'] }}-{{ loop.index }}" data-review-id="{{ r['id'] }}" data-change="{{ r['change']|join(' ') }}" data-advice="{{ r['advice'] or '' }}"
       data-gap="{{ r['gaps']|join(' ') }}{% if r['conflicts'] %} conflict{% endif %}"
-      data-bidirectional="{{ 'yes' if r['claims']['bidirectional'] else 'no' }}"><summary><span class="rev-line"><span class="rev-object"><small>
+      data-bidirectional="{{ 'yes' if r['claims']['bidirectional'] else 'incomplete' if r['claims'].get('bidirectional_incomplete') else 'no' }}"><summary><span class="rev-line"><span class="rev-object"><small>
           {{- r['category'] }} · {{ r['id'][:12] }}</small>
           {% if r['linked'] %}<a class="review-origin" href="#lead-{{ r['position'] }}">查看原值 #{{ r['position'] }}</a>
           {% elif r['historical'] %}<bdi>{{ r['value'] }}</bdi>{% else %}请回查原始 JSON{% endif %}</span>

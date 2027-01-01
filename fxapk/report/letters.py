@@ -1382,6 +1382,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                     f"- 已核运行事实：{'、'.join(supported) or '暂无匹配依据'}\n"
                     f"- 运营主体：{'已核实' if claims['operator_verified'] else '仍待核实'}\n"
                 )
+                if claims.get("bidirectional_incomplete"):
+                    letter["body_md"] += "- 双向业务复核未完成，运行材料检查已达上限。\n"
             out.append(letter)
             emitted_keys.add(dedup_key)
         except Exception:  # 单条套打异常不应炸掉整体；记录后跳过。

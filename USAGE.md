@@ -295,6 +295,13 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 `allowed`、`review` 或 `blocked`。某个值获准不代表同值的其他引用也获准。静态候选不等于
 运行时观测，也不证明业务归属。
 
+`report-review` 每条线索按原序列出前 128 条引用，`sources_omitted` 记录未展开数量。
+事实复核按用途核对全部引用，`source_groups` 按可用依据的来源分组去重。可在原始 JSON
+的 `leads[].source_refs` 和同一网络端点的 `endpoints[].evidences` 回查位置。
+仅有 `reference_limit` 不影响双向业务判定。若运行观测、关联或流量检查达到上限且
+尚未核实同连接双向业务，复核结果会同时标记 `claims.bidirectional=false` 和
+`claims.bidirectional_incomplete=true`。此时仍需复核，不能据此断定没有双向业务。
+
 ### 两组别混淆的字段
 
 - `visibility`（样本内容看不看得见）vs `analysis_status`（工具跑得顺不顺）：分析器全成功与 DEX 是壳、六条结论都不能下可以同时成立。`blocked_claims` 点名哪些结论不能下，`next_actions` 说怎么补。

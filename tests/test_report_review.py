@@ -108,6 +108,186 @@ def test_duplicate_source_and_overflow_visible(tmp_path: Path) -> None:
     assert row["claims"]["bidirectional"] and "reference_limit" in row["gaps"]
 
 
+@pytest.mark.parametrize("count,position", [(128, 128), (129, 1), (129, 129), (132, 2), (132, 132)])
+def test_runtime_reference_order_preserves_facts_and_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int, position: int,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path("plugins/fxapk-mcp/src").resolve()))
+    from fxapk_mcp.report_views import project_evidence_slice
+
+    data = captured(tmp_path)
+    baseline, = review_leads(data, package_id="p")["items"]
+    static, runtime = data["leads"][0]["source_refs"]
+    refs = [static] * (count - 1)
+    refs.insert(position - 1, runtime)
+    data["leads"][0]["source_refs"] = refs
+    original = deepcopy(data)
+    row, = review_leads(data, package_id="p")["items"]
+    assert row["claims"] == baseline["claims"] and row["claims"]["bidirectional"]
+    assert row["observations"] == baseline["observations"] and row["conflicts"] == baseline["conflicts"]
+    assert row["source_groups"] == 2 and row["source_count"] == count and row["sources_omitted"] == count - 128
+    assert row["gaps"] == sorted(baseline["gaps"] + (["reference_limit"] if count > 128 else []))
+    assert row["sources"] == [baseline["sources"][int(r is runtime)] for r in refs[:128]]
+    _assert_exits(data, True)
+    plain = to_dict(report_from_dict(data))
+    eid = plain["leads"][0]["source_refs"][position - 1]["evidence_id"]
+    result = project_evidence_slice(plain, evidence_id=eid)
+    assert result["status"] == "ok" and result["match_count"] == 1
+    assert result["lead_review"] == plain["meta"]["lead_review"]["items"]
+    assert result["lead_review"][0]["source_groups"] == 2 and runtime["location"] not in str(result)
+    assert data == original
+
+
+def test_inherited_runtime_after_display_limit_stays_linked_until_withdrawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path("plugins/fxapk-mcp/src").resolve()))
+    from fxapk_mcp.report_views import project_evidence_slice
+
+    data = captured(tmp_path)
+    static, runtime = data["leads"][0]["source_refs"]
+    data["leads"][0]["source_refs"] = [static] * 128
+    data["endpoints"][0]["evidences"] = [runtime]
+    plain = to_dict(report_from_dict(data))
+    ref, = plain["endpoints"][0]["evidences"]
+    eid = ref["evidence_id"]
+    row, = review_leads(plain)["items"]
+    assert row["claims"]["bidirectional"] and row["source_groups"] == 2
+    assert row["sources_omitted"] == 1 and all(s["collection"] == "leads" for s in row["sources"])
+    assert project_evidence_slice(plain, evidence_id=eid)["lead_review"] == plain["meta"]["lead_review"]["items"]
+    plain["endpoints"][0]["evidences"].clear()
+    assert project_evidence_slice(plain, evidence_id=eid)["status"] == "not_found"
+    _assert_exits(plain, False)
+
+
+@pytest.mark.parametrize("fault", ["uid", "split", "generation", "reference", "unrelated"])
+def test_hidden_reference_cannot_bypass_flow_or_scope_checks(tmp_path: Path, fault: str) -> None:
+    data = captured(tmp_path)
+    static, runtime = data["leads"][0]["source_refs"]
+    data["leads"][0]["source_refs"] = [static] * 128 + [runtime]
+    flows = data["meta"]["runtime_observations"][0]["runtime"]["review_flows"]
+    flow, = flows
+    if fault == "uid":
+        flow["uid"] += 1
+    elif fault == "split":
+        flows[:] = [{**flow, "in_payload": False}, {**flow, "out_payload": False}]
+    elif fault == "generation":
+        flow["same_connection"] = False
+    elif fault == "reference":
+        runtime["scope"] = "batch_reference"
+    else:
+        runtime["location"] += "-other"
+    row, = review_leads(data)["items"]
+    assert not row["claims"]["bidirectional"] and "bidirectional_missing" in row["gaps"]
+    assert row["claims"]["contacted"] is (fault in ("split", "generation"))
+    assert row["claims"]["declaration"] and row["claims"]["draft_eligible"]
+    assert row["source_groups"] == (1 if fault == "reference" else 2)
+    letter, = build_letters(data)
+    assert "双向业务" not in letter["body_md"] and not letter["lead_review"]["claims"]["bidirectional"]
+
+
+def test_runtime_tail_mcp_matches_coordinates_and_respects_scan_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path("plugins/fxapk-mcp/src").resolve()))
+    from fxapk_mcp.report_views import project_evidence_slice
+
+    plain = to_dict(report_from_dict(captured(tmp_path)))
+    static, runtime = plain["leads"][0]["source_refs"]
+    eid = runtime["evidence_id"]
+    plain["leads"][0]["source_refs"] = [static] * 128 + [{**runtime, "location": "other"}]
+    result = project_evidence_slice(plain, evidence_id=eid)
+    assert result["match_count"] == 1 and "lead_review" not in result
+    plain["leads"][0]["source_refs"] = [static] * 999 + [runtime]
+    result = project_evidence_slice(plain, evidence_id=eid)
+    assert result["status"] == "ok" and result["lead_review"][0]["claims"]["bidirectional"]
+    plain["leads"][0]["source_refs"].append(static)
+    result = project_evidence_slice(plain, evidence_id=eid)
+    assert result["status"] == "partial" and result["truncated"] and "lead_review" not in result
+
+
+@pytest.mark.parametrize("limit", ["flow_limit", "observation_limit", "runtime_limit", "binding_limit"])
+def test_real_runtime_scan_limit_marks_unfinished_without_erasing_positive_proof(tmp_path: Path, limit: str) -> None:
+    data = captured(tmp_path)
+    meta = data["meta"]
+    observations = meta["runtime_observations"]
+    obs, = observations
+    flows = obs["runtime"]["review_flows"]
+    good, = flows
+    single = {**good, "in_payload": False}
+    if limit == "flow_limit":
+        flows[:] = [single] * 128 + [good]
+    elif limit == "observation_limit":
+        weak = {**obs, "runtime": {**obs["runtime"], "review_flows": [single]}}
+        observations[:] = [weak] * 128 + [obs]
+    elif limit == "runtime_limit":
+        meta["runtime_observation_overflow"] = True
+        flows[:] = [single]
+    else:
+        bindings = data["endpoints"][0]["enrichment"]["config_runtime_bindings"]
+        bindings.extend([bindings[0]] * 128)
+        flows[:] = [single]
+    row, = review_leads(data)["items"]
+    assert limit in row["gaps"] and "bidirectional_missing" not in row["gaps"]
+    assert not row["claims"]["bidirectional"] and row["claims"]["bidirectional_incomplete"]
+    plain = to_dict(report_from_dict(data))
+    assert plain["meta"]["lead_review"]["items"][0]["claims"] == row["claims"]
+    assert build_digest(plain)["lead_review"]["items"][0]["claims"] == row["claims"]
+    page = render_to_string(report_from_dict(plain))
+    assert 'data-bidirectional="incomplete"' in page and "双向业务复核未完成" in page
+    letter, = build_letters(plain)
+    assert "双向业务复核未完成" in letter["body_md"] and letter["lead_review"]["claims"] == row["claims"]
+    flows[0] = good
+    observations[0] = obs
+    row, = review_leads(data)["items"]
+    assert limit in row["gaps"] and row["claims"]["bidirectional"]
+    assert not row["claims"].get("bidirectional_incomplete")
+
+
+def test_late_method_still_requires_a_bound_receipt(tmp_path: Path) -> None:
+    from tests.test_lead_review import imported
+
+    data = imported(tmp_path)
+    lead = data["leads"][0]
+    runtime, exact = lead["source_refs"]
+    lead["source_refs"] = [runtime] * 128 + [exact]
+    row = review_leads(data)["items"][0]
+    assert row["claims"]["reference"] == "exact" and "hasValue" in row["methods"][0]["method"]
+    exact["locator"]["instruction_offset"] = 333
+    row = review_leads(data)["items"][0]
+    assert row["claims"]["reference"] == "missing" and "receipt_mismatch" in row["gaps"]
+
+
+def test_late_declaration_and_bridge_call_preserve_binding_and_event_limit() -> None:
+    from tests.test_runtime_links import bridge
+
+    data = bridge()
+    lead = data["leads"][0]
+    call, = lead["source_refs"]
+    lead["source_refs"] = [call] * 130 + [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}]
+    row, = review_leads(data)["items"]
+    assert row["claims"]["declaration"] and row["claims"]["bridge_called"] and len(row["observations"]) == 128
+    lead["source_refs"] = [lead["source_refs"][-1]] * 128 + [call]
+    row, = review_leads(data)["items"]
+    assert row["claims"]["bridge_called"] and len(row["observations"]) == 1 and row["source_groups"] == 2
+    call["locator"]["json_pointer"] = "/wrong"
+    row, = review_leads(data)["items"]
+    assert not row["claims"]["bridge_called"] and "bridge_scope_mismatch" in row["conflicts"]
+
+
+def test_hidden_references_group_by_artifact_after_admission(tmp_path: Path) -> None:
+    data = captured(tmp_path)
+    static, runtime = data["leads"][0]["source_refs"]
+    static["provenance"] = {"artifact_sha256": "b" * 64}
+    related = {**static, "location": "classes2.dex"}
+    weak = {**runtime, "scope": "batch_reference", "provenance": {"artifact_sha256": "c" * 64}}
+    for refs in ([weak, related] + [static] * 128 + [runtime], [runtime] + [static] * 128 + [related, weak]):
+        data["leads"][0]["source_refs"] = refs
+        row, = review_leads(data)["items"]
+        assert row["source_groups"] == 2 and row["sources_omitted"] == 3
+        assert row["claims"]["bidirectional"] and "reference_only" in row["gaps"]
+
+
 def test_comparison_with_duplicate_roles_removed_and_incomparable_objects() -> None:
     from fxapk.report.review import build_review
     from tests.test_lead_changes import lead, report
@@ -222,7 +402,9 @@ def test_review_keeps_repeated_sources_in_order_and_counts_omitted() -> None:
     row, = review_leads(data, all_leads=True, package_id="p")["items"]
     assert row["source_count"] == MAX_REFS + 2 and row["sources_omitted"] == 2
     assert [r["location"] for r in row["sources"]] == [r["location"] for r in item["source_refs"][:MAX_REFS]]
-    assert row["source_groups"] == MAX_REFS - 1
+    assert MAX_REFS == 128
+    assert len({s["group"] for s in row["sources"]}) == MAX_REFS - 1
+    assert row["source_groups"] == MAX_REFS + 1
     assert row["sources"][0]["candidate_id"] and row["sources"][0] == row["sources"][1]
     assert all(s["candidate_id"] is None for s in plain["sources"])
     for source in row["sources"]:
