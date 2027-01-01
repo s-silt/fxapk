@@ -282,3 +282,126 @@ def test_repeat_preserves_shared_gaps_outside_changes(tmp_path: Path) -> None:
     assert all(case["changes"] == [] for case in result["samples"])
     assert {reason for case in result["samples"] for row in case["shared_gaps"]
             for reason in row["signals"]} == {"missed_both", "abstained"}
+
+
+def _ranked_leads(rank: int, recipient: str = "provider A") -> list[dict]:
+    rows = [lead(f"filler{i}", ADVICE_INVESTIGATE) for i in range(11)]
+    rows.insert(rank - 1, lead("only", ADVICE_INVESTIGATE, recipient))
+    return [dict(row, predicted_ownership=A, evidence_to_obtain=["测试记录"]) for row in rows]
+
+
+def _ranked_pair(root: Path, base: list[dict], candidate: list[dict], *, offline_only: bool = False) -> dict:
+    args = pair_args(root)
+    runs = json.loads((root / "runs").read_bytes())
+    for entry in runs["entries"]:
+        sample, mode, side = entry["sample_sha256"], entry["mode"], entry["side"]
+        rows = [dict(lead("only", ADVICE_INVESTIGATE), predicted_ownership=A)]
+        if sample == X:
+            rows = candidate if side == "candidate" and (mode == "offline" or not offline_only) else base
+        payload = report(rows, version="1" if side == "base" else "2", sample=sample)
+        if mode == "supplemented":
+            payload["meta"]["run_id"] = "extra"
+        path = _json(root / f"{sample[0]}-{mode}-{side}", payload)
+        entry.update(status="complete", report=path.name, sha256=digest(path))
+    _json(root / "runs", runs)
+    _run(*args)
+    return json.loads((root / "result").read_bytes())
+
+
+@pytest.mark.parametrize("rank,wrong", [(1, True), (10, True), (11, True), (12, True), (11, False)])
+def test_pair_checks_wrong_recipients_at_every_rank(tmp_path: Path, rank: int, wrong: bool) -> None:
+    from fxapk.report.letters import build_letters
+
+    recipient = "provider B" if wrong else "provider A"
+    result = _ranked_pair(tmp_path, _ranked_leads(rank), _ranked_leads(rank, recipient))
+    assert result["real_effect"] == {"status": "synthetic", "improvement": None}
+    assert result["engineering"]["incomplete_runs"] == 0
+    assert result["engineering"]["new_wrong_recipients"] == (2 if wrong else 0)
+    assert result["engineering"]["status"] == ("review" if wrong else "pass")
+    assert "provider B" not in str(result) and ".example.test" not in str(result)
+    cases = {s["mode"]: s for s in result["samples"] if s["sample_sha256"] == X}
+    assert set(cases) == {"offline", "supplemented"}
+    ids = set()
+    for mode, case in cases.items():
+        payload = json.loads((tmp_path / f"a-{mode}-candidate").read_bytes())
+        drafts = build_letters(payload)
+        assert len(drafts) == 12
+        draft, = [d for d in drafts if d["target"] == "only.example.test"]
+        assert draft["recipient"] == recipient and recipient in draft["body_md"]
+        current = case["candidate"]
+        assert len(current["rows"]) == 10
+        assert len(current["missed"]) == (1 if rank <= 10 else 2)
+        for name, size in (("top5", 5), ("primary", 10), ("all", 12)):
+            metrics = current[name]["metrics"]
+            assert case["base"][name]["metrics"]["wrong_recipient"] == 0
+            assert metrics["selected"] == size and metrics["returned"] == 12
+            assert metrics["wrong_recipient"] == int(wrong and rank <= size)
+            assert current[name]["ratios"]["target_recall"] == {"numerator": int(rank <= size), "denominator": 2}
+        assert len(case["shared_gaps"]) == 1
+        assert case["shared_gaps"][0]["signals"] == ["missed_both"]
+        if wrong:
+            change, = case["changes"]
+            assert change["signals"] == ["new_wrong_recipient"]
+            assert change["old"]["rank"] == change["new"]["rank"] == rank
+            assert change["old"]["recipient"] == "hit" and change["new"]["recipient"] == "wrong"
+            assert change["new"]["recipient_ref"] == actor_ref("DOMAIN", "recipient", "provider B")
+            ids.add(change["id"])
+        else:
+            assert not case["changes"]
+    assert len(ids) == int(wrong)
+
+
+def test_pair_tail_errors_cannot_cancel_across_targets_or_modes(tmp_path: Path) -> None:
+    base, candidate = _ranked_leads(11, "provider B"), _ranked_leads(11)
+    for rows, party in ((base, "provider A"), (candidate, "provider B")):
+        rows[-1].update(value="missed.example.test", where_to_request=party)
+    result = _ranked_pair(tmp_path, base, candidate, offline_only=True)
+    cases = {s["mode"]: s for s in result["samples"] if s["sample_sha256"] == X}
+    case = cases["offline"]
+    assert case["base"]["all"]["metrics"]["wrong_recipient"] == 1
+    assert case["candidate"]["all"]["metrics"]["wrong_recipient"] == 1
+    assert not cases["supplemented"]["changes"]
+    assert {r["new"]["rank"]: r["signals"] for r in case["changes"]} == {11: [], 12: ["new_wrong_recipient"]}
+    assert result["engineering"]["new_wrong_recipients"] == 1
+    assert result["engineering"]["status"] == "review"
+
+
+def test_pair_tail_keeps_owner_subject_and_target_losses_visible(tmp_path: Path) -> None:
+    base, candidate = _ranked_leads(11), _ranked_leads(11)
+    base[-1]["value"] = "missed.example.test"
+    candidate.pop()
+    candidate[-1].update(predicted_ownership=B, subject="other holder")
+    result = _ranked_pair(tmp_path, base, candidate, offline_only=True)
+    engineering = result["engineering"]
+    assert engineering["status"] == "review"
+    assert engineering["lost_targets"] == engineering["new_wrong_subjects"] == 1
+    assert engineering["new_ownership_errors"] == 1 and engineering["lost_confirmed_owners"] == 2
+    assert engineering["new_wrong_recipients"] == 0
+    case, = [s for s in result["samples"] if s["sample_sha256"] == X and s["mode"] == "offline"]
+    changes = {row["old"]["rank"]: row for row in case["changes"]}
+    assert set(changes[11]["signals"]) == {"known_owner_lost", "new_ownership_error", "new_wrong_subject"}
+    assert set(changes[12]["signals"]) == {"known_owner_lost", "target_lost"}
+    assert not changes[12]["new"] and not case["shared_gaps"]
+
+
+def test_pair_moving_existing_error_into_top_ten_does_not_create_another(tmp_path: Path) -> None:
+    result = _ranked_pair(tmp_path, _ranked_leads(11, "provider B"), _ranked_leads(10, "provider B"))
+    for mode in ("offline", "supplemented"):
+        summary = result["groups"][mode]["overall"]
+        assert summary["primary"]["base"]["wrong_recipient"] == 0
+        assert summary["primary"]["candidate"]["wrong_recipient"] == 1
+        assert summary["all"]["base"]["wrong_recipient"] == summary["all"]["candidate"]["wrong_recipient"] == 1
+    assert result["engineering"]["new_wrong_recipients"] == result["engineering"]["added_targets"] == 0
+
+
+def test_pair_tail_replacing_one_wrong_recipient_with_another_requires_review(tmp_path: Path) -> None:
+    result = _ranked_pair(
+        tmp_path, _ranked_leads(11, "provider B"), _ranked_leads(11, "provider C"), offline_only=True,
+    )
+    case, = [s for s in result["samples"] if s["sample_sha256"] == X and s["mode"] == "offline"]
+    change, = case["changes"]
+    assert change["old"]["recipient"] == change["new"]["recipient"] == "wrong"
+    assert change["old"]["recipient_ref"] != change["new"]["recipient_ref"]
+    assert change["signals"] == ["new_wrong_recipient"]
+    assert result["engineering"]["new_wrong_recipients"] == 1
+    assert result["engineering"]["status"] == "review"

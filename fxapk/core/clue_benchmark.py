@@ -109,7 +109,7 @@ def freeze(
 def _score(
     manifest: SplitManifest, labels: RecognitionLabelSet, sample: str, split: str, top_n: int,
     entry: dict, export: Callable[[str], dict],
-) -> dict:
+) -> tuple[dict, dict]:
     state = entry["status"]
     predictions: tuple[CluePrediction, ...] = ()
     if state in ("complete", "partial"):
@@ -122,6 +122,7 @@ def _score(
         predictions = tuple(CluePrediction(**c) for c in data["candidates"])
     resolved = frozenset(r.evidence_ref for r in predictions if r.evidence_ref)
     outputs: dict[str, Any] = {"status": state, "report_sha256": entry.get("sha256")}
+    full: dict[str, Any] = {"status": state}
     for name, n in zip(WINDOWS, (5, top_n, max(len(predictions), 1)), strict=True):
         result = evaluate_clues_v2(
             labels, manifest, split, predictions, sample=sample, top_n=n, layers=LAYERS, resolved=resolved,
@@ -135,7 +136,9 @@ def _score(
         outputs[name] = {k: result[k] for k in ("metrics", "ratios")}
         if name == "primary":
             outputs.update(rows=result["rows"], missed=result["missed"])
-    return outputs
+        elif name == "all":
+            full.update(rows=result["rows"], missed=result["missed"])
+    return outputs, full
 
 
 def _changes(left: dict, right: dict, reviews: dict) -> list[dict]:
@@ -143,7 +146,8 @@ def _changes(left: dict, right: dict, reviews: dict) -> list[dict]:
         return {row["id"]: row for row in side["rows"]}
 
     a, b = index(left), index(right)
-    keys = set(a) | set(b) | set(left["missed"]) | set(right["missed"]) | set(reviews)
+    left_missed, right_missed = set(left["missed"]), set(right["missed"])
+    keys = set(a) | set(b) | left_missed | right_missed | set(reviews)
     changes = []
     for k in sorted(keys):
         old, new = a.get(k, {}), b.get(k, {})
@@ -155,7 +159,7 @@ def _changes(left: dict, right: dict, reviews: dict) -> list[dict]:
         else:
             if before != after:
                 signals.append("true_positive_added" if after else "target_lost")
-            if k in left["missed"] and k in right["missed"]:
+            if k in left_missed and k in right_missed:
                 signals.append("missed_both")
             if old.get("ownership") == "hit" and new.get("ownership") != "hit":
                 signals.append("known_owner_lost")
@@ -163,6 +167,7 @@ def _changes(left: dict, right: dict, reviews: dict) -> list[dict]:
                 signals.append("new_ownership_error")
             if new.get("actionable") and new.get("recipient") == "wrong" and not (
                 old.get("actionable") and old.get("recipient") == "wrong"
+                and old.get("recipient_ref") == new.get("recipient_ref")
             ):
                 signals.append("new_wrong_recipient")
             if old.get("subject") != "wrong" and new.get("subject") == "wrong":
@@ -305,11 +310,14 @@ def compare_runs(
         strata: dict[str, list[dict]] = defaultdict(list)
         for sample, (split, unit) in sorted(expected.items()):
             item: dict[str, Any] = {"sample_sha256": sample, "unit_id": unit, "split": split, "mode": mode}
+            full: dict[str, dict] = {}
             for side in SIDES:
-                item[side] = _score(manifest, labels, sample, split, protocol["top_n"], entries[sample, mode, side], export)
+                item[side], full[side] = _score(
+                    manifest, labels, sample, split, protocol["top_n"], entries[sample, mode, side], export,
+                )
             left, right = item["base"], item["candidate"]
             pair_key = (sample, left["report_sha256"], right["report_sha256"])
-            compared = _changes(left, right, reviews.get(pair_key, {}))
+            compared = _changes(full["base"], full["candidate"], reviews.get(pair_key, {}))
             item["status_changed"] = left["status"] != right["status"]
             item["changes"] = [row for row in compared if row["old"] != row["new"]]
             item["shared_gaps"] = [row for row in compared if row["old"] == row["new"] and row["signals"]]
