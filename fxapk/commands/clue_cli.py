@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -151,7 +152,11 @@ def _reviews(path: Path | None, digest: str | None, versions: dict) -> dict:
             row = change if "category" in change else change.get("new")
             if not isinstance(row, dict) or "category" not in row:
                 raise ValueError("review_not_locatable")
-            ref = clue_ref(sample, row["category"], row["value"])
+            ref = change.get("new_effective", {}).get("instance_ref")
+            if ref is None:
+                ref = clue_ref(sample, row["category"], row["value"])
+            elif not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{64}", ref):
+                raise ValueError("review_not_locatable")
             key = sha256_canonical_json([sample, ref])
             refs = result.setdefault((sample, before, after), {}).setdefault(key, [])
             refs.append({"id": change["id"], "status": change["status"]})

@@ -2138,7 +2138,7 @@ def run(ctx: "AnalysisContext", config: AnalysisConfig) -> Report:
 
 
 def _dedup_leads(leads: list[Lead]) -> list[Lead]:
-    """按 (category, 归一化 value) 全局去重合并 Lead（不同分析器可能各产一条同值线索）。
+    """按 (category, 归一化 value, 受文方) 去重合并 Lead。
 
     合并规则（保首条 + note 留痕）：
     - source_refs：证据并集（重复不是伪造，是多来源佐证）。

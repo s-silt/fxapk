@@ -673,13 +673,16 @@ def _regrade_after_removal(
     leads: list[Lead],
     meta: object,
     affected: set[tuple[str, str]],
-) -> dict[tuple[str, str], Lead]:
-    from fxapk.core.leads import rebuild_after_evidence_removal
+) -> list[Lead | None]:
+    from fxapk.core.leads import rebuild_after_evidence_removal, regrade_instances
 
-    rebuilt = rebuild_after_evidence_removal(
-        endpoints, meta if isinstance(meta, dict) else {}, leads, affected, only_affected=True,
-    )
-    return {_network_key(lead.category.value.lower(), lead.value): lead for lead in rebuilt}
+    context = meta if isinstance(meta, dict) else {}
+    individual = regrade_instances(endpoints, context, leads, affected)
+    keys = [_network_key(lead.category.value.lower(), lead.value) for lead in leads]
+    remaining = affected - {keys[i] for i in individual}
+    rebuilt = rebuild_after_evidence_removal(endpoints, context, leads, remaining, only_affected=True) if remaining else []
+    by_key = {_network_key(lead.category.value.lower(), lead.value): lead for lead in rebuilt}
+    return [individual.get(i, by_key.get(keys[i], row)) for i, row in enumerate(leads)]
 
 
 def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) -> dict[str, Any]:
@@ -777,16 +780,21 @@ def filter_serialized_upload_report(report: dict[str, Any], view: Row | None) ->
                 "endpoints": new_endpoints if new_endpoints is not None else raw_endpoints,
                 "leads": filtered_leads,
             })
-            refreshed = _regrade_after_removal(survivors.endpoints, survivors.leads, raw_meta, affected)
-            for index, item in enumerate(filtered_leads):
-                if not isinstance(item, dict) or item.get("category") not in ("DOMAIN", "IP"):
+            refreshed = iter(_regrade_after_removal(survivors.endpoints, survivors.leads, raw_meta, affected))
+            updated_leads = []
+            for item in filtered_leads:
+                if not isinstance(item, dict):
+                    updated_leads.append(item)
                     continue
-                category = str(item.get("category") or "").strip().lower()
-                value = str(item.get("value") or "")
-                fresh = refreshed.get(_network_key(category, value))
-                if fresh is not None:
-                    filtered_leads[index] = {**item, **_to_jsonable(replace(fresh, value=value))}
+                fresh = next(refreshed)
+                if fresh is None:
                     leads_changed = True
+                    continue
+                if _network_key(fresh.category.value.lower(), fresh.value) in affected:
+                    item = {**item, **_to_jsonable(replace(fresh, value=str(item.get("value") or "")))}
+                    leads_changed = True
+                updated_leads.append(item)
+            filtered_leads = updated_leads
         if leads_changed:
             new_leads = filtered_leads
 
@@ -912,10 +920,10 @@ def filter_upload_report(report: Any, view: Row | None) -> Any:
 
     if affected and filtered_leads:
         refreshed = _regrade_after_removal(candidate_endpoints, filtered_leads, raw_meta, affected)
-        for index, lead in enumerate(filtered_leads):
-            fresh = refreshed.get(_network_key(lead.category.value.lower(), lead.value))
-            if fresh is not None:
-                filtered_leads[index] = replace(fresh, value=lead.value)
+        filtered_leads = [
+            replace(fresh, value=lead.value) for lead, fresh in zip(filtered_leads, refreshed, strict=True)
+            if fresh is not None
+        ]
     if endpoints_copy is not None:
         return replace(report, leads=filtered_leads, endpoints=endpoints_copy)
     return replace(report, leads=filtered_leads)

@@ -15,9 +15,13 @@ ADVICE = (ADVICE_INVESTIGATE, ADVICE_REVIEW, ADVICE_SKIP)
 EXTERNAL = ("gold_external", "adversarial")
 
 
-def clue_ref(sample: str, category: str, value: str) -> str:
+def clue_ref(sample: str, category: str, value: str, *, anchors: tuple[str, ...] | None = None) -> str:
     if not all(isinstance(s, str) and s.strip() for s in (sample, category, value)):
         raise ValueError("identity_invalid")
+    if anchors is not None:
+        from fxapk.core.observations import instance_ref
+
+        return instance_ref(sample, category, value, anchors)
     return sha256_canonical_json(["clue-v2", sample, category, value])
 
 

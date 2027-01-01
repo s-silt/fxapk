@@ -625,6 +625,7 @@ def _render_template(template: Any, report: Report, review: dict[str, Any] | Non
     from fxapk.core.admission import admitted_refs
     from fxapk.core.evidence_scope import (
         evidence_identity,
+        lead_evidence_context,
         project_serialized_closure,
         serialized_lead_case_evidence_refs,
     )
@@ -673,10 +674,11 @@ def _render_template(template: Any, report: Report, review: dict[str, Any] | Non
         ],
     }
     serialized_projection["meta"] = meta_map
+    lead_context = lead_evidence_context(serialized_projection)
     for lead, serialized_lead in zip(
         report.leads, serialized_projection["leads"], strict=True
     ):
-        refs = serialized_lead_case_evidence_refs(serialized_projection, serialized_lead)
+        refs = serialized_lead_case_evidence_refs(lead_context, serialized_lead)
         admitted = admitted_refs(refs, "lead_priority")
         if admitted and _advice_of(lead) == ADVICE_NEED:
             lead.source_refs = [_evidence_from_dict(ref) for ref in admitted]

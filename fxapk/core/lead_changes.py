@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from fxapk.core.evidence_scope import project_serialized_lead
+from fxapk.core.evidence_scope import lead_evidence_context, project_serialized_lead
 from fxapk.core.lead_review import ReviewIndex
 from fxapk.core.models import ADVICE_INVESTIGATE, ADVICE_REVIEW, ADVICE_SKIP, EvidenceScope
-from fxapk.core.observations import occurrence_id
+from fxapk.core.observations import instance_anchors, lead_anchors
 from fxapk.core.restore import MANUAL_RESTORES_KEY, restore_index, restored_sources_for, strip_restored_downgrades
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 from fxapk.core.visibility import project_saved_java_visibility
@@ -105,24 +105,6 @@ class _Entry:
     review: Callable[[], dict | None] | None = None
 
 
-def _anchors(row: dict) -> tuple[str, ...]:
-    refs = row.get("source_refs")
-    if not isinstance(refs, list):
-        return ()
-    anchors = set()
-    for ref in refs:
-        if not isinstance(ref, dict) or not isinstance(ref.get("source"), str) or not ref["source"].strip():
-            continue
-        try:
-            anchor = occurrence_id(ref)
-        except (TypeError, ValueError) as exc:
-            logger.debug("线索观测坐标无法核验，保留其他来源（%s）", type(exc).__name__)
-            continue
-        if anchor:
-            anchors.add(anchor)
-    return tuple(sorted(anchors))
-
-
 def _project(report: dict, raw: dict, row: dict | None, restored: set[tuple[str, str, str]]) -> dict:
     if row is None:
         return {"state": "withdrawn", "reason": "unbound_upload", "source_refs": [], "advice": None}
@@ -159,11 +141,20 @@ def _entries(report: dict, *, with_review: bool = False) -> list[_Entry]:
     except (TypeError, ValueError, OverflowError):
         return [_Entry(_ordered(row), {"state": "unavailable", "reason": "malformed_evidence"}, ()) for row in rows]
     surviving = {row["_diff_index"]: row for row in view["leads"]}
-    return [
-        _Entry(_ordered(row), _project(view, row, surviving.get(i), restored), _anchors(row),
-               partial(index.item, surviving[i]) if index and i in surviving else None)
-        for i, row in enumerate(rows)
-    ]
+    context = lead_evidence_context(view)
+    instances = instance_anchors(rows, logger)
+    entries = []
+    for i, row in enumerate(rows):
+        current = surviving.get(i)
+        effective = _project(context, row, current, restored)
+        review = None
+        if index and current is not None:
+            review = partial(index.item, current)
+            if ref := index.instance(current):
+                effective["instance_ref"] = ref
+        anchors = instances[id(row)] if id(row) in instances else lead_anchors(row, logger)
+        entries.append(_Entry(_ordered(row), effective, anchors, review))
+    return entries
 
 
 def _advice_counts(entries: Iterable[_Entry]) -> dict[str, int] | None:

@@ -13,8 +13,11 @@ be presented as current-case investigative evidence.
 
 from __future__ import annotations
 
+import json
+from collections import defaultdict
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 from fxapk.core import infra
@@ -25,7 +28,9 @@ from fxapk.core.models import (
     ADVICE_REVIEW,
     DOWNGRADE_EVIDENCE_SCOPE,
     OBSERVED_CONTACT_SOURCES,
+    Endpoint,
     EvidenceScope,
+    Lead,
     VALID_ADVICE,
     effective_advice,
     evidence_source_is_direct,
@@ -87,6 +92,62 @@ def _network_key(kind: object, value: object) -> tuple[str, str] | None:
         return None
 
 
+def _assignment_key(ref: object) -> str:
+    return json.dumps(evidence_identity(ref), sort_keys=True, separators=(",", ":"))
+
+
+def _assigned_refs(leads: list) -> dict[tuple[str, str], set[str]]:
+    groups: dict[tuple[str, str], list[list]] = defaultdict(list)
+    for lead in leads:
+        if isinstance(lead, Lead):
+            key = _network_key(lead.category.value, lead.value)
+            refs = lead.source_refs
+        elif isinstance(lead, Mapping):
+            key = _network_key(lead.get("category"), lead.get("value"))
+            refs = lead.get("source_refs")
+        else:
+            continue
+        if key is not None:
+            groups[key].append(refs if isinstance(refs, list) else [])
+    return {
+        key: {_assignment_key(r) for group in members for r in group}
+        for key, members in groups.items() if len(members) > 1
+    }
+
+
+def shared_endpoints(leads: list[Lead], endpoints: list[Endpoint]) -> list[Endpoint]:
+    """同键多条时，已分配的证据由各条自身提供，端点只补充未分配的证据。"""
+    assigned = _assigned_refs(leads)
+    if not assigned:
+        return endpoints
+    result = []
+    for ep in endpoints:
+        key = _network_key(ep.kind, ep.value)
+        if key in assigned:
+            ep = replace(ep, evidences=[r for r in ep.evidences if _assignment_key(r) not in assigned[key]])
+        result.append(ep)
+    return result
+
+
+def lead_evidence_context(report: Mapping[str, object]) -> dict[str, Any]:
+    leads, endpoints = report.get("leads"), report.get("endpoints")
+    context = {"meta": report.get("meta"), "endpoints": endpoints}
+    if not isinstance(leads, list) or not isinstance(endpoints, list) or not endpoints:
+        return context
+    assigned = _assigned_refs(leads)
+    if not assigned:
+        return context
+    shared = []
+    for ep in endpoints:
+        if isinstance(ep, Mapping) and isinstance(ep.get("evidences"), list):
+            key = _network_key(ep.get("kind"), ep.get("value"))
+            if key in assigned:
+                ep = {**ep, "evidences": [r for r in ep["evidences"] if _assignment_key(r) not in assigned[key]]}
+        shared.append(ep)
+    context["endpoints"] = shared
+    return context
+
+
 def serialized_lead_case_evidence_refs(
     report: Mapping[str, object], lead: Mapping[str, object]
 ) -> list[dict[str, Any]]:
@@ -105,7 +166,7 @@ def serialized_lead_case_evidence_refs(
     wanted = _network_key(lead.get("category"), lead.get("value"))
     if wanted is None:
         return refs
-    raw_endpoints = report.get("endpoints")
+    raw_endpoints = lead_evidence_context(report)["endpoints"]
     if not isinstance(raw_endpoints, list):
         return refs
     seen = {evidence_identity(ref) for ref in refs}
@@ -193,8 +254,9 @@ def project_serialized_leads(report: object) -> list[dict[str, Any]]:
     raw_leads = report.get("leads")
     if not isinstance(raw_leads, list):
         return []
+    context = lead_evidence_context(report)
     return [
-        project_serialized_lead(report, lead)
+        project_serialized_lead(context, lead)
         for lead in raw_leads
         if isinstance(lead, Mapping)
     ]

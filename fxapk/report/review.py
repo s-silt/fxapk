@@ -14,6 +14,7 @@ CHANGE_LABELS = {
     "incomparable": "不可比", "single": "当前报告",
 }
 GAP_LABELS = {
+    "ambiguous_identity": "同一对象缺少可区分的来源，实例待核",
     "evidence_id_mismatch": "来源编号与位置不符", "capture_scope_mismatch": "采集来源或范围不符",
     "sample_missing": "缺样本指纹", "method_missing": "未定位方法", "partial_index": "索引仅部分覆盖",
     "reference_only": "含参考来源", "reference_limit": "部分引用未展开", "method_limit": "方法已截断",

@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from fxapk.core import appframework, exposure, forensic, infra
 from fxapk.core.attribution import classify_network, tenant_distribution_edge
+from fxapk.core.evidence_scope import shared_endpoints
 from fxapk.core.restore import is_restored, restore_index
 from fxapk.core.models import (
     ADVICE_INVESTIGATE,
@@ -276,6 +277,7 @@ def quarantine_reference_only_leads(lead_items: list[Lead], endpoints: list[Endp
     的直接证据兜底。不能给其它类别套用网络端点的值关联，否则同字面但不同语义的
     PAYMENT/CONTACT 等会被错误升级。
     """
+    endpoints = shared_endpoints(lead_items, endpoints)
     direct: set[tuple[str, str]] = {
         (ep.kind, infra.match_key(ep.kind, ep.value))
         for ep in endpoints
@@ -403,6 +405,40 @@ def _remaining_endpoint_context(
     return [ep for ep in context if ep.evidences or (ep.kind, infra.match_key(ep.kind, ep.value)) not in affected]
 
 
+def regrade_instances(
+    endpoints: list[Endpoint], meta: dict, existing: list[Lead], affected: set[tuple[str, str]] | None,
+) -> dict[int, Lead | None]:
+    if len(existing) < 2:
+        return {}
+    groups: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for i, lead in enumerate(existing):
+        if lead.category in (LeadCategory.DOMAIN, LeadCategory.IP):
+            groups[_evidence_removal_key(lead)].append(i)
+    if not any(len(group) > 1 for group in groups.values()):
+        return {}
+    shared = shared_endpoints(existing, endpoints)
+    result: dict[int, Lead | None] = {}
+    for key, group in groups.items():
+        if len(group) < 2:
+            continue
+        for i in group:
+            prior = existing[i]
+            if affected is not None and key not in affected:
+                result[i] = prior
+                continue
+            fresh = rebuild_after_evidence_removal(shared, meta, [prior], {key}, only_affected=True)
+            if fresh:
+                row, = fresh
+                row.value = prior.value
+                row.where_to_request = prior.where_to_request
+                row.evidence_to_obtain = list(prior.evidence_to_obtain)
+                row.subject = prior.subject
+                result[i] = row
+            else:
+                result[i] = None
+    return result
+
+
 def rebuild_after_evidence_removal(
     endpoints: list[Endpoint],
     meta: dict,
@@ -413,6 +449,7 @@ def rebuild_after_evidence_removal(
 ) -> list[Lead]:
     from fxapk.core.web_supplement import clamp_web_only_leads
 
+    individual = regrade_instances(endpoints, meta, existing, affected)
     if affected is not None:
         endpoints = _remaining_endpoint_context(endpoints, meta, existing, affected)
     rebuilt = build_endpoint_leads(
@@ -427,6 +464,13 @@ def rebuild_after_evidence_removal(
     elif not only_affected:
         replaced = affected | {_evidence_removal_key(lead) for lead in rebuilt}
         leads = [lead for lead in existing if _evidence_removal_key(lead) not in replaced]
+    if individual:
+        separate = {_evidence_removal_key(existing[i]) for i in individual}
+        rebuilt = [row for row in rebuilt if _evidence_removal_key(row) not in separate]
+        leads = [row for row in leads if _evidence_removal_key(row) not in separate]
+        leads.extend(row for row in individual.values() if row is not None and (
+            not only_affected or affected is None or _evidence_removal_key(row) in affected
+        ))
     leads.extend(rebuilt)
     _apply_default_advice(leads)
     clamp_web_only_leads(leads)

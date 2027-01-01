@@ -134,8 +134,8 @@ def dedup_endpoints(endpoints: list[Endpoint]) -> list[Endpoint]:
 
 
 def dedup_leads(leads: list[Lead]) -> list[Lead]:
-    """按类别和归一化值去重。档位与降档保持先到者，证据和调取项取并集。"""
-    merged: dict[tuple[LeadCategory, str], Lead] = {}
+    """同一对象、同一受文方合并证据和事项，沿用先到的档位和降档。"""
+    merged: dict[tuple[LeadCategory, str, str], Lead] = {}
     for ld in leads:
         key = _lead_key(ld)
         cur = merged.get(key)
@@ -487,10 +487,10 @@ def _dedupe_evidence(evidences: list[Evidence]) -> list[Evidence]:
 
 
 
-def _lead_key(ld: Lead) -> tuple[LeadCategory, str]:
+def _lead_key(ld: Lead) -> tuple[LeadCategory, str, str]:
     kind = ld.category.value.lower()
     norm = infra.match_key(kind, ld.value) if kind in ("domain", "ip") else ld.value.strip()
-    return (ld.category, norm)
+    return ld.category, norm, (ld.where_to_request or "").strip()
 
 
 def _union_strings(active: object, prior: object) -> list[str] | None:

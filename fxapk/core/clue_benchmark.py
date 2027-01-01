@@ -112,6 +112,7 @@ def _score(
 ) -> tuple[dict, dict]:
     state = entry["status"]
     predictions: tuple[CluePrediction, ...] = ()
+    outputs: dict[str, Any] = {"status": state, "report_sha256": entry.get("sha256")}
     if state in ("complete", "partial"):
         data = export(entry["report"])
         identity = data["sample_sha256"], data["tool_version"], data["ruleset_digest"], data["report_sha256"]
@@ -120,8 +121,15 @@ def _score(
         if data["analysis_status"] != state:
             raise ValueError("analysis_status_mismatch")
         predictions = tuple(CluePrediction(**c) for c in data["candidates"])
+        objects = {b["object_ref"] for b in data.get("bindings", []) if "object_ref" in b}
+        if objects:
+            unbound = objects.intersection(
+                r.clue_ref for r in labels.effective if r.kind == "clue_judgment" and r.layer in LAYERS
+                and r.sample_sha256 in (sample, None)
+            )
+            if unbound:
+                outputs["unbound_object_labels"] = sorted(unbound)
     resolved = frozenset(r.evidence_ref for r in predictions if r.evidence_ref)
-    outputs: dict[str, Any] = {"status": state, "report_sha256": entry.get("sha256")}
     full: dict[str, Any] = {"status": state}
     for name, n in zip(WINDOWS, (5, top_n, max(len(predictions), 1)), strict=True):
         result = evaluate_clues_v2(
@@ -316,6 +324,9 @@ def compare_runs(
                     manifest, labels, sample, split, protocol["top_n"], entries[sample, mode, side], export,
                 )
             left, right = item["base"], item["candidate"]
+            totals["unbound_object_labels"] += len(
+                set(left.get("unbound_object_labels", ())).union(right.get("unbound_object_labels", ()))
+            )
             pair_key = (sample, left["report_sha256"], right["report_sha256"])
             compared = _changes(full["base"], full["candidate"], reviews.get(pair_key, {}))
             item["status_changed"] = left["status"] != right["status"]
@@ -342,6 +353,8 @@ def compare_runs(
         "new_wrong_subjects": totals["new_wrong_subject"], "lost_targets": totals["target_lost"],
         "lost_confirmed_owners": totals["known_owner_lost"], "added_targets": totals["true_positive_added"],
     }
+    if totals["unbound_object_labels"]:
+        engineering["unbound_object_labels"] = totals["unbound_object_labels"]
     needs_review = any(v for k, v in engineering.items() if k != "added_targets")
     review_states = Counter(r["status"] for pairs in reviews.values() for items in pairs.values() for r in items)
     needs_review = needs_review or bool(review_states["reject"] or review_states["pending"])

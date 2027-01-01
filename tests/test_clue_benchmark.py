@@ -184,6 +184,85 @@ def test_workload_and_lost_targets_survive_apparent_precision_gain(tmp_path: Pat
         assert window["candidate"]["strict_joint"]["value"] in (0, None)
 
 
+def test_object_label_cannot_silently_cover_two_unassessed_recipients(tmp_path: Path) -> None:
+    args = pair_args(tmp_path)
+    runs = json.loads((tmp_path/"runs").read_bytes())
+    for entry in runs["entries"]:
+        if entry["sample_sha256"] != X:
+            continue
+        new = entry["side"] == "candidate"
+        rows = [lead("only", ADVICE_INVESTIGATE, slot=1),
+                lead("only", ADVICE_INVESTIGATE, "provider C" if new else "provider B", slot=2)]
+        path = _json(tmp_path/entry["report"], report(rows, version="2" if new else "1", sample=X))
+        entry["sha256"] = digest(path)
+    _json(tmp_path/"runs", runs)
+    _run(*args)
+    data = json.loads((tmp_path/"result").read_bytes())
+    assert data["engineering"]["status"] == "review"
+    assert data["engineering"]["unbound_object_labels"] == 2
+    assert data["engineering"]["new_wrong_recipients"] == 0
+    for sample in data["samples"]:
+        if sample["sample_sha256"] == X:
+            for side in ("base", "candidate"):
+                assert sample[side]["unbound_object_labels"] == [clue_ref(X, "DOMAIN", "only.example.test")]
+                assert [r["recipient"] for r in sample[side]["rows"]] == ["unlabeled", "unlabeled"]
+
+
+def test_occurrence_review_follows_the_changed_recipient_through_clue_pair(tmp_path: Path) -> None:
+    from fxapk.core.integrity import sha256_canonical_json
+    from fxapk.core.observations import occurrence_id
+    from tools.release_lead_review import binding, compare, read_report, resolve
+
+    paths, seal, shared = setup_suite(tmp_path)
+    a = lead("only", ADVICE_INVESTIGATE, slot=1)
+    b = lead("only", ADVICE_INVESTIGATE, "provider B", slot=2)
+    labels = paths["labels"].read_text(encoding="utf-8").splitlines()[1:]
+    keys = []
+    for row in (a, b):
+        anchor = occurrence_id(row["source_refs"][0])
+        assert anchor
+        key = clue_ref(X, "DOMAIN", "only.example.test", anchors=(anchor,))
+        keys.append(key)
+        labels.append(gold(X, "only", clue_ref=key, recipient_ref=actor_ref(
+            "DOMAIN", "recipient", row["where_to_request"],
+        )))
+    paths["labels"].write_text("\n".join(labels) + "\n", encoding="utf-8")
+    paths["out"] = tmp_path / "instances.json"
+    for command in (seal, shared):
+        command[command.index("--manifest") + 1] = paths["out"]
+    built = _build(paths)
+    assert built.exit_code == 0, built.output
+    _run(*seal)
+    runs = run_table(tmp_path)
+    for entry in runs["entries"]:
+        if entry["sample_sha256"] != X:
+            continue
+        new = entry["side"] == "candidate"
+        rows = [{**b, "where_to_request": "provider C"}, a] if new and entry["mode"] == "offline" else [a, b]
+        path = _json(tmp_path/entry["report"], report(rows, version="2" if new else "1", sample=X))
+        entry["sha256"] = digest(path)
+    left = read_report(tmp_path/"a-offline-base")
+    right = read_report(tmp_path/"a-offline-candidate")
+    outcome = compare(left, right)
+    stamp = binding(left, right, sample=X, channel="saved", revisions=(BASE, CANDIDATE, "a"*64))
+    item, = resolve(outcome, stamp, {})
+    review = _json(tmp_path/"review", {"samples": {}, "report_pairs": [outcome]})
+    _run("clue-pair", *shared, "--seal", tmp_path/"seal", "--seal-sha256", digest(tmp_path/"seal"),
+         "--runs", _json(tmp_path/"runs", runs), "--review", review, "--review-sha256", digest(review),
+         "--out", tmp_path/"result")
+    data = json.loads((tmp_path/"result").read_bytes())
+    assert data["engineering"]["new_wrong_recipients"] == 1 and data["engineering"]["status"] == "review"
+    assert not data["engineering"].get("unbound_object_labels")
+    sample = next(x for x in data["samples"] if x["sample_sha256"] == X and x["mode"] == "offline")
+    assert len(sample["changes"]) == 2
+    changed, = [v for v in sample["changes"] if v["reviews"]]
+    assert changed["reviews"] == [item] and changed["id"] == sha256_canonical_json([X, keys[1]])
+    assert changed["old"]["rank"] == 2 and changed["new"]["rank"] == 1
+    assert changed["signals"] == ["new_wrong_recipient", "abstained"]
+    assert changed["new"]["recipient"] == "wrong" and changed["new"]["ownership"] == "abstain"
+    assert "provider C" not in str(data) and "only.example.test" not in str(data)
+
+
 def test_d04_review_id_attached_only_to_matching_pair(tmp_path: Path) -> None:
     from tools.release_lead_review import binding, compare, read_report, resolve
 

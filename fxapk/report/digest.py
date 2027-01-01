@@ -26,6 +26,7 @@ from fxapk.core.visibility import (
 )
 from fxapk.core.admission import evaluate_usage
 from fxapk.core.evidence_scope import (
+    lead_evidence_context,
     project_serialized_closure,
     project_serialized_leads,
     serialized_lead_case_evidence_refs,
@@ -1295,9 +1296,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     raw_leads = report.get("leads")
     if isinstance(raw_leads, list):
         valid_raw_leads = [lead for lead in raw_leads if isinstance(lead, dict)]
+        lead_context = lead_evidence_context(report)
         for projected, raw_lead in zip(leads, valid_raw_leads, strict=True):
             projected["model_summary_admission"] = evaluate_usage(
-                serialized_lead_case_evidence_refs(report, raw_lead),
+                serialized_lead_case_evidence_refs(lead_context, raw_lead),
                 "model_summary",
             )
     pii_flag = [False]  # 单元素可变标记：任一 lead 自由文本抹掉 PII 即置 True（见 _compact_lead）

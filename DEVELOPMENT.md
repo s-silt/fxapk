@@ -151,6 +151,8 @@ python tools/release_baseline_diff.py --base HEAD --sample fixture.apk --report-
 
 沿用 `clue_judgment` 的 JSONL 公共字段。v2 行的 `schema_version` 为 `2.0`，增加必填键 `sample_sha256`、`subject_ref`、`recipient_ref`、`advice`。以独立清单中的原值调用 `fxapk.core.clue_metrics.clue_ref(sample_sha256, category, value)`。主体、受文方用 `actor_ref(category, role, name)`，角色采用报告中的 subject_role、recipient_role，缺省分别为 subject、recipient。相同文本跨类别或角色不能互认。v1 行可回放，未绑定的标签不用于推算独立目标总量。
 
+同一对象仅一条时沿用原编号。多条时，复核记录的 `object_id` 和评测绑定的 `object_ref` 分别保留各自原先的对象编号。用独立材料按对象分组，通过 `fxapk.core.observations.instance_anchors(rows)` 取 `anchors[id(row)]`，传给 `clue_ref(sample_sha256, category, value, anchors=...)`。这里的 `id(row)` 只在本次计算中取回原行，持久编号使用样本、类别、值与独有来源摘要。优先用完整观测坐标，其次用本组独有的来源与位置组合。共享坐标、受文方、展示次序和建议不参与消歧。来源集合发生变化时需要回查原件，不能照抄候选预测制作独立标签。
+
 外部验收要求确认的人工作答、独立复核依据、queue-external 来源和 gold_external 或 adversarial 层。可选 `--evidence` 为 JSON 对象，键为标签的 evidence_ref。每项记录 `path`、`sha256`、`sample_sha256`、`clue_ref`，路径相对于清单所在目录，必须在该目录内。未回查成功会单列缺口。人审质量及证据内容由独立评审负责，软件核对身份和文件摘要。
 
 ```bash

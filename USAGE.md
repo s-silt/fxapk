@@ -95,6 +95,8 @@
 
 线索按 `(category, value)` 配对。普通模式和 `--report-details` 都会输出 `leads.changed`。例如，同一域名从甲服务商改向乙服务商调证时，增删均为 0，`summary.leads_changed` 为 1。该行 `fields.where_to_request` 给出两侧的值和字段状态。主体、接收方与运营者应分别核实。
 
+同一服务商可能为同一个 APK 提供多种业务。合并分析阶段时，同一对象、同一受文方的调取事项和来源会一起保留。不同受文方分别保留各自的事项和依据。运营者尚未核实，符合起草条件的服务商线索仍可生成草稿。核对同一对象的多封草稿时，请用复核编号回查对应来源。标有“实例待核”的草稿须逐条核对原件，不能仅凭对象编号认定两条是同一条。
+
 - `old`、`new` 保存报告记录，`old_effective`、`new_effective` 分别按各自的证据范围、准入和上传回执重算。查看 `fields.effective_advice`、`evidence_admission` 和 `signals` 了解升降原因。对比不会改写报告。新增和移除的投影按下标对应 `added_effective` 和 `removed_effective`。
 - 两侧按各自原件重算静态发现、方法引用、配置消费、实连、同连接双向业务、桥接注册与调用、主体核实和起草资格。原建议与有效建议都没变时，复核事实仍可能变化。`review_signals` 中的 `review_changed` 和 `review_weakened` 分别表示事实变化和依据减弱，每条匹配线索各计一次。角色分列在 `role`、`subject_role`、`recipient_role`。
 - 在 `report-review --compare` 或本地 `diff` 的 `fields.review_bidirectional` 等字段核对两侧值、状态、原因和来源。双向变成单向时，仍可保留实连及有独立依据的草稿。`incomplete` 表示复核未完成，`withdrawn` 表示上传依据已撤回。遇到同一采集记录冲突、旧台账截断或同目标冲突观测未能入账时，历史记录不能单独证明这次连接。请回查两侧原件。
@@ -247,6 +249,8 @@ fxapk recognize evaluate --task clue-v2 --manifest split.json --labels labels.js
 参数示例为 `{"top_n":10,"layers":["gold_external","adversarial"]}`。阈值示例为 `{"strict_joint":{"min":0.5},"ownership_error":{"max":0.1}}`。阈值由评测方事先确定。输入错误退出 2，请求门禁但不适格或未通过退出 4，成功退出 0。无分母的比率输出 null，并列入 `undefined`。
 
 导出按 digest 的有效证据投影和优先级顺序进行，取完整列表，保留原件中从 0 起算的位置、引用摘要和版本。只对准入来源读取显式 `predicted_verdict` 和 `predicted_ownership`。前者缺失时以准入线索作为有效性正预测，后者缺失时保持 unknown。建议、归属、主体与受文方分别计分。未自动将无需调证解释为无效。未准入时有效性与归属都弃判。重复身份需人工消歧。
+
+同一对象的多条记录有各自独有的来源时，`clue-export` 逐条导出，保留 `bindings[].object_ref` 和来源摘要 `anchors`。缺少可区分来源时仍报 `ambiguous_clue_ref`。如果独立标签只标了对象，`clue-pair` 会在相应侧列出 `unbound_object_labels`，工程验收进入复核。计数按样本和运行模式分别统计，同一对象在两侧只计一次。
 
 原人工 `{"candidates":[...]}` 可直接用于 v2 观察。只有对原报告逐项回查、独立证据已核验、切分与标签摘要相符且符合外部评测条件的结果可通过门禁。引用验证只证明能定位报告中准入的来源，不能证明线索真实。详见 [标签、封存与配对说明](DEVELOPMENT.md#线索评测协议)。
 

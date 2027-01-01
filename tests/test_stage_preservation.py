@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 
 from fxapk.core.models import (
     ANALYSIS_STATUS_COMPLETE,
@@ -373,6 +374,16 @@ def test_lead_dedup_unions_evidence_without_rewriting_seals() -> None:
         ],
     )
 
+    separated = _dedup_leads([deepcopy(first), deepcopy(second)])
+    assert separated == [first, second]
+    assert [lead.where_to_request for lead in separated] == ["first-desk", "second-desk"]
+    assert [lead.evidence_to_obtain for lead in separated] == [["日志A"], ["日志A", "日志B"]]
+    assert [lead.advice for lead in separated] == ["待核", "建议调证"]
+    assert [lead.downgrades for lead in separated] == [{"repack_identity": "sealed"}, {}]
+    assert [[ev.observed_at for ev in lead.source_refs] for lead in separated] == [[1.0], [1.0, 2.0]]
+    assert _dedup_leads(deepcopy(separated) + deepcopy(separated)) == separated
+
+    second.where_to_request = first.where_to_request
     merged = _dedup_leads([first, second])
     assert len(merged) == 1
     lead = merged[0]
@@ -391,6 +402,44 @@ def test_lead_dedup_unions_evidence_without_rewriting_seals() -> None:
     assert refed[0].notes == lead.notes
     assert refed[0].evidence_to_obtain == ["日志A", "日志B"]
     assert len(refed[0].source_refs) == 2
+
+
+def test_unpacked_report_keeps_requests_with_their_providers() -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.letters import build_letters
+    from tests.test_lead_changes import lead, report
+
+    def source(number: int, party: str) -> Report:
+        row = lead("api", "建议调证", party, slot=number)
+        row["evidence_to_obtain"] = [f"业务记录{number}"]
+        row["source_refs"][0]["location"] = f"source-{number}"
+        return report_from_dict(report([row]))
+
+    for same in (False, True):
+        providers = {1: "甲服务商", 2: "甲服务商" if same else "乙服务商"}
+        for early, active in ((1, 2), (2, 1)):
+            prior = source(early, providers[early])
+            original = deepcopy(prior)
+            current = source(active, providers[active])
+            for _ in range(2):
+                current = _adopt_unpacked_report(prior, current, apk_path="synthetic.apk")
+                assert prior == original
+                saved = report_json.to_dict(current)
+                letters = build_letters(saved)
+                assert len(letters) == len(saved["leads"]) == (1 if same else 2)
+                assert {item["recipient"] for item in letters} == set(providers.values())
+                for row in saved["leads"]:
+                    party = row["where_to_request"]
+                    draft, = [item for item in letters if item["recipient"] == party]
+                    expected = {i for i, name in providers.items() if name == party}
+                    refs = row["source_refs"]
+                    assert len(refs) == len(expected) == len(row["evidence_to_obtain"])
+                    assert {ref["location"] for ref in refs} == {f"source-{n}" for n in expected}
+                    assert set(draft["evidence_refs"]) == {r["evidence_id"] for r in refs}
+                    assert {n for n in providers if f"业务记录{n}" in draft["body_md"]} == expected
+                    if not same:
+                        assert draft["lead_review"]["id"] in {r["id"] for r in saved["meta"]["lead_review"]["items"]}
+                current = report_from_dict(saved)
 
 
 def test_dedup_keeps_every_distinct_evidence() -> None:

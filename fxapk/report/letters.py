@@ -1309,16 +1309,14 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     report = filter_serialized_upload_report(report, project_upload(report.get("meta")))
     leads = project_serialized_leads(report)
 
-    from fxapk.core.lead_review import compact, review_leads
+    from fxapk.core.lead_review import ReviewIndex, compact
     from fxapk.core.subpoena_return import confirmed_pending_hops
 
     pending_hops = confirmed_pending_hops(report)
     if not leads and not pending_hops:
         return []
 
-    reviews: dict[tuple[str, str], list[dict]] = {}
-    for row in review_leads(report)["items"]:
-        reviews.setdefault((row["category"], row["value"]), []).append(row)
+    reviews = ReviewIndex(report)
     templates = _load_templates()
     attr_index = _attribution_index(report)  # {端点 value: 五层归因}，按 Lead.value 关联进正文
     # 人工放行索引：文书正文要写「本条系人工放行」——最危险的消费面，必须显式。
@@ -1344,7 +1342,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     emitted_keys: set[tuple[str, str, str]] = set()
-    for lead in leads:
+    raw_rows = (row for row in report.get("leads") or [] if isinstance(row, dict))
+    for raw, lead in zip(raw_rows, leads, strict=True):
         if not _is_actionable(lead):
             continue  # 严格过滤：不可办案化的不套打
         try:
@@ -1368,9 +1367,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 _verified_subpoena_hop=pending_by_key.get(dedup_key),
                 clock_skew_ms=clock_skew_ms,
             )
-            matches = reviews.get((_str_or_empty(lead.get("category")), _str_or_empty(lead.get("value"))), [])
-            if len(matches) == 1:
-                item = matches[0]
+            item = reviews.item(raw) if reviews.selected(raw) else None
+            if item is not None:
                 letter["lead_review"] = compact(item)
                 claims = item["claims"]
                 supported = [label for code, label in (
@@ -1382,6 +1380,8 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                     f"- 已核运行事实：{'、'.join(supported) or '暂无匹配依据'}\n"
                     f"- 运营主体：{'已核实' if claims['operator_verified'] else '仍待核实'}\n"
                 )
+                if item.get("ambiguous_identity"):
+                    letter["body_md"] += "- 实例待核，同一对象缺少可区分的来源，请核对本条受文方及调取事项。\n"
                 if claims.get("bidirectional_incomplete"):
                     letter["body_md"] += "- 双向业务复核未完成，运行材料检查已达上限。\n"
             out.append(letter)

@@ -410,6 +410,70 @@ def test_upload_exports_follow_surviving_evidence(
             assert (ref["evidence_id"] in body) == (mode == "valid" or ref["source"] == "resource")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("survive", [False, True])
+def test_regrading_keeps_independent_requests_on_the_same_target(reverse: bool, survive: bool) -> None:
+    from fxapk.core.pipeline import invalidate_upload_config
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.upload_config.presentation import filter_serialized_upload_report, filter_upload_report
+    from fxapk.report.ioc import leads_to_ioc_rows
+    from fxapk.report.json import to_dict
+    from fxapk.report.letters import build_letters
+
+    saved = _saved_upload_report("mismatch", "assets/own.json")
+    a, = saved["leads"]
+    upload, independent = a["source_refs"]
+    b = deepcopy(a)
+    b.update(where_to_request="乙服务商", evidence_to_obtain=["乙方业务记录"], source_refs=[independent])
+    a.update(where_to_request="甲服务商", evidence_to_obtain=["甲方业务记录"], source_refs=[upload])
+    if survive:
+        a["source_refs"].append({**independent, "location": "assets/other.json"})
+    saved["leads"] = [b, a] if reverse else [a, b]
+    original = deepcopy(saved)
+    typed = report_from_dict(saved)
+    view = project_upload(saved["meta"])
+    filtered = filter_serialized_upload_report(saved, view)
+    assert filtered == filter_serialized_upload_report(filtered, project_upload(filtered["meta"]))
+    projected = to_dict(filter_upload_report(typed, view))
+    invalidate_upload_config(typed)
+    expected = {"乙服务商", "甲服务商"} if survive else {"乙服务商"}
+    for data in (saved, filtered, projected, to_dict(typed)):
+        drafts = build_letters(data)
+        assert len(drafts) == len(expected) and {d["recipient"] for d in drafts} == expected
+        for draft in drafts:
+            assert ("甲方业务记录" in draft["body_md"]) is (draft["recipient"] == "甲服务商")
+            assert ("乙方业务记录" in draft["body_md"]) is (draft["recipient"] == "乙服务商")
+            assert len(draft["evidence_refs"]) == 1
+        rows = leads_to_ioc_rows(data, only_investigate=True)
+        assert len(rows) == len(expected) and {r["where_to_request"] for r in rows} == expected
+    assert saved == original
+
+
+def test_removing_an_unrelated_upload_keeps_both_service_providers() -> None:
+    from fxapk.core.pipeline import invalidate_upload_config
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.json import to_dict
+    from fxapk.report.letters import build_letters
+
+    saved = _saved_upload_report("valid", None)
+    other = _saved_upload_report("absent", "assets/own.json")
+    host = "other.example.com"
+    endpoint, = other["endpoints"]
+    endpoint["value"] = host
+    row, = other["leads"]
+    saved["endpoints"].append(endpoint)
+    for party in ("甲", "乙"):
+        ref = {**row["source_refs"][0], "location": f"assets/{party}.json"}
+        saved["leads"].append({**row, "value": host, "where_to_request": party,
+                               "evidence_to_obtain": [party + "方记录"], "source_refs": [ref]})
+    typed = report_from_dict(saved)
+    invalidate_upload_config(typed)
+    assert len(typed.leads) == 2
+    assert {r.where_to_request: r.evidence_to_obtain for r in typed.leads} == {"甲": ["甲方记录"], "乙": ["乙方记录"]}
+    drafts = build_letters(to_dict(typed))
+    assert len(drafts) == 2 and {x["recipient"] for x in drafts} == {"甲", "乙"}
+
+
 def test_upload_exports_keep_independent_endpoint_and_request_without_promoting_references() -> None:
     from fxapk.report.ioc import leads_to_ioc_rows
     from fxapk.report.letters import build_letters

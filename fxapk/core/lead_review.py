@@ -5,10 +5,11 @@ from collections.abc import Iterator
 from typing import Any
 
 from fxapk.core.admission import evaluate_evidence
-from fxapk.core.evidence_scope import _network_key, project_serialized_lead
+from fxapk.core.evidence_scope import _network_key, lead_evidence_context, project_serialized_lead
 from fxapk.core.integrity import evidence_id, sha256_canonical_json as digest
 from fxapk.core.method_links import mapping, method_context, receipt_status, rows
 from fxapk.core.models import ADVICE_INVESTIGATE
+from fxapk.core.observations import instance_anchors, instance_ref
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 
 Row = dict[str, Any]
@@ -187,9 +188,10 @@ class ReviewIndex:
 
         self.view = view
         self.context = RuntimeReview(view)
+        self.anchors = instance_anchors(rows(view.get("leads")))
         self.endpoints: dict[tuple[str, str], list[Row]] = {}
         self.related: dict[tuple[str, str], list[Row]] = {}
-        for ep in rows(view.get("endpoints")):
+        for ep in rows(lead_evidence_context(view)["endpoints"]):
             key = str(ep.get("kind", "")).upper(), str(ep.get("value", ""))
             self.endpoints.setdefault(key, []).append(ep)
             if normalized := _network_key(*key):
@@ -199,8 +201,18 @@ class ReviewIndex:
         return self.endpoints.get((raw["category"].upper(), raw["value"]), [])
 
     def selected(self, raw: Row) -> bool:
+        if not isinstance(raw.get("category"), str) or not isinstance(raw.get("value"), str):
+            return False
+        if id(raw) in self.anchors:
+            return True
         matches = self._matches(raw)
         return _target(raw, matches[0] if len(matches) == 1 else {}) or self.context.contains(raw["value"])
+
+    def instance(self, raw: Row) -> str | None:
+        anchors = self.anchors.get(id(raw))
+        if not anchors:
+            return None
+        return instance_ref(self.context.sample, raw["category"], raw["value"], anchors)
 
     def item(self, raw: Row, package_id: str = "", match_evidence_id: str | None = None) -> Row | None:
         matches = self._matches(raw)
@@ -208,6 +220,13 @@ class ReviewIndex:
         normalized = _network_key(raw["category"], raw["value"])
         related = self.related.get(normalized, []) if normalized else []
         item = _item(self.view, raw, endpoint, related, package_id, self.context, match_evidence_id)
+        if item is not None and id(raw) in self.anchors:
+            item["object_id"] = item["id"]
+            if ref := self.instance(raw):
+                item["id"] = ref
+            else:
+                item["conflicts"].append("ambiguous_identity")
+                item["ambiguous_identity"] = True
         if item is not None and len(matches) > 1:
             item["conflicts"].append("ambiguous_endpoint")
         return item
@@ -240,7 +259,8 @@ def review_leads(report: Row, *, package_id: str = "", all_leads: bool = False,
 
 
 def compact(item: Row) -> Row:
-    return {key: item[key] for key in ("id", "claims", "source_groups", "source_count", "sources_omitted")}
+    fields = ("id", "claims", "source_groups", "source_count", "sources_omitted", "object_id", "ambiguous_identity")
+    return {key: item[key] for key in fields if key in item}
 
 
 def summary(review: Row) -> Row:

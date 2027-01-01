@@ -10,6 +10,7 @@ from fxapk.core.clue_metrics import ADVICE, POLICY, actor_ref, clue_ref
 from fxapk.core.evidence_scope import project_serialized_closure, project_serialized_leads
 from fxapk.core.integrity import sha256_canonical_json
 from fxapk.core.json_io import JSON_MAX_DEPTH, REPORT_JSON_MAX_BYTES, read_json_bounded
+from fxapk.core.observations import instance_anchors
 from fxapk.core.recognition_evaluation import CluePrediction
 from fxapk.core.upload_config.presentation import filter_serialized_upload_report, project_upload
 from fxapk.report.digest import rank_projected_leads
@@ -55,6 +56,8 @@ def export_predictions(path: Path) -> dict[str, Any]:
     }
     indexed = [dict(r, _evaluation_position=i) for i, r in enumerate(rows)]
     view = filter_serialized_upload_report({**data, "leads": indexed}, project_upload(meta))
+    instances = instance_anchors(view["leads"])
+    by_position = {r["_evaluation_position"]: instances[id(r)] for r in view["leads"] if id(r) in instances}
     ordered, _ = rank_projected_leads(
         project_serialized_leads(view), view["meta"], project_serialized_closure(view),
     )
@@ -62,7 +65,8 @@ def export_predictions(path: Path) -> dict[str, Any]:
     candidates = []
     seen: set[str] = set()
     for rank, row in enumerate(ordered, 1):
-        key = clue_ref(sample, _tag(row, "category"), _tag(row, "value"))
+        anchors = by_position.get(row["_evaluation_position"])
+        key = clue_ref(sample, _tag(row, "category"), _tag(row, "value"), anchors=anchors)
         if key in seen:
             raise ValueError("ambiguous_clue_ref")
         seen.add(key)
@@ -71,6 +75,8 @@ def export_predictions(path: Path) -> dict[str, Any]:
             "clue_ref": key, "position": row["_evaluation_position"], "rank": rank,
             "sources_sha256": sha256_canonical_json(refs),
         }
+        if anchors:
+            binding.update(object_ref=clue_ref(sample, row["category"], row["value"]), anchors=list(anchors))
         allowed = bool(refs) and row["evidence_admission"]["state"] == "allowed"
         anchored = allowed and any(
             isinstance(r.get("source"), str) and r["source"].strip()

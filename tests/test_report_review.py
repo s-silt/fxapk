@@ -326,6 +326,122 @@ def test_hidden_references_group_by_artifact_after_admission(tmp_path: Path) -> 
         assert row["claims"]["bidirectional"] and "reference_only" in row["gaps"]
 
 
+def test_recipient_instances_reach_their_own_letters_digest_html_and_evaluation(tmp_path: Path) -> None:
+    from fxapk.core.clue_metrics import clue_ref
+    from fxapk.report.clue_predictions import export_predictions, replay_predictions
+    from fxapk.report.review import build_review
+
+    data = captured(tmp_path)
+    data["meta"].update(tool_version="1", ruleset_digest="abcd")
+    a, = data["leads"]
+    a.update(where_to_request="甲服务商", evidence_to_obtain=["开户记录"])
+    b = deepcopy(a)
+    b.update(where_to_request="乙服务商", evidence_to_obtain=["托管记录"])
+    b["source_refs"].pop()
+    b["source_refs"][0]["locator"] = {"slot": 2}
+    data["leads"].append(b)
+    expected = {}
+    for n, records in enumerate(([a, b], [b, a], [{**b, "where_to_request": "丙服务商"}, a])):
+        current = {**data, "leads": records}
+        current["meta"] = {**data["meta"], "lead_review": {"items": [{"id": "STALE"}]}}
+        original = deepcopy(current)
+        review = build_review(current, data)
+        cards = {r["recipient"]: r for r in review["items"]}
+        assert len({r["id"] for r in cards.values()}) == 2
+        assert len({r["object_id"] for r in cards.values()}) == 1
+        summary = build_digest(current)["lead_review"]["items"]
+        assert len(summary) == 2 and {r["id"] for r in summary} == {r["id"] for r in cards.values()}
+        drafts = build_letters(current)
+        assert len(drafts) == 2
+        path = tmp_path / f"input-{n}.json"
+        path.write_text(json.dumps(current), encoding="utf-8")
+        tool = CliRunner()
+        out = tmp_path / f"review-{n}.html"
+        result = tool.invoke(cli.app, ["report-review", str(path), "--out", str(out)])
+        assert result.exit_code == 0, result.output
+        page = out.read_text(encoding="utf-8")
+        export = export_predictions(path)
+        assert len(export["candidates"]) == len(export["bindings"]) == 2
+        assert len({r["clue_ref"] for r in export["candidates"]}) == 2
+        assert all(v not in json.dumps(export, ensure_ascii=False) for v in ("服务商", "example.test", "pcap"))
+        for row in export["bindings"]:
+            party = records[row["position"]]["where_to_request"]
+            item = cards[party]
+            assert row["object_ref"] == clue_ref(current["meta"]["sample_sha256"], "DOMAIN", a["value"])
+            assert row["clue_ref"] == item["id"]
+            assert page.count(f'data-review-id="{item["id"]}"') == 1
+            letter, = [draft for draft in drafts if draft["recipient"] == party]
+            assert letter["lead_review"] == next(s for s in summary if s["id"] == item["id"])
+            assert item["id"][:12] in letter["body_md"]
+            assert letter["lead_review"]["claims"]["bidirectional"] is (party == "甲服务商")
+            assert ("开户记录" in letter["body_md"]) is (party == "甲服务商")
+            assert ("托管记录" in letter["body_md"]) is (party != "甲服务商")
+            assert not letter["lead_review"]["claims"]["operator_verified"]
+            assert expected.setdefault(party == "甲服务商", item["id"]) == item["id"]
+        if n == 2:
+            assert cards["丙服务商"]["previous"]["recipient"] == "乙服务商"
+            assert cards["甲服务商"]["change"] == ["unchanged"]
+        predictions, _, _, _ = replay_predictions(export, path)
+        assert len(predictions) == 2 and original == current
+        changed = deepcopy(export)
+        changed["bindings"].reverse()
+        with pytest.raises(ValueError, match="report_binding_mismatch"):
+            replay_predictions(changed, path)
+
+
+def test_legacy_locations_need_exclusive_support_and_do_not_replace_precise_coordinates(tmp_path: Path) -> None:
+    from fxapk.report.clue_predictions import export_predictions
+    from fxapk.report.review import build_review
+    from tests.test_lead_changes import lead, report
+
+    a = lead("api", "建议调证", slot=1)
+    b = lead("api", "建议调证", "provider B", slot=2)
+    b["source_refs"] = [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}]
+    path = tmp_path / "legacy.json"
+    data = report([a, b])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous_clue_ref"):
+        export_predictions(path)
+    assert build_review(data, data)["comparison"]["counts"]["incomparable"] == 1
+
+    b["source_refs"][0]["location"] = "classes2.dex"
+    data = report([a, b])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    bindings = export_predictions(path)["bindings"]
+    assert len(bindings) == 2
+    assert bindings[0]["anchors"][0].startswith("occ-v1-")
+    assert bindings[1]["anchors"][0].startswith("location-")
+    a["source_refs"].append({"source": "dex", "location": "classes3.dex", "scope": "case_evidence"})
+    new = report([b, a])
+    view = build_review(new, data)
+    assert len(view["items"]) == 2
+    assert {(r["position"], r["recipient"], r["id"]) for r in view["items"]} == {
+        (1, "provider B", bindings[1]["clue_ref"]), (2, "provider A", bindings[0]["clue_ref"]),
+    }
+    assert view["comparison"]["counts"]["incomparable"] == 0
+
+
+def test_ambiguous_occurrences_remain_visible_without_inventing_a_pair(tmp_path: Path) -> None:
+    from fxapk.report.clue_predictions import export_predictions
+    from fxapk.report.review import build_review
+
+    data = captured(tmp_path)
+    data["meta"].update(tool_version="1", ruleset_digest="abcd")
+    other = deepcopy(data["leads"][0])
+    other.update(where_to_request="另一个服务商", evidence_to_obtain=["另项材料"])
+    data["leads"].append(other)
+    review = build_review(data, deepcopy(data))
+    assert len(review["items"]) == 2 and review["comparison"]["counts"]["incomparable"] == 1
+    assert all("ambiguous_identity" in r["conflicts"] and r["change"] == ["incomparable"] for r in review["items"])
+    drafts = build_letters(data)
+    assert len(drafts) == 2 and all("实例待核" in x["body_md"] for x in drafts)
+    assert all(("另项材料" in x["body_md"]) == (x["recipient"] == "另一个服务商") for x in drafts)
+    path = tmp_path / "ambiguous.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous_clue_ref"):
+        export_predictions(path)
+
+
 def test_comparison_with_duplicate_roles_removed_and_incomparable_objects() -> None:
     from fxapk.report.review import build_review
     from tests.test_lead_changes import lead, report

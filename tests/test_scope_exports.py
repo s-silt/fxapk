@@ -101,6 +101,39 @@ def test_digest_projects_scope_before_sorting_and_does_not_mutate_input() -> Non
     assert digest["summary"]["by_advice"] == {"待核": 3, "建议调证": 2}
 
 
+def test_sibling_source_cannot_license_a_different_recipient_but_common_evidence_can() -> None:
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.report.json import to_dict
+    from fxapk.report.review import build_review
+
+    a = _lead("service.example.test", "case_evidence", source="dex")
+    b = _lead("service.example.test", "batch_reference", source="dex")
+    b.update(where_to_request="另一服务商", evidence_to_obtain=["另一业务日志"])
+    b["source_refs"][0]["location"] = "other.dex"
+    endpoint = {"kind": "domain", "value": a["value"], "evidences": deepcopy(a["source_refs"])}
+    for shared in (False, True):
+        if shared:
+            endpoint["evidences"].append(_evidence("case_evidence", source="resource", location="assets/common"))
+        doc = {**_report(), "leads": [b, a], "endpoints": [endpoint]}
+        original = deepcopy(doc)
+        for data in (doc, to_dict(report_from_dict(doc))):
+            before, after = project_serialized_leads(data)
+            assert after["advice"] == "建议调证"
+            assert before["advice"] == ("建议调证" if shared else "待核")
+            review = build_review(data)
+            cards = {row["recipient"]: row for row in review["items"]}
+            assert cards[a["where_to_request"]]["claims"]["draft_eligible"]
+            assert cards[b["where_to_request"]]["claims"]["draft_eligible"] is shared
+            letters = build_letters(data)
+            assert len(letters) == len(leads_to_ioc_rows(data, only_investigate=True)) == (2 if shared else 1)
+            for draft in letters:
+                if draft["recipient"] == b["where_to_request"]:
+                    assert shared and [r["location"] for r in before["source_refs"]] == ["assets/common"]
+                else:
+                    assert "另一业务日志" not in draft["body_md"]
+        assert doc == original
+
+
 def test_letters_never_render_batch_legacy_or_bad_scope_as_case_evidence() -> None:
     report = _report()
     before = deepcopy(report)
