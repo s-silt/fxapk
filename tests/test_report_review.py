@@ -1031,7 +1031,58 @@ def test_review_compiles_only_tables_with_visible_rows(monkeypatch: pytest.Monke
     assert not loaded
 
 
-def test_review_source_search_uses_complete_rows_in_review_order() -> None:
+def _review_in_browser(tmp_path: Path, page: str, exercise: str) -> dict:
+    import subprocess
+    from html import unescape
+
+    from fxapk.report.pdf import find_browser
+
+    browser = find_browser()
+    assert browser, "复核页交互测试需要 Chrome、Edge 或 Chromium"
+    instrument = """
+    <script>
+    const sourceReads = new Map();
+    let lastObjectReads = 0;
+    const text = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+    Object.defineProperty(Node.prototype, "textContent", {...text, get() {
+      if (this.closest?.("#lead-26")) lastObjectReads++;
+      if (this.classList?.contains("rev-sources")) {
+        const row = this.closest(".review-row");
+        sourceReads.set(row, (sourceReads.get(row) || 0) + 1);
+      }
+      return text.get.call(this);
+    }});
+    </script>"""
+    probe = """
+    <script>
+    (() => {
+      const rows = [...document.querySelectorAll(".review-row")];
+      const control = key => document.getElementById("review-" + key);
+      const visible = () => rows.filter(r => !r.hidden).map(r => r.querySelector(".review-origin").hash);
+      const reads = () => rows.map(r => sourceReads.get(r) || 0);
+      const state = () => ({visible: visible(), open: rows.map(r => r.open),
+                            page: document.querySelector(".review-nav [role=status]").textContent});
+      const result = {initial: visible(), initialReads: reads()};
+    """ + exercise + """
+      const output = document.createElement("pre");
+      output.setAttribute("id", "probe-result");
+      output.textContent = JSON.stringify(result);
+      document.body.replaceChildren(output);
+    })();
+    </script>"""
+    path = tmp_path / "review.html"
+    path.write_text(page.replace("</head>", instrument + "</head>").replace("</body>", probe + "</body>"),
+                    encoding="utf-8")
+    response = subprocess.run([
+        browser, "--headless=new", "--dump-dom", "--no-first-run", "--disable-background-networking",
+        "--disable-component-update", "--disable-extensions", "--host-resolver-rules=MAP * ~NOTFOUND",
+        f"--user-data-dir={tmp_path / 'profile'}", path.as_uri(),
+    ], timeout=60, check=True, capture_output=True, encoding="utf-8", errors="replace")
+    assert '<pre id="probe-result">' in response.stdout, response.stderr[-500:]
+    return json.loads(unescape(response.stdout.split('<pre id="probe-result">', 1)[1].split("</pre>", 1)[0]))
+
+
+def test_review_source_search_uses_complete_rows_in_review_order(tmp_path: Path) -> None:
     from html import unescape
 
     from tests.test_lead_changes import lead, report
@@ -1052,30 +1103,67 @@ def test_review_source_search_uses_complete_rows_in_review_order() -> None:
         sources = unescape(card.split('class="rev-sources">', 1)[1])
         assert all(f'<code>{ref["location"]}</code>' in sources for ref in items[i]["source_refs"])
         assert f"MixedCase<{(i + 1) % 26:02d}>" not in sources
-    script = page.split('<script id="toc-script">', 1)[1]
-    cache = script.index("const sourceTexts = [];")
-    show = script.index("const show = () => {")
-    rows_filter = script.index("rows.filter((row, index) => {")
-    source_guard = script.index("if (!source) return true;")
-    assert cache < show < rows_filter < source_guard
-    for field in ("advice", "change", "gap"):
-        assert rows_filter < script.index(f"if ({field} &&") < script.index("prepare(row);") < source_guard
-    assert rows_filter < script.index("if (!label.toLowerCase().includes(query)) return false;") < source_guard
-    miss = script.index("if (sourceTexts[index] === undefined)")
-    read = script.index('sourceTexts[index] = row.querySelector(".rev-sources").textContent.toLowerCase()')
-    assert source_guard < miss < read < script.index("sourceTexts[index].includes(source)")
-    assert script.count('row.querySelector(".rev-sources").textContent.toLowerCase()') == 1
-    assert script.index("sourceTexts[index].includes(source)") < script.index("matches.slice(")
+    from fxapk.report.review import build_review
+
+    data = report(items)
+    comparison = render_to_string(report_from_dict(data), review=build_review(data, deepcopy(data)))
+    result = _review_in_browser(tmp_path, comparison, """
+      const search = term => {
+        control("source").value = term;
+        control("source").dispatchEvent(new Event("input", {bubbles: true}));
+        return visible();
+      };
+      control("object").value = "LOOKUP25";
+      result.blocked = [];
+      for (const [field, value] of [["change", "added"], ["gap", "conflict"], ["advice", "建议调证"]]) {
+        control(field).value = value;
+        const hits = search("mixedcase");
+        result.blocked.push([control(field).value, hits, reads(), lastObjectReads]);
+        control(field).value = "";
+      }
+      result.single = search("mIXedcase<25>&rEad");
+      result.objectReads = lastObjectReads;
+      result.filteredReads = reads();
+      control("object").value = "";
+      result.all = search("mixedcase");
+      result.next = search("MiXedCase<23>");
+      result.miss = search("not-in-source");
+      control("clear").click();
+      result.reset = visible();
+      result.finalReads = reads();
+    """)
+    first = [f"#lead-{i+1}" for i in order[:12]]
+    assert result["initial"] == result["all"] == result["reset"] == first
+    assert result["initialReads"] == [0] * 26
+    assert result["blocked"] == [[value, [], [0] * 26, 0] for value in ("added", "conflict", "建议调证")]
+    assert result["objectReads"] > 0
+    assert result["single"] == ["#lead-26"] and result["next"] == ["#lead-24"]
+    assert result["filteredReads"] == [0] * 25 + [1]
+    assert result["miss"] == [] and result["finalReads"] == [1] * 26
 
 
-def test_review_print_restores_page_after_showing_all_rows() -> None:
+def test_review_print_restores_page_after_showing_all_rows(tmp_path: Path) -> None:
     from tests.test_lead_changes import lead, report
 
     page = render_to_string(report_from_dict(report([lead(f"print{i}", "待核") for i in range(13)])))
     assert page.count('<details class="review-row" open ') == 13
-    script = page.split('<script id="toc-script">', 1)[1]
-    show, printing = script.split('window.addEventListener("beforeprint"', 1)
-    assert show.index("let visible = rows;") < show.index("visible.forEach(") < show.index("visible = next;")
-    start, finish = printing.split('window.addEventListener("afterprint"', 1)
-    assert start.index("prior = rows.map(row => row.open)") < start.index("row.hidden = false; row.open = true;")
-    assert finish.index("row.open = prior[i]") < finish.index("visible = rows;") < finish.index("show();")
+    result = _review_in_browser(tmp_path, page, """
+      rows[2].open = true;
+      control("next").click();
+      rows[12].open = true;
+      result.before = state();
+      window.dispatchEvent(new Event("beforeprint"));
+      result.printing = state();
+      window.dispatchEvent(new Event("afterprint"));
+      result.after = state();
+      control("prev").click();
+      result.first = state();
+    """)
+    origins = [f"#lead-{i}" for i in range(1, 14)]
+    assert result["initial"] == origins[:12]
+    assert result["before"]["visible"] == origins[12:]
+    assert result["before"]["open"] == [i in (2, 12) for i in range(13)]
+    assert result["printing"]["visible"] == origins and all(result["printing"]["open"])
+    assert result["after"] == result["before"]
+    assert result["first"]["visible"] == origins[:12]
+    assert result["first"]["open"] == result["before"]["open"]

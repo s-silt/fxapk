@@ -22,6 +22,8 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 
 ## 本地检查与编码约定
 
+复核页的来源检索和打印恢复测试需本机有 Chrome、Edge 或 Chromium。测试沿用 PDF 导出的浏览器查找路径，在临时用户目录中无头打开合成的本地 HTML。未找到浏览器或未取得交互结果时，测试会失败。
+
 下面四条是原约定连同细则；每条的底线部分与 `AGENTS.md` 相同，改动时两处同步。
 
 - 文档/指令变更只做格式、引用、契约与泄漏检查；代码行为变更必过本地三关：`python -m ruff check fxapk tests` + `python -m pyright fxapk` + `python -m pytest -q`（`dev` extra 包含 `hypothesis` 与 `z3-solver`，用于确定性属性测试与 Z3 不变量交叉校验；CI 另有锁定的 Linux 进程所有权回归检查）。`-m "not slow"` 排除需要 `FXAPK_TEST_APK` 的真 spawn 等价测试。

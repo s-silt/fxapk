@@ -130,11 +130,11 @@ def _pcap(packets: list[bytes], linktype: int = 1) -> bytes:
     return out
 
 
-def _sample_pcap() -> bytes:
+def _sample_pcap(*prefix: bytes) -> bytes:
     p_tls = _eth(_ipv4(_tcp(_tls_client_hello("evil-c2.example.com"), 50000, 443), 6, "10.0.0.2", "203.0.113.9"), 0x0800)
     p_dns = _eth(_ipv4(_udp(_dns_query("tracker.example.org"), 40000, 53), 17, "10.0.0.2", "10.0.0.1"), 0x0800)
     p_native = _eth(_ipv4(_tcp(b"\x00\x01\x02", 50001, 30113), 6, "10.0.0.2", "106.53.21.146"), 0x0800)  # leak-scan: allow pcap 远端/接入节点夹具，_ip_public 要判它是公网远端才会产出 runtime 端点
-    return _pcap([p_tls, p_dns, p_native])
+    return _pcap([*prefix, p_tls, p_dns, p_native])
 
 
 # ======================================================================
@@ -1191,8 +1191,14 @@ def test_quic_malformed_header_no_crash() -> None:
 
 def test_quic_probe_does_not_break_dns() -> None:
     """QUIC 探测挂在 UDP 分支，真 DNS（53）仍走原路径解出（内容优先派发：非 QUIC 才当 DNS）。"""
-    summary = pcap_ingest.parse_pcap_bytes(_sample_pcap())
+    quic = _eth(_ipv4(_udp(_quic_long_header(), 51000, 53), 17, "192.0.2.10", "192.0.2.11"), 0x0800)
+    summary = pcap_ingest.parse_pcap_bytes(_sample_pcap(quic))
     assert "tracker.example.org" in summary.dns_queries
+    assert len(summary.dns_queries) == 1
+    dns, = [f for f in summary.flows if f.src_port == 40000 and f.dst_port == 53]
+    transport, = [f for f in summary.flows if f.src_port == 51000 and f.dst_port == 53]
+    assert not dns.quic_versions and not dns.quic_dcids
+    assert "00000001" in transport.quic_versions and bytes(range(8)).hex() in transport.quic_dcids
 
 
 def test_quic_over_udp53_still_detected() -> None:

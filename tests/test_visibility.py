@@ -8,6 +8,7 @@ from pathlib import Path
 from fxapk.analyzers import jadx
 from fxapk.analyzers.jadx import _build_jadx_receipt
 from fxapk.core import visibility as V
+from fxapk.core.context import AnalysisContext
 from fxapk.core.models import Report
 from fxapk.report.digest import build_digest
 from fxapk.report.html import render_to_string
@@ -1002,14 +1003,28 @@ def test_digest_old_report_degrades_to_unknown_not_complete():
     assert "未知" in d["visibility"]["note"]
 
 
-def test_pipeline_stage_registered():
-    """可见性阶段必须在 pipeline 里真的被调用（只写模块不接线 = 没做）。"""
-    import inspect
-
+def test_pipeline_stage_registered(fake_ctx: AnalysisContext, monkeypatch: pytest.MonkeyPatch) -> None:
     from fxapk.core import pipeline
+    from fxapk.core.models import AnalysisConfig, AnalyzerResult
+    from fxapk.report.json import to_dict
+    from tests.test_pipeline_stages import _stub_discovery
 
-    src = inspect.getsource(pipeline)
-    assert '_run_stage(state, "visibility"' in src
+    class FailedJava:
+        name = "jadx"
+        requires: list[str] = []
+
+        def analyze(self, ctx: AnalysisContext) -> AnalyzerResult:
+            return AnalyzerResult(self.name, error="synthetic decode failure",
+                                  meta={"jadx_receipt": {"status": "failed", "complete": False}})
+
+    _stub_discovery(monkeypatch, analyzers=[FailedJava()])
+    report = pipeline.run(fake_ctx, AnalysisConfig(online=False))
+    stage, = [s for s in report.meta["stage_status"] if s["name"] == "visibility"]
+    assert stage["status"] == "ran"
+    assert report.meta["visibility"]["sources"]["java"]["visibility"] == "failed"
+    digest = build_digest(to_dict(report))
+    blocked = {row["claim"] for row in digest["visibility"]["blocked_claims"]}
+    assert {"static_endpoint_exhaustive", "no_hardcoded_credential"} <= blocked
 
 
 def test_budget_partial_note_is_counted_per_source_and_never_displays_member() -> None:

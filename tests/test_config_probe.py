@@ -1,7 +1,11 @@
 """配置探测预案：把配置接口路径 × 后端域名拼成候选 URL。零真实数据、零网络。"""
 from __future__ import annotations
 
+import pytest
+
 from fxapk.core import config_probe as cp
+from fxapk.core.context import AnalysisContext
+from fxapk.core.models import AnalysisConfig, AnalyzerResult, Endpoint, Evidence, Report
 
 
 def _meta(paths: list[str], hosts: list[tuple[str, float]], **extra) -> dict:
@@ -86,28 +90,47 @@ def test_never_raises_on_garbage():
         assert cp.build_plan(bad) is None
 
 
-def test_pipeline_stage_registered():
-    """只写模块不接线 = 没做。"""
-    import inspect
-
+def _planned_report(fake_ctx: AnalysisContext, monkeypatch: pytest.MonkeyPatch, paths: list[str]) -> Report:
     from fxapk.core import pipeline
+    from tests.test_pipeline_stages import _stub_discovery
 
-    assert '_run_stage(state, "config_probe_plan"' in inspect.getsource(pipeline)
+    class Surface:
+        name = "api_surface"
+        requires: list[str] = []
+
+        def analyze(self, ctx: AnalysisContext) -> AnalyzerResult:
+            ep = Endpoint("api.example.test", "domain", evidences=[Evidence("dex", "classes.dex")])
+            return AnalyzerResult(self.name, endpoints=[ep], meta={"api_surface": {"config_endpoints": paths}})
+
+    _stub_discovery(monkeypatch, analyzers=[Surface()])
+    return pipeline.run(fake_ctx, AnalysisConfig(online=False))
 
 
-def test_visibility_runs_after_plan_so_it_can_advise_on_it():
-    """★阶段顺序：可见性求值必须排在预案**之后**，否则读不到它、给不出"授权后重跑"的补法。
+def test_pipeline_stage_registered(fake_ctx: AnalysisContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _planned_report(fake_ctx, monkeypatch, ["/api/home/config"])
+    stage, = [s for s in report.meta["stage_status"] if s["name"] == "config_probe_plan"]
+    assert stage["status"] == "ran"
+    candidate, = report.meta["config_probe_plan"]["candidates"]
+    assert candidate["url"] == "https://api.example.test/api/home/config"
+    assert all(lead.value != candidate["url"] for lead in report.leads)
 
-    这个错真犯过：预案生成了 16 条候选，而补法建议是空的——因为求值时预案还没写进 meta。
-    """
-    import inspect
 
-    from fxapk.core import pipeline
+def test_visibility_runs_after_plan_so_it_can_advise_on_it(
+    fake_ctx: AnalysisContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
 
-    src = inspect.getsource(pipeline)
-    assert src.index('_run_stage(state, "config_probe_plan"') < src.index(
-        '_run_stage(state, "visibility"'
-    ), "可见性求值排到了预案之前，补法建议会看不到预案"
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
+    report = _planned_report(fake_ctx, monkeypatch, ["/api/home/config", "/api/v2/config"])
+    ran = [s["name"] for s in report.meta["stage_status"] if s["status"] == "ran"]
+    assert ran.index("config_probe_plan") < ran.index("visibility")
+    assert len(report.meta["config_probe_plan"]["candidates"]) == 2
+    for visibility in (report.meta["visibility"], build_digest(to_dict(report))["visibility"]):
+        advice, = [line for line in visibility["next_actions"] if "config_probe_plan" in line]
+        assert re.search(r"(?<!\d)2(?!\d)", advice)
+        assert "fxapk config-probe" in advice and "--authorized-active" in advice
 
 
 def test_plan_states_it_is_not_a_result():
